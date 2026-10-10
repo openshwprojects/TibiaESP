@@ -1,0 +1,10 @@
+# build output
+loginserver/loginserver
+loginserver/loginserver.exe
+loginserver/*.o
+loginserver/server.log
+
+# backups made by tools/patch_client_ip.py
+*.bak
+
+__pycache__/
