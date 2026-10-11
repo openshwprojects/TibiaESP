@@ -1,0 +1,90 @@
+/*
+ * config.h - all tweakable settings of the TibiaESP server.
+ *
+ * Everything is a plain #define so the same file works on a PC build and
+ * later on an ESP32 build without any runtime configuration parsing.
+ */
+#ifndef TIBIAESP_CONFIG_H
+#define TIBIAESP_CONFIG_H
+
+/* ---- network ---------------------------------------------------------- */
+
+/* Tibia clients always use 7171 for the login server. The game port is
+ * whatever the character list says; 7172 is the usual choice. */
+#define LOGIN_PORT              7171
+#define GAME_PORT               7172
+
+/* Address handed to the client in the character list. It must be reachable
+ * from the machine running Tibia.exe. */
+#define GAME_IP                 "192.168.0.213"
+
+/* Milliseconds to wait for a client's first packet before giving up. */
+#define CLIENT_TIMEOUT_MS       5000
+
+/* How often the server pings a player in the game world. */
+#define PING_INTERVAL_MS        5000
+
+/* Largest packet accepted from a client, and the output buffer size. The
+ * biggest thing we ever send is the initial 18x14 map (about 1.2 KB). */
+#define MAX_PACKET_IN           1024
+#define MAX_PACKET_OUT          2048
+
+/* ---- account and character -------------------------------------------- */
+
+/* The one test account this server accepts. Everything else is rejected. */
+#define TEST_ACCOUNT_NUMBER     1234u
+#define TEST_ACCOUNT_PASSWORD   "1234"
+
+#define GAME_WORLD_NAME         "TibiaESP"
+#define TEST_CHARACTER_NAME     "Test"
+#define PREMIUM_DAYS            0
+
+/* Message of the day shown by the login screen. The client only shows it
+ * when MOTD_NUMBER differs from the "LastMotD" value in its Tibia.cfg. */
+#define MOTD_NUMBER             1
+#define MOTD_TEXT               "Welcome to the TibiaESP login server!"
+
+/* Printed in the game window right after entering the world. */
+#define WELCOME_TEXT            "Welcome to TibiaESP. It is grass in every direction, forever."
+
+/* Accepted client protocol versions (770 = Tibia 7.7 ... 772 = Tibia 7.72). */
+#define MIN_CLIENT_VERSION      770
+#define MAX_CLIENT_VERSION      772
+
+/* ---- world ------------------------------------------------------------- */
+
+/* Client item id of the ground. 106 is plain grass in the 7.7 client (the
+ * CipSoft objects.srv lists it as "grass" with Waypoints=140). */
+#define GROUND_ITEM_ID          106
+#define GROUND_SPEED            140      /* "waypoints": bigger = slower */
+#define GROUND_FLOOR            7        /* surface level, the only floor */
+
+/* Where a character appears after logging in. */
+#define START_X                 1000
+#define START_Y                 1000
+
+/* ---- player ------------------------------------------------------------ */
+
+#define PLAYER_ID               0x10000001u
+#define PLAYER_LOOKTYPE         128      /* citizen outfit */
+#define PLAYER_LOOK_HEAD        78
+#define PLAYER_LOOK_BODY        69
+#define PLAYER_LOOK_LEGS        58
+#define PLAYER_LOOK_FEET        76
+#define PLAYER_SPEED            220      /* level 1 base speed */
+#define PLAYER_HEALTH           185
+#define PLAYER_MANA             35
+#define PLAYER_CAPACITY         420
+#define PLAYER_LEVEL            1
+#define PLAYER_SOUL             100
+
+/* ---- crypto ------------------------------------------------------------ */
+
+/* RSA key the client was built/patched with.
+ *   - undefined : CipSoft's original 7.7 key (unpatched client; this is
+ *                 the key the attached "Tibia 7.7" client carries).
+ *   - defined   : the classic OpenTibia key (clients patched by an OT
+ *                 "IP changer" tool). */
+/* #define RSA_USE_OTSERV_KEY */
+
+#endif /* TIBIAESP_CONFIG_H */

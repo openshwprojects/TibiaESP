@@ -1,5 +1,5 @@
 /*
- * net.h - the thin slice of BSD sockets the login server needs.
+ * net.h - the thin slice of BSD sockets the server needs.
  *
  * Implemented for Winsock (Windows), POSIX sockets (Linux/macOS) and lwIP
  * (ESP-IDF) in net.cpp; the rest of the server never touches a socket
@@ -33,5 +33,13 @@ int      net_recv_exact(net_sock s, uint8_t* buf, int len);
 int      net_send_all(net_sock s, const uint8_t* buf, int len);
 
 void     net_close(net_sock s);
+
+/* Wait until one of the sockets is readable (a listener becomes readable
+ * when a client connects) or timeout_ms elapses. Returns a bit mask with
+ * bit i set when socks[i] is readable, 0 on timeout, -1 on error. */
+int      net_select(const net_sock* socks, int count, int timeout_ms);
+
+/* Monotonic millisecond clock. Wraps after ~49 days: only use differences. */
+uint32_t net_now_ms(void);
 
 #endif /* TIBIAESP_NET_H */

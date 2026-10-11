@@ -17,6 +17,7 @@
 #  define NET_LAST_ERROR() ((int)WSAGetLastError())
 #elif defined(ESP_PLATFORM)
 #  include "lwip/sockets.h"
+#  include "esp_timer.h"
 #  include <errno.h>
 #  define NET_FD(s)      ((int)(s))
 #  define NET_CLOSE(s)   close(NET_FD(s))
@@ -24,11 +25,13 @@
 #else
 #  include <sys/types.h>
 #  include <sys/socket.h>
+#  include <sys/select.h>
 #  include <sys/time.h>
 #  include <netinet/in.h>
 #  include <arpa/inet.h>
 #  include <unistd.h>
 #  include <errno.h>
+#  include <time.h>
 #  define NET_FD(s)      ((int)(s))
 #  define NET_CLOSE(s)   close(NET_FD(s))
 #  define NET_LAST_ERROR() errno
@@ -151,4 +154,52 @@ void net_close(net_sock s)
     if (s != NET_INVALID_SOCK) {
         NET_CLOSE(s);
     }
+}
+
+int net_select(const net_sock* socks, int count, int timeout_ms)
+{
+    fd_set readfds;
+    FD_ZERO(&readfds);
+
+    int maxfd = -1;                 /* POSIX wants the highest fd + 1 */
+    for (int i = 0; i < count; ++i) {
+        FD_SET(NET_FD(socks[i]), &readfds);
+        if ((int)socks[i] > maxfd) {
+            maxfd = (int)socks[i];
+        }
+    }
+
+    struct timeval tv;
+    tv.tv_sec = timeout_ms / 1000;
+    tv.tv_usec = (timeout_ms % 1000) * 1000;
+
+    int r = select(maxfd + 1, &readfds, 0, 0, &tv);
+    if (r < 0) {
+        fprintf(stderr, "select() failed, error %d\n", NET_LAST_ERROR());
+        return -1;
+    }
+    if (r == 0) {
+        return 0;
+    }
+
+    int mask = 0;
+    for (int i = 0; i < count; ++i) {
+        if (FD_ISSET(NET_FD(socks[i]), &readfds)) {
+            mask |= 1 << i;
+        }
+    }
+    return mask;
+}
+
+uint32_t net_now_ms(void)
+{
+#if defined(_WIN32)
+    return (uint32_t)GetTickCount();
+#elif defined(ESP_PLATFORM)
+    return (uint32_t)(esp_timer_get_time() / 1000);
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint32_t)((uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u);
+#endif
 }

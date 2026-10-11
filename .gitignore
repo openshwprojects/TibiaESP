@@ -1,8 +1,11 @@
 # build output
-loginserver/loginserver
-loginserver/loginserver.exe
-loginserver/*.o
-loginserver/server.log
+server/tibiaesp
+server/tibiaesp.exe
+server/*.o
+server/server.log
+
+# local Tibia client binaries and generated automap cache
+Tibia 7.7/
 
 # backups made by tools/patch_client_ip.py
 *.bak
