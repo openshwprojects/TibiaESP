@@ -53,7 +53,8 @@ with the usual "Please enter a valid account number and password." dialog.
 1. Start `tibiaesp.exe`.
 2. Run `Tibia 7.7/Tibia.exe`, log in with `1234` / `1234`, pick `Test`.
 3. You stand on grass that goes on forever. Walking (keys and click-to-walk),
-   turning, looking at the ground and talking work. There are no items,
+   turning, looking at the ground and talking work. Say `!effects` to display
+   six sample magic effects and yellow animated text. There are no items,
    creatures, stairs or other players: one session at a time, and a new
    connection replaces the previous one.
 

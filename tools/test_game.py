@@ -2,7 +2,7 @@
 """Fake Tibia 7.72 client for the game server.
 
 Logs a character into the game world, decodes the initial map, walks a few
-steps, turns, says, whispers and yells, answers one ping and logs out again.
+steps, turns, speech and visual effects, answers one ping and logs out again.
 
 Usage:
     test_game.py [host] [account] [password] [character] [--v770]
@@ -83,6 +83,8 @@ class Client:
         self.tiles_seen = 0
         self.creatures = []
         self.speech = []
+        self.magic_effects = []
+        self.animated_texts = []
         self.events = []
 
     # -- map ---------------------------------------------------------------
@@ -178,6 +180,17 @@ class Client:
             elif op == 0x82:
                 self.events.append("world light %d/%d" % (body[pos], body[pos + 1]))
                 pos += 2
+            elif op == 0x83:
+                x, y, z, effect = struct.unpack_from("<HHBB", body, pos)
+                pos += 6
+                self.magic_effects.append(((x, y, z), effect))
+                self.events.append("magic effect %d at %d,%d,%d" % (effect, x, y, z))
+            elif op == 0x84:
+                x, y, z, color = struct.unpack_from("<HHBB", body, pos)
+                pos += 6
+                text, pos = read_string(body, pos)
+                self.animated_texts.append(((x, y, z), color, text))
+                self.events.append("animated text color %d at %d,%d,%d: %s" % (color, x, y, z, text))
             elif op == 0x8D:
                 pos += 6
             elif op == 0xA0:
@@ -274,6 +287,29 @@ def main(argv):
         if statement_id == 0 or speaker != character or received_kind != kind or received_text != expected_text:
             print("    bad speech response: %r" % (client.speech[-1],))
             return 1
+
+    print("effects test:")
+    x, y, z = client.pos
+    before_effects = len(client.magic_effects)
+    before_texts = len(client.animated_texts)
+    sock.sendall(frame(b"\x96\x01" + pack_string("!effects"), key))
+    client.parse(read_frame(sock, key))
+    client.flush()
+    expected_effects = [
+        ((x - 2, y - 1, z), 3),
+        ((x,     y - 1, z), 5),
+        ((x + 2, y - 1, z), 7),
+        ((x - 2, y + 1, z), 8),
+        ((x,     y + 1, z), 11),
+        ((x + 2, y + 1, z), 13),
+    ]
+    if client.magic_effects[before_effects:] != expected_effects:
+        print("    bad magic effects: %r" % (client.magic_effects[before_effects:],))
+        return 1
+    expected_text = ((x, y, z), 210, "Effects OK")
+    if client.animated_texts[before_texts:] != [expected_text]:
+        print("    bad animated text: %r" % (client.animated_texts[before_texts:],))
+        return 1
 
     print("look at the ground:")
     sock.sendall(frame(b"\x8C" + struct.pack("<HHBHB", client.pos[0], client.pos[1], client.pos[2], 106, 0), key))

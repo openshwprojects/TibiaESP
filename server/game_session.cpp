@@ -50,6 +50,8 @@
 #define SERVER_CREATURE_MOVE    0x6D
 #define SERVER_INVENTORY_EMPTY  0x79
 #define SERVER_WORLD_LIGHT      0x82
+#define SERVER_MAGIC_EFFECT     0x83
+#define SERVER_ANIMATED_TEXT    0x84
 #define SERVER_CREATURE_LIGHT   0x8D
 #define SERVER_STATS            0xA0
 #define SERVER_SKILLS           0xA1
@@ -74,6 +76,16 @@
 #define TALKTYPE_CHANNEL_R1     0x0A
 #define TALKTYPE_PRIVATE_RED    0x0B
 #define TALKTYPE_CHANNEL_R2     0x0E
+
+/* Internal 7.72 effect ids. The protocol sends each value plus one. */
+#define EFFECT_PUFF             0x02
+#define EFFECT_EXPLOSION_AREA   0x04
+#define EFFECT_FIRE_AREA        0x06
+#define EFFECT_YELLOW_RINGS     0x07
+#define EFFECT_TELEPORT         0x0A
+#define EFFECT_MAGIC_ENERGY     0x0C
+
+#define TEXTCOLOR_YELLOW        210
 
 /* Directions as numbered by the client. */
 #define DIR_NORTH               0
@@ -582,6 +594,47 @@ static void send_spatial_speech(GameSession* s, uint8_t type, const char* text)
     out_send(s, &w);
 }
 
+static void add_magic_effect(NetMsgWriter* w, int x, int y, int z, uint8_t effect)
+{
+    nmw_u8(w, SERVER_MAGIC_EFFECT);
+    add_position(w, x, y, z);
+    nmw_u8(w, (uint8_t)(effect + 1));
+}
+
+static void add_animated_text(NetMsgWriter* w, int x, int y, int z,
+                              uint8_t color, const char* text)
+{
+    nmw_u8(w, SERVER_ANIMATED_TEXT);
+    add_position(w, x, y, z);
+    nmw_u8(w, color);
+    nmw_string(w, text);
+}
+
+static void send_effect_test(GameSession* s)
+{
+    static const struct {
+        int8_t dx;
+        int8_t dy;
+        uint8_t effect;
+    } effects[] = {
+        {-2, -1, EFFECT_PUFF},
+        { 0, -1, EFFECT_EXPLOSION_AREA},
+        { 2, -1, EFFECT_FIRE_AREA},
+        {-2,  1, EFFECT_YELLOW_RINGS},
+        { 0,  1, EFFECT_TELEPORT},
+        { 2,  1, EFFECT_MAGIC_ENERGY}
+    };
+
+    NetMsgWriter w;
+    out_begin(&w);
+    for (unsigned i = 0; i < sizeof(effects) / sizeof(effects[0]); ++i) {
+        add_magic_effect(&w, s->x + effects[i].dx, s->y + effects[i].dy,
+                         s->z, effects[i].effect);
+    }
+    add_animated_text(&w, s->x, s->y, s->z, TEXTCOLOR_YELLOW, "Effects OK");
+    out_send(s, &w);
+}
+
 static void handle_say(GameSession* s, NetMsgReader* r)
 {
     uint8_t type = nmr_u8(r);
@@ -599,6 +652,12 @@ static void handle_say(GameSession* s, NetMsgReader* r)
 
     if (type != TALKTYPE_SAY && type != TALKTYPE_WHISPER && type != TALKTYPE_YELL) {
         printf("[%s] unsupported talk type 0x%02X ignored\n", s->peer_ip, (unsigned)type);
+        return;
+    }
+
+    if (type == TALKTYPE_SAY && strcmp(text, "!effects") == 0) {
+        printf("[%s] %s runs the effects test\n", s->peer_ip, s->name);
+        send_effect_test(s);
         return;
     }
 
