@@ -2,7 +2,8 @@
 """Fake Tibia 7.72 client for the game server.
 
 Logs a character into the game world, decodes the initial map, walks a few
-steps, turns, speech and visual effects, answers one ping and logs out again.
+inventory and nested containers, movement, speech and visual effects, then
+answers one ping and logs out again.
 
 Usage:
     test_game.py [host] [account] [password] [character] [--v770]
@@ -26,6 +27,8 @@ GAME_PORT = 7172
 VERSION = 772
 
 DIR_NAMES = ["north", "east", "south", "west", "southwest", "southeast", "northwest", "northeast"]
+# Client sprite ids whose Tibia.dat metadata requires a subtype byte.
+STACKABLE_ITEMS = {3031, 3447, 3577, 3585, 3600}
 
 
 def xtea_encrypt(buf, key):
@@ -44,6 +47,16 @@ def xtea_encrypt(buf, key):
 def pack_string(s):
     data = s.encode("latin-1")
     return struct.pack("<H", len(data)) + data
+
+
+def read_item(buf, pos):
+    (item_id,) = struct.unpack_from("<H", buf, pos)
+    pos += 2
+    count = 0
+    if item_id in STACKABLE_ITEMS:
+        count = buf[pos]
+        pos += 1
+    return (item_id, count), pos
 
 
 def frame(payload, key):
@@ -74,6 +87,14 @@ def build_game_login(account, password, character, key, v770=False):
     return struct.pack("<H", len(payload)) + payload
 
 
+def move_thing(from_pos, sprite_id, from_stackpos, to_pos, count):
+    return b"\x78" + struct.pack(
+        "<HHBHBHHBB",
+        from_pos[0], from_pos[1], from_pos[2], sprite_id, from_stackpos,
+        to_pos[0], to_pos[1], to_pos[2], count,
+    )
+
+
 class Client:
     """Decodes server packets the way the real client would."""
 
@@ -82,9 +103,12 @@ class Client:
         self.player_id = None
         self.tiles_seen = 0
         self.creatures = []
+        self.inventory = {}
+        self.containers = {}
         self.speech = []
         self.magic_effects = []
         self.animated_texts = []
+        self.text_messages = []
         self.events = []
 
     # -- map ---------------------------------------------------------------
@@ -175,8 +199,38 @@ class Client:
                 pos += 11
                 self.pos = (nx, ny, nz)
                 self.events.append("creature moves %d,%d,%d -> %d,%d,%d" % (ox, oy, oz, nx, ny, nz))
-            elif op == 0x79:
+            elif op == 0x6E:
+                cid = body[pos]
                 pos += 1
+                (container_item,) = struct.unpack_from("<H", body, pos)
+                pos += 2
+                name, pos = read_string(body, pos)
+                capacity, has_parent, item_count = struct.unpack_from("<BBB", body, pos)
+                pos += 3
+                items = []
+                for _ in range(item_count):
+                    item, pos = read_item(body, pos)
+                    items.append(item)
+                self.containers[cid] = {
+                    "item": container_item,
+                    "name": name,
+                    "capacity": capacity,
+                    "has_parent": bool(has_parent),
+                    "items": items,
+                }
+                self.events.append("container %d: %s (%d/%d items%s)" % (
+                    cid, name, item_count, capacity, ", has parent" if has_parent else ""))
+            elif op == 0x78:
+                slot = body[pos]
+                pos += 1
+                item, pos = read_item(body, pos)
+                self.inventory[slot] = item
+                self.events.append("inventory slot %d: item %d%s" % (
+                    slot, item[0], " x%d" % item[1] if item[1] else ""))
+            elif op == 0x79:
+                slot = body[pos]
+                pos += 1
+                self.inventory.pop(slot, None)
             elif op == 0x82:
                 self.events.append("world light %d/%d" % (body[pos], body[pos + 1]))
                 pos += 2
@@ -219,6 +273,7 @@ class Client:
                 kind = body[pos]
                 pos += 1
                 text, pos = read_string(body, pos)
+                self.text_messages.append((kind, text))
                 self.events.append("message (type 0x%02X): %s" % (kind, text))
             elif op == 0xB5:
                 self.events.append("walk cancelled, facing %s" % DIR_NAMES[body[pos]])
@@ -256,6 +311,114 @@ def main(argv):
     if client.player_id is None:
         print("no init packet received, giving up")
         return 1
+
+    expected_inventory = {
+        1: (3351, 0), 2: (3572, 0), 3: (2854, 0), 4: (3358, 0),
+        5: (3264, 0), 6: (3412, 0), 7: (3362, 0), 8: (3552, 0),
+        9: (3007, 0), 10: (3447, 100),
+    }
+    if client.inventory != expected_inventory:
+        print("bad initial inventory: %r" % (client.inventory,))
+        return 1
+
+    print("open backpack:")
+    sock.sendall(frame(b"\x82" + struct.pack("<HHBHBB", 0xFFFF, 3, 0, 2854, 0, 0), key))
+    client.parse(read_frame(sock, key))
+    client.flush()
+    backpack = client.containers.get(0)
+    if not backpack or backpack["item"] != 2854 or backpack["capacity"] != 20 or backpack["has_parent"]:
+        print("    bad backpack header: %r" % (backpack,))
+        return 1
+    if backpack["items"] != [(3003, 0), (3031, 75), (2853, 0), (3577, 1)]:
+        print("    bad backpack contents: %r" % (backpack["items"],))
+        return 1
+
+    print("open nested bag:")
+    sock.sendall(frame(b"\x82" + struct.pack("<HHBHBB", 0xFFFF, 0x40, 2, 2853, 0, 1), key))
+    client.parse(read_frame(sock, key))
+    client.flush()
+    bag = client.containers.get(1)
+    if not bag or bag["item"] != 2853 or bag["capacity"] != 8 or not bag["has_parent"]:
+        print("    bad nested bag header: %r" % (bag,))
+        return 1
+    if bag["items"] != [(3031, 37), (3585, 1), (3600, 1), (3447, 20)]:
+        print("    bad nested bag contents: %r" % (bag["items"],))
+        return 1
+
+    print("refresh nested bag:")
+    sock.sendall(frame(b"\xCA\x01", key))
+    client.parse(read_frame(sock, key))
+    client.flush()
+    if client.containers.get(1) != bag:
+        print("    refreshed bag changed: %r" % (client.containers.get(1),))
+        return 1
+
+    print("navigate nested bag up:")
+    sock.sendall(frame(b"\x88\x01", key))
+    client.parse(read_frame(sock, key))
+    client.flush()
+    if client.containers.get(1, {}).get("item") != 2854:
+        print("    parent backpack was not opened in window 1")
+        return 1
+
+    print("look at equipped helmet:")
+    before_messages = len(client.text_messages)
+    sock.sendall(frame(b"\x8C" + struct.pack("<HHBHB", 0xFFFF, 1, 0, 3351, 0), key))
+    client.parse(read_frame(sock, key))
+    client.flush()
+    if client.text_messages[before_messages:] != [(0x16, "You see a steel helmet.")]:
+        print("    bad inventory look response: %r" % (client.text_messages[before_messages:],))
+        return 1
+
+    print("move helmet into backpack:")
+    sock.sendall(frame(move_thing((0xFFFF, 1, 0), 3351, 0,
+                                  (0xFFFF, 0x40, 0xFF), 1), key))
+    client.parse(read_frame(sock, key))
+    client.flush()
+    if 1 in client.inventory or client.containers[0]["items"][-1] != (3351, 0):
+        print("    helmet did not move into backpack")
+        return 1
+
+    print("move helmet back to equipment:")
+    sock.sendall(frame(move_thing((0xFFFF, 0x40, 4), 3351, 0,
+                                  (0xFFFF, 1, 0), 1), key))
+    client.parse(read_frame(sock, key))
+    client.flush()
+    if client.inventory.get(1) != (3351, 0) or len(client.containers[0]["items"]) != 4:
+        print("    helmet did not move back to slot 1")
+        return 1
+
+    print("exchange occupied equipment slots:")
+    sock.sendall(frame(move_thing((0xFFFF, 5, 0), 3264, 0,
+                                  (0xFFFF, 1, 0), 1), key))
+    client.parse(read_frame(sock, key))
+    client.flush()
+    if client.inventory.get(1) != (3264, 0) or client.inventory.get(5) != (3351, 0):
+        print("    equipment exchange failed: %r" % (client.inventory,))
+        return 1
+    sock.sendall(frame(move_thing((0xFFFF, 5, 0), 3351, 0,
+                                  (0xFFFF, 1, 0), 1), key))
+    client.parse(read_frame(sock, key))
+    client.flush()
+
+    print("split and merge arrow stack:")
+    sock.sendall(frame(move_thing((0xFFFF, 10, 0), 3447, 0,
+                                  (0xFFFF, 0x40, 0xFF), 20), key))
+    client.parse(read_frame(sock, key))
+    client.flush()
+    if client.inventory.get(10) != (3447, 80) or client.containers[0]["items"][-1] != (3447, 20):
+        print("    arrow split failed")
+        return 1
+    sock.sendall(frame(move_thing((0xFFFF, 0x40, 4), 3447, 0,
+                                  (0xFFFF, 10, 0), 20), key))
+    client.parse(read_frame(sock, key))
+    client.flush()
+    if client.inventory.get(10) != (3447, 100) or len(client.containers[0]["items"]) != 4:
+        print("    arrow merge failed")
+        return 1
+
+    sock.sendall(frame(b"\x87\x00", key))
+    sock.sendall(frame(b"\x87\x01", key))
 
     steps = [(b"\x65", "north"), (b"\x66", "east"), (b"\x6B", "southeast"), (b"\x68", "west")]
     for opcode, name in steps:
@@ -309,6 +472,38 @@ def main(argv):
     expected_text = ((x, y, z), 210, "Effects OK")
     if client.animated_texts[before_texts:] != [expected_text]:
         print("    bad animated text: %r" % (client.animated_texts[before_texts:],))
+        return 1
+
+    print("all effects test:")
+    before_effects = len(client.magic_effects)
+    before_texts = len(client.animated_texts)
+    sock.sendall(frame(b"\x96\x01" + pack_string("!effects all"), key))
+    client.parse(read_frame(sock, key))
+    client.flush()
+    expected_effects = [
+        ((x + (effect % 5 - 2) * 2, y + (effect // 5 - 2) * 2, z), effect + 1)
+        for effect in range(25)
+    ]
+    if client.magic_effects[before_effects:] != expected_effects:
+        print("    bad full effects grid: %r" % (client.magic_effects[before_effects:],))
+        return 1
+    expected_text = ((x, y - 5, z), 210, "Effects 0-24")
+    if client.animated_texts[before_texts:] != [expected_text]:
+        print("    bad full-grid label: %r" % (client.animated_texts[before_texts:],))
+        return 1
+
+    print("single effect test:")
+    before_effects = len(client.magic_effects)
+    before_texts = len(client.animated_texts)
+    sock.sendall(frame(b"\x96\x01" + pack_string("!effect 17"), key))
+    client.parse(read_frame(sock, key))
+    client.flush()
+    if client.magic_effects[before_effects:] != [((x, y, z), 18)]:
+        print("    bad single effect: %r" % (client.magic_effects[before_effects:],))
+        return 1
+    expected_text = ((x, y, z), 210, "Effect 17")
+    if client.animated_texts[before_texts:] != [expected_text]:
+        print("    bad single-effect label: %r" % (client.animated_texts[before_texts:],))
         return 1
 
     print("look at the ground:")

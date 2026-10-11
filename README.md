@@ -23,7 +23,7 @@ tools/
   test_login.py         fake client: logs in, prints the character list
   test_game.py          fake client: enters the world, walks, talks, logs out
   gen_rsa_keys.py       regenerates server/rsa_keys.h from the primes
-Tibia 7.7/              throwaway 7.72 client, already patched to 192.168.0.213
+Tibia 7.7/              Tibia 7.70 client, already patched to 192.168.0.213
 ```
 
 ## Build and run (Windows, MSYS2/MinGW g++)
@@ -53,10 +53,14 @@ with the usual "Please enter a valid account number and password." dialog.
 1. Start `tibiaesp.exe`.
 2. Run `Tibia 7.7/Tibia.exe`, log in with `1234` / `1234`, pick `Test`.
 3. You stand on grass that goes on forever. Walking (keys and click-to-walk),
-   turning, looking at the ground and talking work. Say `!effects` to display
-   six sample magic effects and yellow animated text. There are no items,
-   creatures, stairs or other players: one session at a time, and a new
-   connection replaces the previous one.
+   turning, looking and talking work. Sample equipment fills all ten inventory
+   slots; double-click the backpack to open it and its nested bag. Items can
+   be dragged between equipment slots and open containers, including splitting
+   and merging stacks. Say
+   `!effects` to display six sample magic effects, `!effects all` for all 25
+   effects in a grid, or `!effect 0-24` to inspect one effect. There are no
+   ground items, creatures, stairs or other players: one session at a time,
+   and a new connection replaces the previous one.
 
 If a client on another machine cannot connect, allow `tibiaesp.exe` through
 the Windows firewall (TCP 7171 and 7172).
@@ -115,6 +119,8 @@ accepts both. It answers with one frame holding:
 |--------|----------------------------------------------------------------|
 | 0x0A   | u32 player id, u16 beat (50), u8 can report bugs               |
 | 0x64   | position, then the 18x14 map around it (see below)             |
+| 0x6E   | u8 window, item, str name, u8 capacity/parent/count, items      |
+| 0x78   | u8 slot, item: populated inventory slot                        |
 | 0x79   | u8 slot: empty inventory slot, sent for slots 1..10            |
 | 0xA0   | hp, max hp, cap (u16), exp (u32), level u16+u8, mana, max mana, magic level u8+u8, soul u8 |
 | 0xA1   | 7 x (u8 skill level, u8 percent)                               |
@@ -139,6 +145,13 @@ west, 1x14). Turning is `0x6F..0x72` in, `0x6B, position, u8 stack, u16
 in, `0xAA, u32 statement id, str name, u8 type, position, str text` out.
 Types 1, 2 and 3 are say, whisper and yell respectively. `0x1E` is the ping in
 both directions, `0x14` from the client is logout.
+
+Items use two identifiers. The static sample inventory stores the OpenTibia
+server id for game logic and the mapped 7.70 client id sent on the wire. Its
+metadata also decides whether a subtype byte is required; stack counts are not
+inferred from whether the count happens to be nonzero. Each session owns about
+171 bytes of fixed-size item/container state in total, including its 16 client
+window ids; no heap allocation or item-tree copying is used while moving items.
 
 ## ESP32 notes
 

@@ -33,9 +33,14 @@
 #define CLIENT_TURN_EAST        0x70
 #define CLIENT_TURN_SOUTH       0x71
 #define CLIENT_TURN_WEST        0x72
+#define CLIENT_MOVE_THING       0x78
+#define CLIENT_USE_ITEM         0x82
+#define CLIENT_CLOSE_CONTAINER  0x87
+#define CLIENT_UP_CONTAINER     0x88
 #define CLIENT_LOOK             0x8C
 #define CLIENT_SAY              0x96
 #define CLIENT_FIGHT_MODES      0xA0
+#define CLIENT_REFRESH_CONTAINER 0xCA
 
 /* server -> client */
 #define SERVER_INIT             0x0A
@@ -48,7 +53,6 @@
 #define SERVER_MAP_COL_WEST     0x68
 #define SERVER_CREATURE_TURN    0x6B
 #define SERVER_CREATURE_MOVE    0x6D
-#define SERVER_INVENTORY_EMPTY  0x79
 #define SERVER_WORLD_LIGHT      0x82
 #define SERVER_MAGIC_EFFECT     0x83
 #define SERVER_ANIMATED_TEXT    0x84
@@ -84,6 +88,7 @@
 #define EFFECT_YELLOW_RINGS     0x07
 #define EFFECT_TELEPORT         0x0A
 #define EFFECT_MAGIC_ENERGY     0x0C
+#define EFFECT_COUNT            25
 
 #define TEXTCOLOR_YELLOW        210
 
@@ -281,10 +286,7 @@ static void send_initial_state(GameSession* s)
     add_position(&w, s->x, s->y, s->z);
     add_map(&w, s, s->x - 8, s->y - 6, s->z, VIEWPORT_WIDTH, VIEWPORT_HEIGHT);
 
-    for (int slot = 1; slot <= 10; ++slot) {
-        nmw_u8(&w, SERVER_INVENTORY_EMPTY);
-        nmw_u8(&w, (uint8_t)slot);
-    }
+    inventory_write_initial(&s->inventory, &w);
 
     nmw_u8(&w, SERVER_STATS);
     nmw_u16(&w, PLAYER_HEALTH);
@@ -610,7 +612,7 @@ static void add_animated_text(NetMsgWriter* w, int x, int y, int z,
     nmw_string(w, text);
 }
 
-static void send_effect_test(GameSession* s)
+static void send_sample_effects(GameSession* s)
 {
     static const struct {
         int8_t dx;
@@ -635,6 +637,58 @@ static void send_effect_test(GameSession* s)
     out_send(s, &w);
 }
 
+static void send_all_effects(GameSession* s)
+{
+    NetMsgWriter w;
+    out_begin(&w);
+    for (uint8_t effect = 0; effect < EFFECT_COUNT; ++effect) {
+        int x = s->x + ((effect % 5) - 2) * 2;
+        int y = s->y + ((effect / 5) - 2) * 2;
+        add_magic_effect(&w, x, y, s->z, effect);
+    }
+    add_animated_text(&w, s->x, s->y - 5, s->z,
+                      TEXTCOLOR_YELLOW, "Effects 0-24");
+    out_send(s, &w);
+}
+
+static void send_one_effect(GameSession* s, uint8_t effect)
+{
+    char label[32];
+    sprintf(label, "Effect %u", (unsigned)effect);
+
+    NetMsgWriter w;
+    out_begin(&w);
+    add_magic_effect(&w, s->x, s->y, s->z, effect);
+    add_animated_text(&w, s->x, s->y, s->z, TEXTCOLOR_YELLOW, label);
+    out_send(s, &w);
+}
+
+static int handle_effect_command(GameSession* s, const char* text)
+{
+    if (strcmp(text, "!effects") == 0) {
+        printf("[%s] %s runs the sample effects test\n", s->peer_ip, s->name);
+        send_sample_effects(s);
+        return 1;
+    }
+    if (strcmp(text, "!effects all") == 0) {
+        printf("[%s] %s runs the full effects test\n", s->peer_ip, s->name);
+        send_all_effects(s);
+        return 1;
+    }
+    if (strncmp(text, "!effect", 7) == 0) {
+        unsigned effect;
+        char extra;
+        if (sscanf(text, "!effect %u %c", &effect, &extra) == 1 && effect < EFFECT_COUNT) {
+            printf("[%s] %s tests effect %u\n", s->peer_ip, s->name, effect);
+            send_one_effect(s, (uint8_t)effect);
+        } else {
+            send_text(s, MESSAGE_EVENT_DEFAULT, "Usage: !effect 0-24");
+        }
+        return 1;
+    }
+    return 0;
+}
+
 static void handle_say(GameSession* s, NetMsgReader* r)
 {
     uint8_t type = nmr_u8(r);
@@ -655,9 +709,7 @@ static void handle_say(GameSession* s, NetMsgReader* r)
         return;
     }
 
-    if (type == TALKTYPE_SAY && strcmp(text, "!effects") == 0) {
-        printf("[%s] %s runs the effects test\n", s->peer_ip, s->name);
-        send_effect_test(s);
+    if (type == TALKTYPE_SAY && handle_effect_command(s, text)) {
         return;
     }
 
@@ -667,6 +719,112 @@ static void handle_say(GameSession* s, NetMsgReader* r)
 
     printf("[%s] %s %s: %s\n", s->peer_ip, s->name, talk_type_name(type), text);
     send_spatial_speech(s, type, text);
+}
+
+/* ---- inventory and containers --------------------------------------------- */
+
+static void handle_move_thing(GameSession* s, NetMsgReader* r)
+{
+    uint16_t from_x = nmr_u16(r);
+    uint16_t from_y = nmr_u16(r);
+    uint8_t from_z = nmr_u8(r);
+    uint16_t sprite_id = nmr_u16(r);
+    uint8_t from_stackpos = nmr_u8(r);
+    uint16_t to_x = nmr_u16(r);
+    uint16_t to_y = nmr_u16(r);
+    uint8_t to_z = nmr_u8(r);
+    uint8_t count = nmr_u8(r);
+    if (r->error) {
+        return;
+    }
+
+    NetMsgWriter w;
+    out_begin(&w);
+    if (inventory_move(&s->inventory, &w,
+                       from_x, from_y, from_z, sprite_id, from_stackpos,
+                       to_x, to_y, to_z, count)) {
+        printf("[%s] %s moves inventory item %u\n",
+               s->peer_ip, s->name, (unsigned)sprite_id);
+        out_send(s, &w);
+    }
+}
+
+static void handle_use_item(GameSession* s, NetMsgReader* r)
+{
+    uint16_t x = nmr_u16(r);
+    uint16_t y = nmr_u16(r);
+    uint8_t z = nmr_u8(r);
+    uint16_t sprite_id = nmr_u16(r);
+    uint8_t stackpos = nmr_u8(r);
+    uint8_t window_id = nmr_u8(r);
+    (void)stackpos;
+    if (r->error) {
+        return;
+    }
+
+    NetMsgWriter w;
+    out_begin(&w);
+    if (inventory_open(&s->inventory, &w, x, y, z, sprite_id, window_id)) {
+        printf("[%s] %s opens container %u\n",
+               s->peer_ip, s->name, (unsigned)window_id);
+        out_send(s, &w);
+    }
+}
+
+static void handle_close_container(GameSession* s, NetMsgReader* r)
+{
+    uint8_t window_id = nmr_u8(r);
+    if (!r->error) {
+        inventory_close(&s->inventory, window_id);
+    }
+}
+
+static void handle_up_container(GameSession* s, NetMsgReader* r)
+{
+    uint8_t window_id = nmr_u8(r);
+    if (r->error) {
+        return;
+    }
+    NetMsgWriter w;
+    out_begin(&w);
+    if (inventory_up(&s->inventory, &w, window_id)) {
+        out_send(s, &w);
+    }
+}
+
+static void handle_refresh_container(GameSession* s, NetMsgReader* r)
+{
+    uint8_t window_id = nmr_u8(r);
+    if (r->error) {
+        return;
+    }
+    NetMsgWriter w;
+    out_begin(&w);
+    if (inventory_refresh(&s->inventory, &w, window_id)) {
+        out_send(s, &w);
+    }
+}
+
+static void handle_look(GameSession* s, NetMsgReader* r)
+{
+    uint16_t x = nmr_u16(r);
+    uint16_t y = nmr_u16(r);
+    uint8_t z = nmr_u8(r);
+    uint16_t sprite_id = nmr_u16(r);
+    uint8_t stackpos = nmr_u8(r);
+    (void)stackpos;
+    if (r->error) {
+        return;
+    }
+
+    const InventoryItem* item = inventory_find(&s->inventory, x, y, z);
+    if (item && inventory_client_id(item) == sprite_id) {
+        char text[128];
+        inventory_look_text(item, text, sizeof(text));
+        send_text(s, MESSAGE_INFO_DESCR, text);
+    } else if (x != 0xFFFF) {
+        send_text(s, MESSAGE_INFO_DESCR, "You see grass. It goes on forever.");
+    }
 }
 
 /* ---- dispatch -------------------------------------------------------------- */
@@ -721,8 +879,24 @@ static void handle_packet(GameSession* s, const uint8_t* in, int inlen, uint32_t
     case CLIENT_TURN_SOUTH:     do_turn(s, DIR_SOUTH);        break;
     case CLIENT_TURN_WEST:      do_turn(s, DIR_WEST);         break;
 
+    case CLIENT_MOVE_THING:
+        handle_move_thing(s, &r);
+        break;
+
+    case CLIENT_USE_ITEM:
+        handle_use_item(s, &r);
+        break;
+
+    case CLIENT_CLOSE_CONTAINER:
+        handle_close_container(s, &r);
+        break;
+
+    case CLIENT_UP_CONTAINER:
+        handle_up_container(s, &r);
+        break;
+
     case CLIENT_LOOK:
-        send_text(s, MESSAGE_INFO_DESCR, "You see grass. It goes on forever.");
+        handle_look(s, &r);
         break;
 
     case CLIENT_SAY:
@@ -731,6 +905,10 @@ static void handle_packet(GameSession* s, const uint8_t* in, int inlen, uint32_t
 
     case CLIENT_FIGHT_MODES:
         break;                              /* u8 fight, u8 chase, u8 secure: nothing to fight */
+
+    case CLIENT_REFRESH_CONTAINER:
+        handle_refresh_container(s, &r);
+        break;
 
     default:
         printf("[%s] unhandled opcode 0x%02X (%d bytes), ignored\n", s->peer_ip, (unsigned)opcode, inlen);
@@ -748,6 +926,7 @@ void game_session_init(GameSession* s)
 {
     memset(s, 0, sizeof(*s));
     s->sock = NET_INVALID_SOCK;
+    inventory_state_init(&s->inventory);
 }
 
 void game_session_start(GameSession* s, net_sock sock, const char* peer_ip)

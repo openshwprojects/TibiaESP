@@ -21,6 +21,7 @@
 
 #include <stdint.h>
 
+#include "inventory.h"
 #include "net.h"
 
 #define WALK_QUEUE_SIZE 32
@@ -38,6 +39,7 @@ struct GameSession {
     uint8_t  z;
     uint8_t  dir;                   /* 0 north, 1 east, 2 south, 3 west */
     int      client_knows_player;   /* creature already described in full */
+    InventoryState inventory;       /* fixed-size equipment/container state */
 
     uint8_t  walk_queue[WALK_QUEUE_SIZE];
     int      walk_count;
