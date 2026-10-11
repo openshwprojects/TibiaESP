@@ -26,11 +26,14 @@ net_sock net_accept(net_sock listener, char* peer_ip, int peer_ip_cap);
 
 void     net_set_recv_timeout(net_sock s, int milliseconds);
 
-/* Read exactly len bytes. Returns 1 on success, 0 on timeout/close/error. */
-int      net_recv_exact(net_sock s, uint8_t* buf, int len);
+/* Read whatever is currently available. Call only after net_select() says
+ * the socket is readable; this never waits for the rest of an application
+ * packet. Returns bytes read, 0 on close, -1 on error. */
+int      net_recv_some(net_sock s, uint8_t* buf, int capacity);
 
-/* Write all len bytes. Returns 1 on success. */
-int      net_send_all(net_sock s, const uint8_t* buf, int len);
+/* Write all len bytes within one total deadline. Returns 1 on success. */
+int      net_send_all(net_sock s, const uint8_t* buf, int len,
+                      int timeout_ms);
 
 void     net_close(net_sock s);
 

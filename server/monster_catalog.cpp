@@ -1,0 +1,1288 @@
+/*
+ * monster_catalog.cpp - see monster_catalog.h
+ */
+#include "monster_catalog.h"
+#include "config.h"
+
+#include <errno.h>
+#include <limits.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <dirent.h>
+#endif
+
+#define MONSTER_PATH_CAPACITY       512
+#define MONSTER_FILE_NAME_CAPACITY   64
+#define MONSTER_FILE_CAPACITY     16384
+#define MONSTER_TOKEN_CAPACITY       64
+#define MONSTER_ERROR_CAPACITY      256
+
+enum MonsterTokenType {
+    MONSTER_TOKEN_END,
+    MONSTER_TOKEN_IDENTIFIER,
+    MONSTER_TOKEN_NUMBER,
+    MONSTER_TOKEN_STRING,
+    MONSTER_TOKEN_SYMBOL,
+    MONSTER_TOKEN_INVALID
+};
+
+struct MonsterToken {
+    int type;
+    long number;
+    char symbol;
+    char text[MONSTER_TOKEN_CAPACITY];
+};
+
+struct MonsterLexer {
+    const char* cursor;
+    const char* end;
+    int line;
+};
+
+struct MonsterParser {
+    MonsterLexer lexer;
+    MonsterToken token;
+    const char* file_name;
+    int failed;
+};
+
+struct MonsterIndexEntry {
+    char file_name[MONSTER_FILE_NAME_CAPACITY];
+    char lookup_name[MONSTER_CATALOG_NAME_CAPACITY];
+    char file_stem[MONSTER_CATALOG_NAME_CAPACITY];
+    uint16_t race_number;
+    uint8_t loaded;
+};
+
+static MonsterIndexEntry g_index[MONSTER_CATALOG_MAX_MONSTERS];
+static MonsterDefinition g_definitions[MONSTER_CATALOG_MAX_MONSTERS];
+static MonsterHomeDefinition g_homes[MONSTER_HOME_CATALOG_MAX_HOMES];
+static MonsterDefinition g_fallback;
+static char g_monster_dir[MONSTER_PATH_CAPACITY];
+static char g_file_buffer[MONSTER_FILE_CAPACITY];
+static char g_last_error[MONSTER_ERROR_CAPACITY];
+static unsigned g_index_count;
+static unsigned g_loaded_count;
+static unsigned g_home_count;
+static int g_ready;
+static int g_home_ready;
+static int g_fallback_ready;
+
+static char ascii_lower(char c)
+{
+    if (c >= 'A' && c <= 'Z') {
+        return (char)(c + ('a' - 'A'));
+    }
+    return c;
+}
+
+static int ascii_is_alpha(char c)
+{
+    c = ascii_lower(c);
+    return c >= 'a' && c <= 'z';
+}
+
+static int ascii_is_digit(char c)
+{
+    return c >= '0' && c <= '9';
+}
+
+static int ascii_is_space(char c)
+{
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+static int copy_text(char* out, unsigned outcap, const char* text)
+{
+    size_t length;
+    if (!out || outcap == 0 || !text) {
+        return 0;
+    }
+    length = strlen(text);
+    if (length >= outcap) {
+        return 0;
+    }
+    memcpy(out, text, length + 1);
+    return 1;
+}
+
+static int normalize_name(char* out, unsigned outcap, const char* name)
+{
+    const char* begin;
+    const char* end;
+    unsigned length;
+    if (!out || outcap == 0 || !name) {
+        return 0;
+    }
+    begin = name;
+    while (*begin && ascii_is_space(*begin)) {
+        ++begin;
+    }
+    end = begin + strlen(begin);
+    while (end > begin && ascii_is_space(end[-1])) {
+        --end;
+    }
+    length = (unsigned)(end - begin);
+    if (length == 0 || length >= outcap) {
+        return 0;
+    }
+    for (unsigned i = 0; i < length; ++i) {
+        out[i] = ascii_lower(begin[i]);
+    }
+    out[length] = 0;
+    return 1;
+}
+
+static void set_error(const char* format, ...)
+{
+    va_list args;
+    va_start(args, format);
+    vsnprintf(g_last_error, sizeof(g_last_error), format, args);
+    va_end(args);
+    g_last_error[sizeof(g_last_error) - 1] = 0;
+}
+
+static void clear_error(void)
+{
+    g_last_error[0] = 0;
+}
+
+static int join_path(char* out, unsigned outcap,
+                     const char* left, const char* right)
+{
+    size_t length;
+    int needs_separator;
+    int written;
+    if (!out || outcap == 0 || !left || !left[0] || !right || !right[0]) {
+        return 0;
+    }
+    length = strlen(left);
+    needs_separator = left[length - 1] != '/' && left[length - 1] != '\\';
+    written = snprintf(out, outcap, needs_separator ? "%s/%s" : "%s%s",
+                       left, right);
+    return written > 0 && written < (int)outcap;
+}
+
+static int has_mon_extension(const char* file_name)
+{
+    size_t length = file_name ? strlen(file_name) : 0;
+    return length > 4 && file_name[length - 4] == '.' &&
+           ascii_lower(file_name[length - 3]) == 'm' &&
+           ascii_lower(file_name[length - 2]) == 'o' &&
+           ascii_lower(file_name[length - 1]) == 'n';
+}
+
+static int read_index_metadata(const char* file_name, uint16_t* race_number,
+                               char* lookup_name, unsigned name_capacity)
+{
+    char path[MONSTER_PATH_CAPACITY];
+    char line[256];
+    long race = -1;
+    int got_name = 0;
+    int first_property = 1;
+    FILE* file;
+
+    if (!join_path(path, sizeof(path), g_monster_dir, file_name)) {
+        set_error("monster path is too long: %s", file_name);
+        return 0;
+    }
+    file = fopen(path, "rb");
+    if (!file) {
+        set_error("cannot open monster definition: %s", path);
+        return 0;
+    }
+
+    while ((!got_name || race < 0) && fgets(line, sizeof(line), file)) {
+        char identifier[32];
+        char* p = line;
+        char* equal;
+        unsigned identifier_length = 0;
+        while (*p == ' ' || *p == '\t') {
+            ++p;
+        }
+        if (!*p || *p == '#' || *p == '\r' || *p == '\n') {
+            continue;
+        }
+        equal = strchr(p, '=');
+        if (!equal) {
+            fclose(file);
+            set_error("invalid monster header in %s", file_name);
+            return 0;
+        }
+        while (p < equal && (*p == ' ' || *p == '\t')) {
+            ++p;
+        }
+        while (p < equal && !ascii_is_space(*p)) {
+            if (identifier_length + 1 >= sizeof(identifier)) {
+                fclose(file);
+                set_error("monster header identifier is too long in %s", file_name);
+                return 0;
+            }
+            identifier[identifier_length++] = ascii_lower(*p++);
+        }
+        identifier[identifier_length] = 0;
+        if (first_property) {
+            if (strcmp(identifier, "racenumber") != 0) {
+                fclose(file);
+                set_error("RaceNumber must be first in %s", file_name);
+                return 0;
+            }
+            first_property = 0;
+        }
+        p = equal + 1;
+        while (*p == ' ' || *p == '\t') {
+            ++p;
+        }
+        if (strcmp(identifier, "racenumber") == 0) {
+            char* number_end;
+            errno = 0;
+            race = strtol(p, &number_end, 10);
+            if (errno || number_end == p || race < 1 || race >= 512) {
+                fclose(file);
+                set_error("invalid RaceNumber in %s", file_name);
+                return 0;
+            }
+        } else if (strcmp(identifier, "name") == 0) {
+            char raw_name[MONSTER_CATALOG_NAME_CAPACITY];
+            unsigned length = 0;
+            if (*p++ != '"') {
+                fclose(file);
+                set_error("invalid Name in %s", file_name);
+                return 0;
+            }
+            while (*p && *p != '"' && *p != '\r' && *p != '\n') {
+                if (length + 1 >= sizeof(raw_name)) {
+                    fclose(file);
+                    set_error("monster Name is too long in %s", file_name);
+                    return 0;
+                }
+                raw_name[length++] = *p++;
+            }
+            if (*p != '"') {
+                fclose(file);
+                set_error("unterminated Name in %s", file_name);
+                return 0;
+            }
+            raw_name[length] = 0;
+            if (!normalize_name(lookup_name, name_capacity, raw_name)) {
+                fclose(file);
+                set_error("empty monster Name in %s", file_name);
+                return 0;
+            }
+            got_name = 1;
+        }
+    }
+    if (ferror(file)) {
+        fclose(file);
+        set_error("cannot read monster definition: %s", path);
+        return 0;
+    }
+    fclose(file);
+    if (race < 0 || !got_name) {
+        set_error("incomplete monster header in %s", file_name);
+        return 0;
+    }
+    *race_number = (uint16_t)race;
+    return 1;
+}
+
+static int add_index_entry(const char* file_name)
+{
+    MonsterIndexEntry entry;
+    const char* dot;
+    unsigned stem_length;
+    if (g_index_count >= MONSTER_CATALOG_MAX_MONSTERS) {
+        set_error("too many monster definitions (maximum %d)",
+                  MONSTER_CATALOG_MAX_MONSTERS);
+        return 0;
+    }
+    memset(&entry, 0, sizeof(entry));
+    if (!copy_text(entry.file_name, sizeof(entry.file_name), file_name) ||
+        !read_index_metadata(file_name, &entry.race_number,
+                             entry.lookup_name, sizeof(entry.lookup_name))) {
+        if (!g_last_error[0]) {
+            set_error("monster file name is too long: %s", file_name);
+        }
+        return 0;
+    }
+    dot = strrchr(file_name, '.');
+    stem_length = dot ? (unsigned)(dot - file_name) : (unsigned)strlen(file_name);
+    if (stem_length == 0 || stem_length >= sizeof(entry.file_stem)) {
+        set_error("monster file stem is too long: %s", file_name);
+        return 0;
+    }
+    for (unsigned i = 0; i < stem_length; ++i) {
+        entry.file_stem[i] = ascii_lower(file_name[i]);
+    }
+    entry.file_stem[stem_length] = 0;
+
+    for (unsigned i = 0; i < g_index_count; ++i) {
+        if (g_index[i].race_number == entry.race_number) {
+            set_error("duplicate monster RaceNumber %u", entry.race_number);
+            return 0;
+        }
+        if (strcmp(g_index[i].file_stem, entry.file_stem) == 0) {
+            set_error("duplicate monster file stem: %s", entry.file_stem);
+            return 0;
+        }
+    }
+    g_index[g_index_count++] = entry;
+    return 1;
+}
+
+static void sort_index(void)
+{
+    for (unsigned i = 1; i < g_index_count; ++i) {
+        MonsterIndexEntry value = g_index[i];
+        unsigned j = i;
+        while (j > 0 && g_index[j - 1].race_number > value.race_number) {
+            g_index[j] = g_index[j - 1];
+            --j;
+        }
+        g_index[j] = value;
+    }
+}
+
+static void invalidate_catalog(void)
+{
+    memset(g_index, 0, sizeof(g_index));
+    memset(g_definitions, 0, sizeof(g_definitions));
+    g_monster_dir[0] = 0;
+    g_index_count = 0;
+    g_loaded_count = 0;
+    g_ready = 0;
+}
+
+static void invalidate_home_catalog(void)
+{
+    memset(g_homes, 0, sizeof(g_homes));
+    g_home_count = 0;
+    g_home_ready = 0;
+}
+
+int monster_catalog_init(const char* map_root)
+{
+    invalidate_catalog();
+    invalidate_home_catalog();
+    clear_error();
+    if (!map_root || !map_root[0] ||
+        !join_path(g_monster_dir, sizeof(g_monster_dir), map_root, "mon")) {
+        set_error("invalid monster catalogue root");
+        return 0;
+    }
+
+#ifdef _WIN32
+    {
+        char pattern[MONSTER_PATH_CAPACITY];
+        WIN32_FIND_DATAA data;
+        HANDLE find;
+        if (!join_path(pattern, sizeof(pattern), g_monster_dir, "*.mon")) {
+            set_error("monster catalogue path is too long");
+            invalidate_catalog();
+            return 0;
+        }
+        find = FindFirstFileA(pattern, &data);
+        if (find == INVALID_HANDLE_VALUE) {
+            set_error("cannot enumerate monster directory: %s", g_monster_dir);
+            invalidate_catalog();
+            return 0;
+        }
+        do {
+            if (!(data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
+                has_mon_extension(data.cFileName) &&
+                !add_index_entry(data.cFileName)) {
+                FindClose(find);
+                invalidate_catalog();
+                return 0;
+            }
+        } while (FindNextFileA(find, &data));
+        FindClose(find);
+    }
+#else
+    {
+        DIR* directory = opendir(g_monster_dir);
+        struct dirent* entry;
+        if (!directory) {
+            set_error("cannot enumerate monster directory: %s", g_monster_dir);
+            invalidate_catalog();
+            return 0;
+        }
+        while ((entry = readdir(directory)) != 0) {
+            if (has_mon_extension(entry->d_name) &&
+                !add_index_entry(entry->d_name)) {
+                closedir(directory);
+                invalidate_catalog();
+                return 0;
+            }
+        }
+        closedir(directory);
+    }
+#endif
+
+    if (g_index_count == 0) {
+        set_error("no .mon files found in monster directory");
+        invalidate_catalog();
+        return 0;
+    }
+    sort_index();
+    g_ready = 1;
+    clear_error();
+    return 1;
+}
+
+int monster_home_catalog_init(const char* map_root)
+{
+    char dat_dir[MONSTER_PATH_CAPACITY];
+    char path[MONSTER_PATH_CAPACITY];
+    char line[256];
+    FILE* file;
+    unsigned line_number = 0;
+
+    invalidate_home_catalog();
+    clear_error();
+    if (!g_ready) {
+        set_error("monster definitions must be indexed before monster homes");
+        return 0;
+    }
+    if (!map_root || !map_root[0] ||
+        !join_path(dat_dir, sizeof(dat_dir), map_root, "dat") ||
+        !join_path(path, sizeof(path), dat_dir, "monster.db")) {
+        set_error("invalid monster-home catalogue root");
+        return 0;
+    }
+    file = fopen(path, "rb");
+    if (!file) {
+        set_error("cannot open monster-home catalogue: %s", path);
+        return 0;
+    }
+    while (fgets(line, sizeof(line), file)) {
+        unsigned race, x, y, z, radius, maximum, regeneration;
+        char extra;
+        char* cursor = line;
+        int fields;
+        ++line_number;
+        while (*cursor && ascii_is_space(*cursor)) {
+            ++cursor;
+        }
+        if (!*cursor || *cursor == '#') {
+            continue;
+        }
+        /* The original loader uses a zero race as the explicit EOF marker;
+         * the distributed file spells it as `0 # zero for end of file`. */
+        if (sscanf(cursor, "%u", &race) == 1 && race == 0) {
+            break;
+        }
+        fields = sscanf(cursor, "%u %u %u %u %u %u %u %c",
+                        &race, &x, &y, &z, &radius, &maximum,
+                        &regeneration, &extra);
+        if (fields != 7) {
+            fclose(file);
+            invalidate_home_catalog();
+            set_error("invalid monster-home record at %s:%u", path,
+                      line_number);
+            return 0;
+        }
+        if (x < ROOKGAARD_MIN_X || x > ROOKGAARD_MAX_X ||
+            y < ROOKGAARD_MIN_Y || y > ROOKGAARD_MAX_Y) {
+            continue;
+        }
+        if (race > 65535u || z > 15u || radius > 255u || maximum == 0 ||
+            maximum > 255u || regeneration == 0 || regeneration > 65535u) {
+            fclose(file);
+            invalidate_home_catalog();
+            set_error("invalid Rookgaard monster-home record at %s:%u", path,
+                      line_number);
+            return 0;
+        }
+        if (g_home_count >= MONSTER_HOME_CATALOG_MAX_HOMES) {
+            fclose(file);
+            invalidate_home_catalog();
+            set_error("too many Rookgaard monster homes (maximum %d)",
+                      MONSTER_HOME_CATALOG_MAX_HOMES);
+            return 0;
+        }
+        int race_known = 0;
+        for (unsigned i = 0; i < g_index_count; ++i) {
+            if (g_index[i].race_number == race) {
+                race_known = 1;
+                break;
+            }
+        }
+        if (!race_known) {
+            fclose(file);
+            invalidate_home_catalog();
+            set_error("monster-home race %u has no .mon definition at %s:%u",
+                      race, path, line_number);
+            return 0;
+        }
+        MonsterHomeDefinition* home = &g_homes[g_home_count++];
+        home->race_number = (uint16_t)race;
+        home->x = (uint16_t)x;
+        home->y = (uint16_t)y;
+        home->z = (uint8_t)z;
+        home->radius = (uint8_t)radius;
+        home->maximum = (uint8_t)maximum;
+        home->regeneration_seconds = (uint16_t)regeneration;
+    }
+    if (ferror(file)) {
+        fclose(file);
+        invalidate_home_catalog();
+        set_error("cannot read monster-home catalogue: %s", path);
+        return 0;
+    }
+    fclose(file);
+    if (g_home_count == 0) {
+        invalidate_home_catalog();
+        set_error("no Rookgaard monster homes found in %s", path);
+        return 0;
+    }
+    g_home_ready = 1;
+    clear_error();
+    return 1;
+}
+
+int monster_home_catalog_ready(void)
+{
+    return g_home_ready;
+}
+
+unsigned monster_home_catalog_count(void)
+{
+    return g_home_count;
+}
+
+const MonsterHomeDefinition* monster_home_catalog_at(unsigned index)
+{
+    if (!g_home_ready || index >= g_home_count) {
+        return 0;
+    }
+    return &g_homes[index];
+}
+
+int monster_catalog_ready(void)
+{
+    return g_ready;
+}
+
+unsigned monster_catalog_count(void)
+{
+    return g_index_count;
+}
+
+unsigned monster_catalog_loaded_count(void)
+{
+    return g_loaded_count;
+}
+
+static int lexer_token_text(MonsterLexer* lexer, MonsterToken* token,
+                            const char* begin, const char* end, int lower)
+{
+    unsigned length = (unsigned)(end - begin);
+    if (length == 0 || length >= sizeof(token->text)) {
+        token->type = MONSTER_TOKEN_INVALID;
+        return 0;
+    }
+    for (unsigned i = 0; i < length; ++i) {
+        token->text[i] = lower ? ascii_lower(begin[i]) : begin[i];
+    }
+    token->text[length] = 0;
+    lexer->cursor = end;
+    return 1;
+}
+
+static int lexer_next(MonsterLexer* lexer, MonsterToken* token)
+{
+    const char* begin;
+    memset(token, 0, sizeof(*token));
+    for (;;) {
+        while (lexer->cursor < lexer->end && ascii_is_space(*lexer->cursor)) {
+            if (*lexer->cursor == '\n') {
+                ++lexer->line;
+            }
+            ++lexer->cursor;
+        }
+        if (lexer->cursor >= lexer->end) {
+            token->type = MONSTER_TOKEN_END;
+            return 1;
+        }
+        if (*lexer->cursor != '#') {
+            break;
+        }
+        while (lexer->cursor < lexer->end && *lexer->cursor != '\n') {
+            ++lexer->cursor;
+        }
+    }
+
+    begin = lexer->cursor;
+    if (ascii_is_alpha(*begin) || *begin == '_') {
+        const char* end = begin + 1;
+        while (end < lexer->end &&
+               (ascii_is_alpha(*end) || ascii_is_digit(*end) || *end == '_')) {
+            ++end;
+        }
+        token->type = MONSTER_TOKEN_IDENTIFIER;
+        return lexer_token_text(lexer, token, begin, end, 1);
+    }
+    if (ascii_is_digit(*begin)) {
+        const char* end = begin + 1;
+        char number_text[32];
+        unsigned length;
+        char* number_end;
+        while (end < lexer->end && ascii_is_digit(*end)) {
+            ++end;
+        }
+        length = (unsigned)(end - begin);
+        if (length == 0 || length >= sizeof(number_text)) {
+            token->type = MONSTER_TOKEN_INVALID;
+            return 0;
+        }
+        memcpy(number_text, begin, length);
+        number_text[length] = 0;
+        errno = 0;
+        token->number = strtol(number_text, &number_end, 10);
+        if (errno || *number_end) {
+            token->type = MONSTER_TOKEN_INVALID;
+            return 0;
+        }
+        token->type = MONSTER_TOKEN_NUMBER;
+        lexer->cursor = end;
+        return 1;
+    }
+    if (*begin == '"') {
+        unsigned length = 0;
+        ++lexer->cursor;
+        while (lexer->cursor < lexer->end && *lexer->cursor != '"') {
+            char c = *lexer->cursor++;
+            if (c == '\n' || c == '\r') {
+                token->type = MONSTER_TOKEN_INVALID;
+                return 0;
+            }
+            if (c == '\\' && lexer->cursor < lexer->end) {
+                c = *lexer->cursor++;
+            }
+            if (length + 1 >= sizeof(token->text)) {
+                token->type = MONSTER_TOKEN_INVALID;
+                return 0;
+            }
+            token->text[length++] = c;
+        }
+        if (lexer->cursor >= lexer->end || *lexer->cursor != '"') {
+            token->type = MONSTER_TOKEN_INVALID;
+            return 0;
+        }
+        ++lexer->cursor;
+        token->text[length] = 0;
+        token->type = MONSTER_TOKEN_STRING;
+        return 1;
+    }
+
+    token->type = MONSTER_TOKEN_SYMBOL;
+    token->symbol = *lexer->cursor++;
+    return 1;
+}
+
+static int parser_fail(MonsterParser* parser, const char* message)
+{
+    if (!parser->failed) {
+        set_error("%s:%d: %s", parser->file_name, parser->lexer.line, message);
+    }
+    parser->failed = 1;
+    return 0;
+}
+
+static int parser_advance(MonsterParser* parser)
+{
+    if (!lexer_next(&parser->lexer, &parser->token)) {
+        return parser_fail(parser, "invalid or overlong token");
+    }
+    return 1;
+}
+
+static int parser_expect_symbol(MonsterParser* parser, char symbol)
+{
+    if (parser->token.type != MONSTER_TOKEN_SYMBOL ||
+        parser->token.symbol != symbol) {
+        return parser_fail(parser, "unexpected token");
+    }
+    return parser_advance(parser);
+}
+
+static int parser_read_int32(MonsterParser* parser, int32_t* value)
+{
+    int negative = 0;
+    long number;
+    if (parser->token.type == MONSTER_TOKEN_SYMBOL &&
+        parser->token.symbol == '-') {
+        negative = 1;
+        if (!parser_advance(parser)) {
+            return 0;
+        }
+    }
+    if (parser->token.type != MONSTER_TOKEN_NUMBER) {
+        return parser_fail(parser, "number expected");
+    }
+    number = parser->token.number;
+    if (number > INT_MAX) {
+        return parser_fail(parser, "number is out of range");
+    }
+    *value = negative ? -(int32_t)number : (int32_t)number;
+    return parser_advance(parser);
+}
+
+static int parser_read_uint16(MonsterParser* parser, uint16_t* value)
+{
+    int32_t number;
+    if (!parser_read_int32(parser, &number)) {
+        return 0;
+    }
+    if (number < 0 || number > 0xFFFF) {
+        return parser_fail(parser, "16-bit unsigned number expected");
+    }
+    *value = (uint16_t)number;
+    return 1;
+}
+
+static int parser_read_nonnegative(MonsterParser* parser, uint32_t* value)
+{
+    int32_t number;
+    if (!parser_read_int32(parser, &number)) {
+        return 0;
+    }
+    if (number < 0) {
+        return parser_fail(parser, "non-negative number expected");
+    }
+    *value = (uint32_t)number;
+    return 1;
+}
+
+static int parser_read_string(MonsterParser* parser, char* out, unsigned outcap)
+{
+    if (parser->token.type != MONSTER_TOKEN_STRING) {
+        return parser_fail(parser, "string expected");
+    }
+    if (!copy_text(out, outcap, parser->token.text)) {
+        return parser_fail(parser, "string is too long");
+    }
+    return parser_advance(parser);
+}
+
+static int parser_skip_value(MonsterParser* parser)
+{
+    if (parser->token.type == MONSTER_TOKEN_SYMBOL &&
+        (parser->token.symbol == '{' || parser->token.symbol == '(')) {
+        char open = parser->token.symbol;
+        char close = open == '{' ? '}' : ')';
+        int depth = 0;
+        do {
+            if (parser->token.type == MONSTER_TOKEN_END) {
+                return parser_fail(parser, "unterminated property");
+            }
+            if (parser->token.type == MONSTER_TOKEN_SYMBOL) {
+                if (parser->token.symbol == open) {
+                    ++depth;
+                } else if (parser->token.symbol == close) {
+                    --depth;
+                }
+            }
+            if (!parser_advance(parser)) {
+                return 0;
+            }
+        } while (depth > 0);
+        return 1;
+    }
+    return parser_advance(parser);
+}
+
+static int skill_kind(const char* name)
+{
+    static const char* names[MONSTER_SKILL_COUNT] = {
+        "hitpoints", "gostrength", "carrystrength", "fistfighting",
+        "clubfighting", "swordfighting", "axefighting",
+        "distancefighting", "shielding", "fishing", "magiclevel",
+        "mana", "level", "soulpoints", "eating"
+    };
+    for (int i = 0; i < MONSTER_SKILL_COUNT; ++i) {
+        if (strcmp(name, names[i]) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static int parse_outfit(MonsterParser* parser, MonsterOutfitDefinition* outfit)
+{
+    if (!parser_expect_symbol(parser, '(') ||
+        !parser_read_uint16(parser, &outfit->look_type) ||
+        !parser_expect_symbol(parser, ',')) {
+        return 0;
+    }
+    if (outfit->look_type == 0) {
+        if (!parser_read_uint16(parser, &outfit->look_item)) {
+            return 0;
+        }
+    } else {
+        for (int i = 0; i < 4; ++i) {
+            uint16_t color;
+            if (!parser_read_uint16(parser, &color) || color > 255) {
+                return parser_fail(parser, "outfit color is out of range");
+            }
+            outfit->colors[i] = (uint8_t)color;
+            if (i != 3 && !parser_expect_symbol(parser, '-')) {
+                return 0;
+            }
+        }
+    }
+    return parser_expect_symbol(parser, ')');
+}
+
+static int parse_strategy(MonsterParser* parser, int32_t strategy[4])
+{
+    if (!parser_expect_symbol(parser, '(')) {
+        return 0;
+    }
+    for (int i = 0; i < 4; ++i) {
+        if (!parser_read_int32(parser, &strategy[i])) {
+            return 0;
+        }
+        if (i != 3 && !parser_expect_symbol(parser, ',')) {
+            return 0;
+        }
+    }
+    return parser_expect_symbol(parser, ')');
+}
+
+static int parse_skills(MonsterParser* parser, MonsterDefinition* definition)
+{
+    if (!parser_expect_symbol(parser, '{')) {
+        return 0;
+    }
+    if (parser->token.type == MONSTER_TOKEN_SYMBOL &&
+        parser->token.symbol == '}') {
+        return parser_advance(parser);
+    }
+    for (;;) {
+        int kind;
+        MonsterSkillDefinition* skill;
+        int32_t values[6];
+        if (!parser_expect_symbol(parser, '(')) {
+            return 0;
+        }
+        if (parser->token.type != MONSTER_TOKEN_IDENTIFIER ||
+            (kind = skill_kind(parser->token.text)) < 0) {
+            return parser_fail(parser, "unknown skill name");
+        }
+        skill = &definition->skills[kind];
+        if (skill->present) {
+            return parser_fail(parser, "duplicate skill");
+        }
+        if (!parser_advance(parser)) {
+            return 0;
+        }
+        for (int i = 0; i < 6; ++i) {
+            if (!parser_expect_symbol(parser, ',') ||
+                !parser_read_int32(parser, &values[i])) {
+                return 0;
+            }
+        }
+        if (!parser_expect_symbol(parser, ')')) {
+            return 0;
+        }
+        skill->present = 1;
+        skill->actual = values[0];
+        skill->minimum = values[1];
+        skill->maximum = values[2];
+        skill->next_level = values[3];
+        skill->factor_percent = values[4];
+        skill->add_level = values[5];
+
+        if (parser->token.type == MONSTER_TOKEN_SYMBOL &&
+            parser->token.symbol == '}') {
+            return parser_advance(parser);
+        }
+        if (!parser_expect_symbol(parser, ',')) {
+            return 0;
+        }
+        if (parser->token.type == MONSTER_TOKEN_SYMBOL &&
+            parser->token.symbol == '}') {
+            return parser_advance(parser);
+        }
+    }
+}
+
+static int parse_inventory(MonsterParser* parser,
+                           MonsterDefinition* definition)
+{
+    if (!parser_expect_symbol(parser, '{')) {
+        return 0;
+    }
+    if (parser->token.type == MONSTER_TOKEN_SYMBOL &&
+        parser->token.symbol == '}') {
+        return parser_advance(parser);
+    }
+    for (;;) {
+        MonsterLootDefinition loot;
+        if (definition->loot_count >= MONSTER_CATALOG_MAX_LOOT) {
+            return parser_fail(parser, "monster loot table exceeds fixed limit");
+        }
+        memset(&loot, 0, sizeof(loot));
+        if (!parser_expect_symbol(parser, '(') ||
+            !parser_read_uint16(parser, &loot.object_id) ||
+            !parser_expect_symbol(parser, ',') ||
+            !parser_read_uint16(parser, &loot.maximum) ||
+            !parser_expect_symbol(parser, ',') ||
+            !parser_read_uint16(parser, &loot.probability) ||
+            !parser_expect_symbol(parser, ')')) {
+            return 0;
+        }
+        if (loot.maximum == 0 || loot.probability > 1000) {
+            return parser_fail(parser, "invalid monster loot entry");
+        }
+        definition->loot[definition->loot_count++] = loot;
+
+        if (parser->token.type == MONSTER_TOKEN_SYMBOL &&
+            parser->token.symbol == '}') {
+            return parser_advance(parser);
+        }
+        if (!parser_expect_symbol(parser, ',')) {
+            return 0;
+        }
+        if (parser->token.type == MONSTER_TOKEN_SYMBOL &&
+            parser->token.symbol == '}') {
+            return parser_advance(parser);
+        }
+    }
+}
+
+static int parse_blood(MonsterParser* parser, uint8_t* blood)
+{
+    if (parser->token.type != MONSTER_TOKEN_IDENTIFIER) {
+        return parser_fail(parser, "blood type expected");
+    }
+    if (strcmp(parser->token.text, "blood") == 0) {
+        *blood = MONSTER_BLOOD_BLOOD;
+    } else if (strcmp(parser->token.text, "slime") == 0) {
+        *blood = MONSTER_BLOOD_SLIME;
+    } else if (strcmp(parser->token.text, "bones") == 0) {
+        *blood = MONSTER_BLOOD_BONES;
+    } else if (strcmp(parser->token.text, "fire") == 0) {
+        *blood = MONSTER_BLOOD_FIRE;
+    } else if (strcmp(parser->token.text, "energy") == 0) {
+        *blood = MONSTER_BLOOD_ENERGY;
+    } else {
+        return parser_fail(parser, "unknown blood type");
+    }
+    return parser_advance(parser);
+}
+
+static int parse_definition(const char* file_name, const char* data,
+                            unsigned length, MonsterDefinition* definition)
+{
+    MonsterParser parser;
+    uint16_t race_number;
+    int got_name = 0;
+    int got_outfit = 0;
+    int got_corpse = 0;
+    int got_skills = 0;
+
+    memset(definition, 0, sizeof(*definition));
+    memset(&parser, 0, sizeof(parser));
+    parser.lexer.cursor = data;
+    parser.lexer.end = data + length;
+    parser.lexer.line = 1;
+    parser.file_name = file_name;
+    if (!parser_advance(&parser)) {
+        return 0;
+    }
+
+    /* LoadRace requires RaceNumber to be the first declared property. */
+    if (parser.token.type != MONSTER_TOKEN_IDENTIFIER ||
+        strcmp(parser.token.text, "racenumber") != 0 ||
+        !parser_advance(&parser) ||
+        !parser_expect_symbol(&parser, '=') ||
+        !parser_read_uint16(&parser, &race_number) ||
+        race_number < 1 || race_number >= 512) {
+        return parser_fail(&parser, "valid RaceNumber expected first");
+    }
+    definition->race_number = race_number;
+    definition->outfit.look_type = race_number;
+
+    while (parser.token.type != MONSTER_TOKEN_END) {
+        char property[MONSTER_TOKEN_CAPACITY];
+        if (parser.token.type != MONSTER_TOKEN_IDENTIFIER ||
+            !copy_text(property, sizeof(property), parser.token.text) ||
+            !parser_advance(&parser) ||
+            !parser_expect_symbol(&parser, '=')) {
+            return parser_fail(&parser, "monster property expected");
+        }
+
+        if (strcmp(property, "name") == 0) {
+            if (!parser_read_string(&parser, definition->name,
+                                    sizeof(definition->name))) {
+                return 0;
+            }
+            got_name = 1;
+        } else if (strcmp(property, "article") == 0) {
+            if (!parser_read_string(&parser, definition->article,
+                                    sizeof(definition->article))) {
+                return 0;
+            }
+        } else if (strcmp(property, "outfit") == 0) {
+            if (!parse_outfit(&parser, &definition->outfit)) {
+                return 0;
+            }
+            got_outfit = 1;
+        } else if (strcmp(property, "corpse") == 0) {
+            if (!parser_read_uint16(&parser, &definition->male_corpse)) {
+                return 0;
+            }
+            definition->female_corpse = definition->male_corpse;
+            got_corpse = 1;
+        } else if (strcmp(property, "corpses") == 0) {
+            if (!parser_read_uint16(&parser, &definition->male_corpse) ||
+                !parser_expect_symbol(&parser, ',') ||
+                !parser_read_uint16(&parser, &definition->female_corpse)) {
+                return 0;
+            }
+            got_corpse = 1;
+        } else if (strcmp(property, "blood") == 0) {
+            if (!parse_blood(&parser, &definition->blood)) {
+                return 0;
+            }
+        } else if (strcmp(property, "experience") == 0) {
+            if (!parser_read_nonnegative(&parser, &definition->experience)) {
+                return 0;
+            }
+        } else if (strcmp(property, "summoncost") == 0) {
+            if (!parser_read_nonnegative(&parser, &definition->summon_cost)) {
+                return 0;
+            }
+        } else if (strcmp(property, "fleethreshold") == 0) {
+            if (!parser_read_int32(&parser, &definition->flee_threshold)) {
+                return 0;
+            }
+        } else if (strcmp(property, "attack") == 0) {
+            if (!parser_read_int32(&parser, &definition->attack)) {
+                return 0;
+            }
+        } else if (strcmp(property, "defend") == 0) {
+            if (!parser_read_int32(&parser, &definition->defend)) {
+                return 0;
+            }
+        } else if (strcmp(property, "armor") == 0) {
+            if (!parser_read_int32(&parser, &definition->armor)) {
+                return 0;
+            }
+        } else if (strcmp(property, "losetarget") == 0) {
+            if (!parser_read_int32(&parser, &definition->lose_target)) {
+                return 0;
+            }
+        } else if (strcmp(property, "strategy") == 0) {
+            if (!parse_strategy(&parser, definition->strategy)) {
+                return 0;
+            }
+        } else if (strcmp(property, "skills") == 0) {
+            if (!parse_skills(&parser, definition)) {
+                return 0;
+            }
+            got_skills = 1;
+        } else if (strcmp(property, "inventory") == 0) {
+            if (!parse_inventory(&parser, definition)) {
+                return 0;
+            }
+        } else if (!parser_skip_value(&parser)) {
+            return 0;
+        }
+    }
+
+    if (!got_name || !definition->name[0] || !got_outfit || !got_corpse ||
+        !got_skills ||
+        !definition->skills[MONSTER_SKILL_HIT_POINTS].present ||
+        !definition->skills[MONSTER_SKILL_GO_STRENGTH].present ||
+        !definition->skills[MONSTER_SKILL_FIST_FIGHTING].present) {
+        return parser_fail(&parser, "required monster field is missing");
+    }
+
+    definition->hit_points =
+        definition->skills[MONSTER_SKILL_HIT_POINTS].actual;
+    definition->max_hit_points =
+        definition->skills[MONSTER_SKILL_HIT_POINTS].maximum;
+    definition->go_strength =
+        definition->skills[MONSTER_SKILL_GO_STRENGTH].actual;
+    if (definition->go_strength > (INT_MAX - 80) / 2 ||
+        definition->go_strength < (INT_MIN + 80) / 2) {
+        return parser_fail(&parser, "GoStrength is out of range");
+    }
+    definition->speed = definition->go_strength * 2 + 80;
+    definition->fist_fighting =
+        definition->skills[MONSTER_SKILL_FIST_FIGHTING].actual;
+    return 1;
+}
+
+static const MonsterDefinition* load_entry(unsigned index)
+{
+    char path[MONSTER_PATH_CAPACITY];
+    FILE* file;
+    size_t length;
+    MonsterDefinition parsed;
+    char parsed_name[MONSTER_CATALOG_NAME_CAPACITY];
+
+    if (index >= g_index_count) {
+        set_error("monster index is out of range");
+        return 0;
+    }
+    if (g_index[index].loaded) {
+        clear_error();
+        return &g_definitions[index];
+    }
+    if (!join_path(path, sizeof(path), g_monster_dir,
+                   g_index[index].file_name)) {
+        set_error("monster definition path is too long");
+        return 0;
+    }
+    file = fopen(path, "rb");
+    if (!file) {
+        set_error("cannot open monster definition: %s", path);
+        return 0;
+    }
+    length = fread(g_file_buffer, 1, sizeof(g_file_buffer) - 1, file);
+    if (ferror(file)) {
+        fclose(file);
+        set_error("cannot read monster definition: %s", path);
+        return 0;
+    }
+    if (length == sizeof(g_file_buffer) - 1 && fgetc(file) != EOF) {
+        fclose(file);
+        set_error("monster definition is too large: %s", path);
+        return 0;
+    }
+    fclose(file);
+    g_file_buffer[length] = 0;
+    clear_error();
+    if (!parse_definition(g_index[index].file_name, g_file_buffer,
+                          (unsigned)length, &parsed)) {
+        return 0;
+    }
+    if (!normalize_name(parsed_name, sizeof(parsed_name), parsed.name) ||
+        parsed.race_number != g_index[index].race_number ||
+        strcmp(parsed_name, g_index[index].lookup_name) != 0) {
+        set_error("monster identity changed after indexing: %s",
+                  g_index[index].file_name);
+        return 0;
+    }
+    g_definitions[index] = parsed;
+    g_index[index].loaded = 1;
+    ++g_loaded_count;
+    clear_error();
+    return &g_definitions[index];
+}
+
+const MonsterDefinition* monster_catalog_find_name(const char* name)
+{
+    char normalized[MONSTER_CATALOG_NAME_CAPACITY];
+    if (!g_ready) {
+        set_error("monster catalogue is not initialized");
+        return 0;
+    }
+    if (!normalize_name(normalized, sizeof(normalized), name)) {
+        set_error("invalid monster name");
+        return 0;
+    }
+    /* An exact file stem disambiguates races which intentionally share the
+     * same display Name (for example demon.mon and illusion.mon). */
+    for (unsigned i = 0; i < g_index_count; ++i) {
+        if (strcmp(normalized, g_index[i].file_stem) == 0) {
+            return load_entry(i);
+        }
+    }
+    for (unsigned i = 0; i < g_index_count; ++i) {
+        if (strcmp(normalized, g_index[i].lookup_name) == 0) {
+            return load_entry(i);
+        }
+    }
+    set_error("unknown monster: %s", name);
+    return 0;
+}
+
+const MonsterDefinition* monster_catalog_find_race(uint16_t race_number)
+{
+    if (!g_ready) {
+        set_error("monster catalogue is not initialized");
+        return 0;
+    }
+    for (unsigned i = 0; i < g_index_count; ++i) {
+        if (g_index[i].race_number == race_number) {
+            return load_entry(i);
+        }
+    }
+    set_error("unknown monster RaceNumber: %u", race_number);
+    return 0;
+}
+
+const MonsterDefinition* monster_catalog_fallback(void)
+{
+    if (!g_fallback_ready) {
+        MonsterSkillDefinition* skill;
+        memset(&g_fallback, 0, sizeof(g_fallback));
+        g_fallback.race_number = 21;
+        copy_text(g_fallback.name, sizeof(g_fallback.name), "rat");
+        copy_text(g_fallback.article, sizeof(g_fallback.article), "a");
+        g_fallback.outfit.look_type = 21;
+        g_fallback.male_corpse = 3994;
+        g_fallback.female_corpse = 3994;
+        g_fallback.blood = MONSTER_BLOOD_BLOOD;
+        g_fallback.experience = 5;
+        g_fallback.summon_cost = 200;
+        g_fallback.flee_threshold = 5;
+        g_fallback.attack = 7;
+        g_fallback.defend = 3;
+        g_fallback.armor = 1;
+        g_fallback.strategy[0] = 100;
+
+        skill = &g_fallback.skills[MONSTER_SKILL_HIT_POINTS];
+        skill->present = 1;
+        skill->actual = 20;
+        skill->maximum = 20;
+        skill = &g_fallback.skills[MONSTER_SKILL_GO_STRENGTH];
+        skill->present = 1;
+        skill->actual = 27;
+        skill->maximum = 27;
+        skill = &g_fallback.skills[MONSTER_SKILL_FIST_FIGHTING];
+        skill->present = 1;
+        skill->actual = 15;
+        skill->minimum = 15;
+        skill->maximum = 15;
+        skill->next_level = 100;
+        skill->factor_percent = 1200;
+        skill->add_level = 1;
+        g_fallback.hit_points = 20;
+        g_fallback.max_hit_points = 20;
+        g_fallback.go_strength = 27;
+        g_fallback.speed = 134;
+        g_fallback.fist_fighting = 15;
+
+        g_fallback.loot_count = 3;
+        g_fallback.loot[0].object_id = 3607;
+        g_fallback.loot[0].maximum = 1;
+        g_fallback.loot[0].probability = 400;
+        g_fallback.loot[1].object_id = 3031;
+        g_fallback.loot[1].maximum = 4;
+        g_fallback.loot[1].probability = 700;
+        g_fallback.loot[2].object_id = 3492;
+        g_fallback.loot[2].maximum = 3;
+        g_fallback.loot[2].probability = 500;
+        g_fallback_ready = 1;
+    }
+    return &g_fallback;
+}
+
+const char* monster_catalog_last_error(void)
+{
+    return g_last_error;
+}

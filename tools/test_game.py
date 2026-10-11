@@ -183,6 +183,13 @@ def read_until_tile_refresh(sock, key, client):
         client.parse(read_frame(sock, key))
 
 
+def read_until_light(sock, key, client, count=1):
+    """Consume inventory updates until the requested creature-light event."""
+    target = len(client.light_updates) + count
+    while len(client.light_updates) < target:
+        client.parse(read_frame(sock, key))
+
+
 def build_game_login(account, password, character, key, v770=False):
     os_version = struct.pack("<HH", 2, 770 if v770 else VERSION)
     block = b"\x00" + struct.pack("<4I", *key)
@@ -228,6 +235,9 @@ class Client:
         self.magic_effects = []
         self.animated_texts = []
         self.text_messages = []
+        self.stats = []
+        self.creature_lights = {}
+        self.light_updates = []
         self.events = []
 
     # -- map ---------------------------------------------------------------
@@ -385,10 +395,16 @@ class Client:
                 self.animated_texts.append(((x, y, z), color, text))
                 self.events.append("animated text color %d at %d,%d,%d: %s" % (color, x, y, z, text))
             elif op == 0x8D:
+                creature_id, level, color = struct.unpack_from("<IBB", body, pos)
                 pos += 6
+                self.creature_lights[creature_id] = (level, color)
+                self.light_updates.append((creature_id, level, color))
+                self.events.append("creature 0x%08X light %d/%d" % (
+                    creature_id, level, color))
             elif op == 0xA0:
                 hp, maxhp, cap, exp, level, lvlpct, mana, maxmana, ml, mlpct, soul = struct.unpack_from("<HHHIHBHHBBB", body, pos)
                 pos += 20
+                self.stats.append((hp, maxhp, mana, maxmana))
                 self.events.append("stats: hp %d/%d, level %d, mana %d/%d, soul %d" % (hp, maxhp, level, mana, maxmana, soul))
             elif op == 0xA1:
                 pos += 14
@@ -451,6 +467,9 @@ def main(argv):
     if client.player_id is None:
         print("no init packet received, giving up")
         return 1
+    if client.stats != [(185, 185, 100, 100)]:
+        print("bad initial health/mana stats: %r" % (client.stats,))
+        return 1
     if os.path.isdir(os.path.join(MAP_ROOT, "origmap")) and client.pos != (32097, 32219, 7):
         print("original map data exists but server used unexpected start: %r" % (client.pos,))
         return 1
@@ -458,7 +477,7 @@ def main(argv):
     expected_inventory = {
         1: (3351, 0), 2: (3572, 0), 3: (2854, 0), 4: (3358, 0),
         5: (3264, 0), 6: (3412, 0), 7: (3362, 0), 8: (3552, 0),
-        9: (3007, 0), 10: (3447, 100),
+        9: (3007, 0), 10: (3447, 20),
     }
     if client.inventory != expected_inventory:
         print("bad initial inventory: %r" % (client.inventory,))
@@ -472,7 +491,8 @@ def main(argv):
     if not backpack or backpack["item"] != 2854 or backpack["capacity"] != 20 or backpack["has_parent"]:
         print("    bad backpack header: %r" % (backpack,))
         return 1
-    if backpack["items"] != [(3003, 0), (3031, 75), (2853, 0), (3577, 1)]:
+    if backpack["items"] != [(3003, 0), (3031, 75), (2853, 0),
+                             (3577, 1), (2874, 7)]:
         print("    bad backpack contents: %r" % (backpack["items"],))
         return 1
 
@@ -484,8 +504,78 @@ def main(argv):
     if not bag or bag["item"] != 2853 or bag["capacity"] != 8 or not bag["has_parent"]:
         print("    bad nested bag header: %r" % (bag,))
         return 1
-    if bag["items"] != [(3031, 37), (3585, 1), (3600, 1), (3447, 20)]:
+    if bag["items"] != [(3031, 37), (3585, 1), (3600, 1),
+                        (2920, 0), (3046, 0)]:
         print("    bad nested bag contents: %r" % (bag["items"],))
+        return 1
+
+    print("toggle and equip a source-backed torch:")
+    sock.sendall(frame(use_item((0xFFFF, 0x41, 3), 2920, 0, 1), key))
+    client.parse(read_frame(sock, key))
+    if client.containers[1]["items"][3] != (2921, 0):
+        print("    torch did not change to its lit stage")
+        return 1
+    before_light = len(client.light_updates)
+    sock.sendall(frame(move_thing((0xFFFF, 0x41, 3), 2921, 0,
+                                  (0xFFFF, 10, 0), 1), key))
+    read_until_light(sock, key, client)
+    if (client.inventory.get(10) != (2921, 0) or
+            client.creature_lights.get(client.player_id) != (7, 206) or
+            len(client.light_updates) != before_light + 1):
+        print("    equipped torch did not emit catalogue light")
+        return 1
+    sock.sendall(frame(use_item((0xFFFF, 10, 0), 2921, 0, 0), key))
+    read_until_light(sock, key, client)
+    if (client.inventory.get(10) != (2920, 0) or
+            client.creature_lights.get(client.player_id) != (0, 0)):
+        print("    equipped torch did not turn off")
+        return 1
+    sock.sendall(frame(move_thing((0xFFFF, 0x41, 3), 3447, 0,
+                                  (0xFFFF, 10, 0), 20), key))
+    client.parse(read_frame(sock, key))
+    if (client.inventory.get(10) != (3447, 20) or
+            client.containers[1]["items"][3] != (2920, 0)):
+        print("    torch/arrow exchange did not restore equipment")
+        return 1
+
+    print("toggle and equip the source-backed magic light wand:")
+    sock.sendall(frame(use_item((0xFFFF, 0x41, 4), 3046, 0, 1), key))
+    client.parse(read_frame(sock, key))
+    before_light = len(client.light_updates)
+    sock.sendall(frame(move_thing((0xFFFF, 0x41, 4), 3047, 0,
+                                  (0xFFFF, 10, 0), 1), key))
+    read_until_light(sock, key, client)
+    if (client.inventory.get(10) != (3047, 0) or
+            client.creature_lights.get(client.player_id) != (8, 209) or
+            len(client.light_updates) != before_light + 1):
+        print("    equipped magic light wand did not emit catalogue light")
+        return 1
+
+    print("item light wins an equal-level spell tie:")
+    before_light = len(client.light_updates)
+    before_stats = len(client.stats)
+    sock.sendall(frame(b"\x96\x01" + pack_string("utevo gran lux"), key))
+    while len(client.stats) == before_stats:
+        client.parse(read_frame(sock, key))
+    if (len(client.light_updates) != before_light or
+            client.creature_lights.get(client.player_id) != (8, 209) or
+            client.stats[-1] != (185, 185, 40, 100)):
+        print("    spell incorrectly replaced equal-level item light")
+        return 1
+
+    sock.sendall(frame(use_item((0xFFFF, 10, 0), 3047, 0, 0), key))
+    read_until_light(sock, key, client)
+    if (client.inventory.get(10) != (3046, 0) or
+            client.creature_lights.get(client.player_id) != (8, 215)):
+        print("    turning off wand did not reveal spell light")
+        return 1
+    sock.sendall(frame(move_thing((0xFFFF, 0x41, 4), 3447, 0,
+                                  (0xFFFF, 10, 0), 20), key))
+    client.parse(read_frame(sock, key))
+    if (client.inventory.get(10) != (3447, 20) or
+            client.containers[1]["items"][3:] != [(2920, 0), (3046, 0)] or
+            client.creature_lights.get(client.player_id) != (8, 215)):
+        print("    portable-light test did not restore starter equipment")
         return 1
 
     print("refresh nested bag:")
@@ -523,11 +613,11 @@ def main(argv):
         return 1
 
     print("move helmet back to equipment:")
-    sock.sendall(frame(move_thing((0xFFFF, 0x40, 4), 3351, 0,
+    sock.sendall(frame(move_thing((0xFFFF, 0x40, 5), 3351, 0,
                                   (0xFFFF, 1, 0), 1), key))
     client.parse(read_frame(sock, key))
     client.flush()
-    if client.inventory.get(1) != (3351, 0) or len(client.containers[0]["items"]) != 4:
+    if client.inventory.get(1) != (3351, 0) or len(client.containers[0]["items"]) != 5:
         print("    helmet did not move back to slot 1")
         return 1
 
@@ -562,30 +652,30 @@ def main(argv):
                                   (0xFFFF, 10, 0), 1), key))
     client.parse(read_frame(sock, key))
     client.flush()
-    if client.inventory.get(10) != (3003, 0) or client.containers[0]["items"][0] != (3447, 100):
+    if client.inventory.get(10) != (3003, 0) or client.containers[0]["items"][0] != (3447, 20):
         print("    ammo slot did not accept rope: %r" % (client.inventory,))
         return 1
     sock.sendall(frame(move_thing((0xFFFF, 0x40, 0), 3447, 0,
-                                  (0xFFFF, 10, 0), 100), key))
+                                  (0xFFFF, 10, 0), 20), key))
     client.parse(read_frame(sock, key))
     client.flush()
-    if client.inventory.get(10) != (3447, 100) or client.containers[0]["items"][0] != (3003, 0):
+    if client.inventory.get(10) != (3447, 20) or client.containers[0]["items"][0] != (3003, 0):
         print("    ammo-slot exchange did not restore inventory")
         return 1
 
     print("split and merge arrow stack:")
     sock.sendall(frame(move_thing((0xFFFF, 10, 0), 3447, 0,
-                                  (0xFFFF, 0x40, 0xFF), 20), key))
+                                  (0xFFFF, 0x40, 0xFF), 10), key))
     client.parse(read_frame(sock, key))
     client.flush()
-    if client.inventory.get(10) != (3447, 80) or client.containers[0]["items"][-1] != (3447, 20):
+    if client.inventory.get(10) != (3447, 10) or client.containers[0]["items"][-1] != (3447, 10):
         print("    arrow split failed")
         return 1
-    sock.sendall(frame(move_thing((0xFFFF, 0x40, 4), 3447, 0,
-                                  (0xFFFF, 10, 0), 20), key))
+    sock.sendall(frame(move_thing((0xFFFF, 0x40, 5), 3447, 0,
+                                  (0xFFFF, 10, 0), 10), key))
     client.parse(read_frame(sock, key))
     client.flush()
-    if client.inventory.get(10) != (3447, 100) or len(client.containers[0]["items"]) != 4:
+    if client.inventory.get(10) != (3447, 20) or len(client.containers[0]["items"]) != 5:
         print("    arrow merge failed")
         return 1
 
@@ -594,7 +684,8 @@ def main(argv):
     sock.sendall(frame(use_item((0xFFFF, 0x40, 3), 3577, 0, 0), key))
     client.parse(read_frame(sock, key))
     client.flush()
-    if client.containers[0]["items"] != [(3003, 0), (3031, 75), (2853, 0)]:
+    if client.containers[0]["items"] != [(3003, 0), (3031, 75),
+                                         (2853, 0), (2874, 7)]:
         print("    meat was not consumed: %r" % (client.containers[0]["items"],))
         return 1
     if len(client.speech) != before_speech + 1 or client.speech[-1][2:] != (0x10, "Munch."):
@@ -613,7 +704,8 @@ def main(argv):
         if len(client.speech) != before_speech + 1 or client.speech[-1][2:] != (0x10, sound):
             print("    bad eating speech for %d: %r" % (sprite_id, client.speech[-1:]))
             return 1
-    if client.containers[1]["items"] != [(3031, 37), (3447, 20)]:
+    if client.containers[1]["items"] != [(3031, 37),
+                                         (2920, 0), (3046, 0)]:
         print("    nested food was not consumed: %r" % (client.containers[1]["items"],))
         return 1
 
@@ -639,7 +731,7 @@ def main(argv):
         print("    dropped rope missing from refreshed tile: %r -> %r" % (
             original_tile, dropped_tile))
         return 1
-    if client.containers[0]["items"] != [(3031, 75), (2853, 0)]:
+    if client.containers[0]["items"] != [(3031, 75), (2853, 0), (2874, 7)]:
         print("    dropped rope remained in backpack: %r" % (
             client.containers[0]["items"],))
         return 1
@@ -653,7 +745,8 @@ def main(argv):
         print("    picked-up rope remained on refreshed tile: %r" % (
             client.map_tiles.get(drop_pos, []),))
         return 1
-    if client.containers[0]["items"] != [(3031, 75), (2853, 0), (3003, 0)]:
+    if client.containers[0]["items"] != [(3031, 75), (2853, 0),
+                                         (2874, 7), (3003, 0)]:
         print("    picked-up rope was not appended to backpack: %r" % (
             client.containers[0]["items"],))
         return 1
@@ -787,10 +880,9 @@ def main(argv):
         print("    bad single-effect label: %r" % (client.animated_texts[before_texts:],))
         return 1
 
-    print("look at the ground:")
-    tile_items = client.map_tiles.get(client.pos, [(106, 0)])
-    ground_id = tile_items[0][0]
-    sock.sendall(frame(b"\x8C" + struct.pack("<HHBHB", client.pos[0], client.pos[1], client.pos[2], ground_id, 0), key))
+    print("look at the current tile (server resolves the top-visible thing):")
+    sock.sendall(frame(b"\x8C" + struct.pack(
+        "<HHB", client.pos[0], client.pos[1], client.pos[2]), key))
     client.parse(read_frame(sock, key))
     client.flush()
 

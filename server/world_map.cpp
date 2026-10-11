@@ -14,9 +14,26 @@
 #define WORLD_PATH_CAPACITY     512
 #define SECTOR_LINE_CAPACITY    9216
 #define SECTOR_CACHE_COUNT      2
+#define OBJECT_ACTION_CACHE_COUNT 32
+#define OBJECT_NAME_CACHE_COUNT    8
+#define OBJECT_NAME_CACHE_CAPACITY 32
 
-#define TYPE_CUMULATIVE         16
-#define TYPE_LIQUID             32
+#define TYPE_CUMULATIVE         0x00100u
+#define TYPE_LIGHT              0x00200u
+#define TYPE_CONTAINER          0x00400u
+#define TYPE_LOOT_BAG           0x00800u
+#define TYPE_CORPSE             0x01000u
+#define TYPE_EXPIRE             0x02000u
+#define TYPE_TAKE               0x04000u
+#define TYPE_CLOTHES            0x08000u
+#define TYPE_WEAPON             0x10000u
+#define TYPE_SHIELD             0x20000u
+#define TYPE_BOW                0x40000u
+#define TYPE_THROW              0x80000u
+#define TYPE_WAND              0x100000u
+#define TYPE_AMMO              0x200000u
+#define TYPE_ARMOR             0x400000u
+#define PUBLIC_TYPE_FLAGS       0x000FFu
 
 struct SectorTileIndex {
     uint16_t first;
@@ -37,22 +54,99 @@ struct SectorCache {
     uint16_t item_count;
 };
 
+/* Action metadata is queried repeatedly while items are used or decay.  Keep
+ * a small, bounded working set rather than reopening objects.srv once for
+ * every individual attribute. */
+struct ObjectActionCacheEntry {
+    uint32_t total_expire_time;
+    uint32_t age;
+    uint16_t change_target;
+    uint16_t expire_target;
+    uint16_t item_id;
+    uint8_t brightness;
+    uint8_t light_color;
+    uint8_t valid;
+};
+
+/* The supplied 7.7 catalogue's longest name is 28 bytes. Keep a tiny
+ * round-robin working set for repeated container refreshes; unexpectedly
+ * longer names are still returned correctly, but are not cached. */
+struct ObjectNameCacheEntry {
+    char name[OBJECT_NAME_CACHE_CAPACITY];
+    uint16_t item_id;
+    uint8_t valid;
+};
+
 static int g_enabled;
 static char g_sector_path[WORLD_PATH_CAPACITY];
 static char g_objects_path[WORLD_PATH_CAPACITY];
-static uint8_t g_type_flags[WORLD_ITEM_TYPE_COUNT];
+static char g_moveuse_path[WORLD_PATH_CAPACITY];
+static uint32_t g_type_flags[WORLD_ITEM_TYPE_COUNT];
 static uint16_t g_type_speeds[WORLD_ITEM_TYPE_COUNT];
+static uint8_t g_type_capacities[WORLD_ITEM_TYPE_COUNT];
+static uint8_t g_type_font_sizes[WORLD_ITEM_TYPE_COUNT];
+/* Bits 0..1 and 2..3 encode dx/dy plus one; bit 4 is dz (+1 when set,
+ * otherwise -1), and bit 5 marks a populated entry. */
+static uint8_t g_type_collision_moves[WORLD_ITEM_TYPE_COUNT];
+static uint32_t g_type_weights[WORLD_ITEM_TYPE_COUNT];
+static uint8_t g_type_body_positions[WORLD_ITEM_TYPE_COUNT];
+static uint8_t g_type_weapon_types[WORLD_ITEM_TYPE_COUNT];
+static uint8_t g_type_attacks[WORLD_ITEM_TYPE_COUNT];
+static uint8_t g_type_defenses[WORLD_ITEM_TYPE_COUNT];
+static uint8_t g_type_armors[WORLD_ITEM_TYPE_COUNT];
+static uint8_t g_type_ranges[WORLD_ITEM_TYPE_COUNT];
+static uint8_t g_type_ammo_types[WORLD_ITEM_TYPE_COUNT];
 static long g_type_offsets[WORLD_ITEM_TYPE_COUNT];
+static int g_metadata_loaded;
 static SectorCache g_caches[SECTOR_CACHE_COUNT];
 static uint32_t g_cache_age;
+static ObjectActionCacheEntry g_object_action_cache[OBJECT_ACTION_CACHE_COUNT];
+static uint32_t g_object_action_cache_age;
+static ObjectNameCacheEntry g_object_name_cache[OBJECT_NAME_CACHE_COUNT];
+static uint8_t g_object_name_cache_next;
 /* The longest line in the supplied 7.7 map is 8,883 bytes. Keep this off
  * the task stack, since sector loads are infrequent and strictly serial. */
 static char g_sector_line[SECTOR_LINE_CAPACITY];
+
+static int parse_u32_attribute(const char* line, const char* name,
+                               uint32_t* out);
 
 static int path_join(char* out, int outcap, const char* root, const char* suffix)
 {
     int n = snprintf(out, (size_t)outcap, "%s/%s", root, suffix);
     return n > 0 && n < outcap;
+}
+
+/* Flags are comma-separated identifiers. Exact matching matters here:
+ * Container must not match LiquidContainer, and Throw must not match
+ * Unthrow. */
+static int flag_list_has(const char* line, const char* wanted)
+{
+    const char* begin = strchr(line, '{');
+    const char* end = begin ? strchr(begin + 1, '}') : 0;
+    size_t wanted_len = strlen(wanted);
+    if (!begin || !end) {
+        return 0;
+    }
+
+    const char* p = begin + 1;
+    while (p < end) {
+        while (p < end && (*p == ' ' || *p == '\t' || *p == ',')) {
+            ++p;
+        }
+        const char* token = p;
+        while (p < end && *p != ',' && *p != ' ' && *p != '\t') {
+            ++p;
+        }
+        if ((size_t)(p - token) == wanted_len &&
+            strncmp(token, wanted, wanted_len) == 0) {
+            return 1;
+        }
+        while (p < end && *p != ',') {
+            ++p;
+        }
+    }
+    return 0;
 }
 
 static int load_object_types(void)
@@ -64,6 +158,16 @@ static int load_object_types(void)
 
     memset(g_type_flags, 0, sizeof(g_type_flags));
     memset(g_type_speeds, 0, sizeof(g_type_speeds));
+    memset(g_type_capacities, 0, sizeof(g_type_capacities));
+    memset(g_type_font_sizes, 0, sizeof(g_type_font_sizes));
+    memset(g_type_weights, 0, sizeof(g_type_weights));
+    memset(g_type_body_positions, 0, sizeof(g_type_body_positions));
+    memset(g_type_weapon_types, 0, sizeof(g_type_weapon_types));
+    memset(g_type_attacks, 0, sizeof(g_type_attacks));
+    memset(g_type_defenses, 0, sizeof(g_type_defenses));
+    memset(g_type_armors, 0, sizeof(g_type_armors));
+    memset(g_type_ranges, 0, sizeof(g_type_ranges));
+    memset(g_type_ammo_types, 0, sizeof(g_type_ammo_types));
     for (int i = 0; i < WORLD_ITEM_TYPE_COUNT; ++i) {
         g_type_offsets[i] = -1;
     }
@@ -71,6 +175,10 @@ static int load_object_types(void)
     int type_id = -1;
     for (;;) {
         long line_offset = ftell(file);
+        if (line_offset < 0) {
+            fclose(file);
+            return 0;
+        }
         if (!fgets(line, sizeof(line), file)) {
             break;
         }
@@ -86,6 +194,7 @@ static int load_object_types(void)
             continue;
         }
         if (strstr(line, "Attributes")) {
+            uint32_t value = 0;
             const char* waypoints = strstr(line, "Waypoints=");
             if (waypoints) {
                 long speed = strtol(waypoints + 10, 0, 10);
@@ -93,40 +202,222 @@ static int load_object_types(void)
                     g_type_speeds[type_id] = (uint16_t)speed;
                 }
             }
+            const char* capacity = strstr(line, "Capacity=");
+            if (capacity) {
+                long value = strtol(capacity + 9, 0, 10);
+                if (value > 0) {
+                    g_type_capacities[type_id] =
+                        (uint8_t)(value > 255 ? 255 : value);
+                }
+            }
+            if (parse_u32_attribute(line, "FontSize", &value)) {
+                g_type_font_sizes[type_id] =
+                    (uint8_t)(value > 255u ? 255u : value);
+            }
+            if (parse_u32_attribute(line, "Weight", &value)) {
+                g_type_weights[type_id] = value;
+            }
+            if (parse_u32_attribute(line, "BodyPosition", &value)) {
+                g_type_body_positions[type_id] =
+                    (uint8_t)(value > 255u ? 255u : value);
+            }
+            if (parse_u32_attribute(line, "WeaponType", &value)) {
+                g_type_weapon_types[type_id] =
+                    (uint8_t)(value > 255u ? 255u : value);
+            }
+            if (parse_u32_attribute(line, "WeaponAttackValue", &value) ||
+                parse_u32_attribute(line, "ThrowAttackValue", &value) ||
+                parse_u32_attribute(line, "AmmoAttackValue", &value)) {
+                g_type_attacks[type_id] =
+                    (uint8_t)(value > 255u ? 255u : value);
+            }
+            if (parse_u32_attribute(line, "ShieldDefendValue", &value) ||
+                parse_u32_attribute(line, "WeaponDefendValue", &value) ||
+                parse_u32_attribute(line, "ThrowDefendValue", &value)) {
+                g_type_defenses[type_id] =
+                    (uint8_t)(value > 255u ? 255u : value);
+            }
+            if (parse_u32_attribute(line, "ArmorValue", &value)) {
+                g_type_armors[type_id] =
+                    (uint8_t)(value > 255u ? 255u : value);
+            }
+            if (parse_u32_attribute(line, "BowRange", &value) ||
+                parse_u32_attribute(line, "ThrowRange", &value) ||
+                parse_u32_attribute(line, "WandRange", &value)) {
+                g_type_ranges[type_id] =
+                    (uint8_t)(value > 255u ? 255u : value);
+            }
+            if (parse_u32_attribute(line, "BowAmmoType", &value) ||
+                parse_u32_attribute(line, "AmmoType", &value)) {
+                g_type_ammo_types[type_id] =
+                    (uint8_t)(value > 255u ? 255u : value);
+            }
             continue;
         }
         if (strstr(line, "Flags") == 0) {
             continue;
         }
-        uint8_t flags = 0;
-        if (strstr(line, "Cumulative")) {
+        uint32_t flags = 0;
+        if (flag_list_has(line, "Cumulative")) {
             flags |= WORLD_MAP_ITEM_SUBTYPE | TYPE_CUMULATIVE;
         }
-        if (strstr(line, "LiquidContainer") || strstr(line, "LiquidPool")) {
-            flags |= WORLD_MAP_ITEM_SUBTYPE | TYPE_LIQUID;
+        if (flag_list_has(line, "LiquidContainer") ||
+            flag_list_has(line, "LiquidPool")) {
+            flags |= WORLD_MAP_ITEM_SUBTYPE | WORLD_MAP_ITEM_FLUID;
         }
-        if (strstr(line, "Unpass")) {
+        if (flag_list_has(line, "Unpass")) {
             flags |= WORLD_MAP_ITEM_BLOCKS;
         }
-        if (strstr(line, "Bank") || strstr(line, "Clip") ||
-            strstr(line, "Bottom") || strstr(line, "Top")) {
+        if (flag_list_has(line, "Bank") || flag_list_has(line, "Clip") ||
+            flag_list_has(line, "Bottom") || flag_list_has(line, "Top")) {
             flags |= WORLD_MAP_ITEM_BEFORE_CREATURE;
+        }
+        if (flag_list_has(line, "UseEvent")) {
+            flags |= WORLD_MAP_ITEM_USE;
+        }
+        if (flag_list_has(line, "RopeSpot")) {
+            flags |= WORLD_MAP_ITEM_ROPE_SPOT;
+        }
+        if (flag_list_has(line, "Text")) {
+            flags |= WORLD_MAP_ITEM_TEXT;
+        }
+        if (flag_list_has(line, "ChangeUse")) {
+            flags |= WORLD_MAP_ITEM_CHANGE_USE;
+        }
+        if (flag_list_has(line, "Light")) {
+            flags |= TYPE_LIGHT;
+        }
+        if (flag_list_has(line, "Container")) {
+            flags |= TYPE_CONTAINER;
+        }
+        if (flag_list_has(line, "Corpse")) {
+            flags |= TYPE_CORPSE;
+        }
+        if (flag_list_has(line, "Expire")) {
+            flags |= TYPE_EXPIRE;
+        }
+        if (flag_list_has(line, "Take")) {
+            flags |= TYPE_TAKE;
+        }
+        if (flag_list_has(line, "Clothes")) {
+            flags |= TYPE_CLOTHES;
+        }
+        if (flag_list_has(line, "Weapon")) {
+            flags |= TYPE_WEAPON;
+        }
+        if (flag_list_has(line, "Shield")) {
+            flags |= TYPE_SHIELD;
+        }
+        if (flag_list_has(line, "Bow")) {
+            flags |= TYPE_BOW;
+        }
+        if (flag_list_has(line, "Throw")) {
+            flags |= TYPE_THROW;
+        }
+        if (flag_list_has(line, "Wand")) {
+            flags |= TYPE_WAND;
+        }
+        if (flag_list_has(line, "Ammo")) {
+            flags |= TYPE_AMMO;
+        }
+        if (flag_list_has(line, "Armor")) {
+            flags |= TYPE_ARMOR;
+        }
+        if (flag_list_has(line, "Weapon") || flag_list_has(line, "Shield") ||
+            flag_list_has(line, "Bow") || flag_list_has(line, "Throw") ||
+            flag_list_has(line, "Wand") || flag_list_has(line, "WearOut") ||
+            flag_list_has(line, "Expire") || flag_list_has(line, "ExpireStop")) {
+            flags |= TYPE_LOOT_BAG;
         }
         g_type_flags[type_id] = flags;
     }
+    const int read_failed = ferror(file);
     fclose(file);
+    if (read_failed) {
+        return 0;
+    }
+    g_metadata_loaded = 1;
     return 1;
+}
+
+/* Only collision rules whose first action is MoveTopRel are relevant here.
+ * This includes classic holes, trapdoors and every directional stair/ramp,
+ * while deliberately excluding coordinate-specific quest side effects. */
+static int load_collision_moves(void)
+{
+    FILE* file = fopen(g_moveuse_path, "rb");
+    if (!file) {
+        return 0;
+    }
+
+    memset(g_type_collision_moves, 0, sizeof(g_type_collision_moves));
+    char line[1024];
+    while (fgets(line, sizeof(line), file)) {
+        const char* rule = line;
+        while (*rule == ' ' || *rule == '\t') {
+            ++rule;
+        }
+        if (strncmp(rule, "Collision,", 10) != 0) {
+            continue;
+        }
+
+        const char* type_text = strstr(rule, "IsType (Obj1,");
+        const char* arrow = strstr(rule, "->");
+        if (!type_text || !arrow || type_text > arrow) {
+            continue;
+        }
+        type_text += 13;
+        char* type_end = 0;
+        unsigned long type_id = strtoul(type_text, &type_end, 10);
+        if (type_end == type_text || type_id >= WORLD_ITEM_TYPE_COUNT) {
+            continue;
+        }
+
+        const char* action = arrow + 2;
+        while (*action == ' ' || *action == '\t') {
+            ++action;
+        }
+        static const char prefix[] = "MoveTopRel(Obj1,[";
+        if (strncmp(action, prefix, sizeof(prefix) - 1) != 0) {
+            continue;
+        }
+        action += sizeof(prefix) - 1;
+
+        int dx;
+        int dy;
+        int dz;
+        if (sscanf(action, "%d,%d,%d]", &dx, &dy, &dz) != 3 ||
+            dx < -1 || dx > 1 || dy < -1 || dy > 1 ||
+            (dz != -1 && dz != 1)) {
+            continue;
+        }
+        if (g_type_collision_moves[type_id] == 0) {
+            g_type_collision_moves[type_id] = (uint8_t)(
+                0x20u | (unsigned)(dx + 1) |
+                ((unsigned)(dy + 1) << 2) | (dz > 0 ? 0x10u : 0u));
+        }
+    }
+    const int read_failed = ferror(file);
+    fclose(file);
+    return !read_failed;
 }
 
 int world_map_init(const char* root, int start_x, int start_y, int start_z)
 {
     g_enabled = 0;
+    g_metadata_loaded = 0;
     memset(g_caches, 0, sizeof(g_caches));
     g_cache_age = 0;
+    memset(g_object_action_cache, 0, sizeof(g_object_action_cache));
+    g_object_action_cache_age = 0;
+    memset(g_object_name_cache, 0, sizeof(g_object_name_cache));
+    g_object_name_cache_next = 0;
     if (!root || !root[0] ||
         !path_join(g_sector_path, sizeof(g_sector_path), root, "origmap") ||
         !path_join(g_objects_path, sizeof(g_objects_path), root, "dat/objects.srv") ||
-        !load_object_types()) {
+        !path_join(g_moveuse_path, sizeof(g_moveuse_path), root,
+                   "dat/moveuse.dat") ||
+        !load_object_types() || !load_collision_moves()) {
         return 0;
     }
 
@@ -149,6 +440,11 @@ int world_map_init(const char* root, int start_x, int start_y, int start_z)
 int world_map_enabled(void)
 {
     return g_enabled;
+}
+
+int world_map_catalog_ready(void)
+{
+    return g_metadata_loaded;
 }
 
 static const char* find_object_end(const char* p)
@@ -215,6 +511,65 @@ static int object_attribute(const char* begin, const char* end,
     return fallback;
 }
 
+static int object_string_attribute(const char* begin, const char* end,
+                                   const char* name, char* out, int outcap)
+{
+    size_t name_len = strlen(name);
+    int depth = 1;
+    int quoted = 0;
+    int escaped = 0;
+    if (!out || outcap <= 0) {
+        return 0;
+    }
+    out[0] = 0;
+
+    for (const char* p = begin; p < end; ++p) {
+        if (quoted) {
+            if (escaped) {
+                escaped = 0;
+            } else if (*p == '\\') {
+                escaped = 1;
+            } else if (*p == '"') {
+                quoted = 0;
+            }
+            continue;
+        }
+        if (*p == '"') {
+            quoted = 1;
+        } else if (*p == '{') {
+            ++depth;
+        } else if (*p == '}') {
+            --depth;
+        } else if (depth == 1 && p + name_len + 2 <= end &&
+                   strncmp(p, name, name_len) == 0 && p[name_len] == '=' &&
+                   p[name_len + 1] == '"') {
+            const char* source = p + name_len + 2;
+            int written = 0;
+            while (source < end && *source != '"') {
+                char value = *source++;
+                if (value == '\\' && source < end) {
+                    char escape = *source++;
+                    if (escape == 'n') {
+                        value = '\n';
+                    } else if (escape == 'r') {
+                        value = '\r';
+                    } else if (escape == 't') {
+                        value = '\t';
+                    } else {
+                        value = escape;
+                    }
+                }
+                if (written + 1 < outcap) {
+                    out[written++] = value;
+                }
+            }
+            out[written] = 0;
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static void add_sector_item(SectorCache* cache, SectorTileIndex* tile, int id,
                             const char* attributes, const char* end)
 {
@@ -224,7 +579,7 @@ static void add_sector_item(SectorCache* cache, SectorTileIndex* tile, int id,
         return;
     }
 
-    uint8_t flags = g_type_flags[id];
+    uint16_t flags = g_type_flags[id];
     int subtype = 0;
     if (flags & WORLD_MAP_ITEM_SUBTYPE) {
         subtype = object_attribute(attributes, end, "Amount", -1);
@@ -253,7 +608,10 @@ static void add_sector_item(SectorCache* cache, SectorTileIndex* tile, int id,
     cache->item_subtypes[cache->item_count] = (uint8_t)subtype;
     cache->item_flags[cache->item_count] =
         (uint8_t)(flags & (WORLD_MAP_ITEM_SUBTYPE | WORLD_MAP_ITEM_BLOCKS |
-                           WORLD_MAP_ITEM_BEFORE_CREATURE));
+                           WORLD_MAP_ITEM_BEFORE_CREATURE |
+                           WORLD_MAP_ITEM_FLUID | WORLD_MAP_ITEM_USE |
+                           WORLD_MAP_ITEM_ROPE_SPOT | WORLD_MAP_ITEM_TEXT |
+                           WORLD_MAP_ITEM_CHANGE_USE));
     ++cache->item_count;
     ++tile->count;
 }
@@ -403,34 +761,443 @@ uint16_t world_map_walk_speed(int x, int y, int z, uint16_t fallback)
     return speed ? speed : fallback;
 }
 
+uint8_t world_map_item_type_flags(uint16_t item_id)
+{
+    return g_metadata_loaded && item_id < WORLD_ITEM_TYPE_COUNT
+        ? (uint8_t)(g_type_flags[item_id] & PUBLIC_TYPE_FLAGS) : 0;
+}
+
+int world_map_item_is_light(uint16_t item_id)
+{
+    return g_metadata_loaded && item_id < WORLD_ITEM_TYPE_COUNT &&
+           (g_type_flags[item_id] & TYPE_LIGHT) != 0;
+}
+
+uint8_t world_map_item_read_range(uint16_t item_id)
+{
+    return g_metadata_loaded && item_id < WORLD_ITEM_TYPE_COUNT
+        ? g_type_font_sizes[item_id] : 0;
+}
+
+int world_map_collision_displacement(uint16_t item_id,
+                                     int8_t* dx, int8_t* dy, int8_t* dz)
+{
+    if (!dx || !dy || !dz || !g_metadata_loaded ||
+        item_id >= WORLD_ITEM_TYPE_COUNT) {
+        return 0;
+    }
+    const uint8_t encoded = g_type_collision_moves[item_id];
+    if (!(encoded & 0x20u)) {
+        return 0;
+    }
+    *dx = (int8_t)((int)(encoded & 0x03u) - 1);
+    *dy = (int8_t)((int)((encoded >> 2) & 0x03u) - 1);
+    *dz = (encoded & 0x10u) ? 1 : -1;
+    return 1;
+}
+
+int world_map_item_exists(uint16_t item_id)
+{
+    return g_metadata_loaded && item_id < WORLD_ITEM_TYPE_COUNT &&
+           g_type_offsets[item_id] >= 0;
+}
+
+int world_map_item_is_stackable(uint16_t item_id)
+{
+    return world_map_item_exists(item_id) &&
+           (g_type_flags[item_id] & TYPE_CUMULATIVE) != 0;
+}
+
+int world_map_item_is_container(uint16_t item_id)
+{
+    return world_map_item_exists(item_id) &&
+           (g_type_flags[item_id] & TYPE_CONTAINER) != 0;
+}
+
+int world_map_item_is_corpse(uint16_t item_id)
+{
+    return world_map_item_exists(item_id) &&
+           (g_type_flags[item_id] & TYPE_CORPSE) != 0;
+}
+
+int world_map_item_can_expire(uint16_t item_id)
+{
+    return world_map_item_exists(item_id) &&
+           (g_type_flags[item_id] & TYPE_EXPIRE) != 0;
+}
+
+uint8_t world_map_container_capacity(uint16_t item_id)
+{
+    return world_map_item_is_container(item_id)
+        ? g_type_capacities[item_id] : 0;
+}
+
+int world_map_item_is_takeable(uint16_t item_id)
+{
+    return world_map_item_exists(item_id) &&
+           (g_type_flags[item_id] & TYPE_TAKE) != 0;
+}
+
+uint32_t world_map_item_weight(uint16_t item_id)
+{
+    return world_map_item_exists(item_id) ? g_type_weights[item_id] : 0;
+}
+
+int world_map_item_equipment_info(uint16_t item_id,
+                                  WorldMapEquipmentInfo* info)
+{
+    if (!info) {
+        return 0;
+    }
+    memset(info, 0, sizeof(*info));
+    if (!world_map_item_exists(item_id)) {
+        return 0;
+    }
+
+    const uint32_t type_flags = g_type_flags[item_id];
+    if (type_flags & TYPE_TAKE) {
+        info->flags |= WORLD_MAP_EQUIPMENT_TAKE;
+    }
+    if (type_flags & TYPE_CLOTHES) {
+        info->flags |= WORLD_MAP_EQUIPMENT_CLOTHES;
+    }
+    if (type_flags & TYPE_WEAPON) {
+        info->flags |= WORLD_MAP_EQUIPMENT_WEAPON;
+    }
+    if (type_flags & TYPE_SHIELD) {
+        info->flags |= WORLD_MAP_EQUIPMENT_SHIELD;
+    }
+    if (type_flags & TYPE_BOW) {
+        info->flags |= WORLD_MAP_EQUIPMENT_BOW;
+    }
+    if (type_flags & TYPE_THROW) {
+        info->flags |= WORLD_MAP_EQUIPMENT_THROW;
+    }
+    if (type_flags & TYPE_WAND) {
+        info->flags |= WORLD_MAP_EQUIPMENT_WAND;
+    }
+    if (type_flags & TYPE_AMMO) {
+        info->flags |= WORLD_MAP_EQUIPMENT_AMMO;
+    }
+    if (type_flags & TYPE_ARMOR) {
+        info->flags |= WORLD_MAP_EQUIPMENT_ARMOR;
+    }
+    info->weight = g_type_weights[item_id];
+    info->body_position = g_type_body_positions[item_id];
+    info->weapon_type = g_type_weapon_types[item_id];
+    info->attack = g_type_attacks[item_id];
+    info->defense = g_type_defenses[item_id];
+    info->armor = g_type_armors[item_id];
+    info->range = g_type_ranges[item_id];
+    info->ammo_type = g_type_ammo_types[item_id];
+    return 1;
+}
+
+int world_map_item_prefers_loot_bag(uint16_t item_id)
+{
+    return world_map_item_exists(item_id) &&
+           (g_type_flags[item_id] & TYPE_LOOT_BAG) != 0;
+}
+
+static int parse_u32_attribute(const char* line, const char* name,
+                               uint32_t* out)
+{
+    const size_t name_len = strlen(name);
+    const char* attribute = line;
+    while ((attribute = strstr(attribute, name)) != 0) {
+        const char before = attribute == line ? 0 : attribute[-1];
+        if ((attribute == line || before == '{' || before == ',' ||
+             before == ' ' || before == '\t') &&
+            attribute[name_len] == '=') {
+            char* end = 0;
+            unsigned long parsed = strtoul(attribute + name_len + 1, &end, 10);
+            if (end != attribute + name_len + 1 && parsed <= 0xFFFFFFFFUL) {
+                *out = (uint32_t)parsed;
+                return 1;
+            }
+        }
+        attribute += name_len;
+    }
+    return 0;
+}
+
+static uint32_t object_action_cache_next_age(void)
+{
+    ++g_object_action_cache_age;
+    if (g_object_action_cache_age == 0) {
+        /* This is only reachable after roughly four billion cache accesses.
+         * Equalising ages is a safe bounded reset; normal LRU ordering resumes
+         * immediately with the next touches. */
+        for (int i = 0; i < OBJECT_ACTION_CACHE_COUNT; ++i) {
+            if (g_object_action_cache[i].valid) {
+                g_object_action_cache[i].age = 1;
+            }
+        }
+        g_object_action_cache_age = 2;
+    }
+    return g_object_action_cache_age;
+}
+
+static const ObjectActionCacheEntry* object_action_attributes(uint16_t item_id)
+{
+    if (!g_metadata_loaded || item_id >= WORLD_ITEM_TYPE_COUNT ||
+        g_type_offsets[item_id] < 0) {
+        return 0;
+    }
+
+    ObjectActionCacheEntry* victim = &g_object_action_cache[0];
+    for (int i = 0; i < OBJECT_ACTION_CACHE_COUNT; ++i) {
+        ObjectActionCacheEntry* entry = &g_object_action_cache[i];
+        if (entry->valid && entry->item_id == item_id) {
+            entry->age = object_action_cache_next_age();
+            return entry;
+        }
+        if (!entry->valid ||
+            (victim->valid && entry->age < victim->age)) {
+            victim = entry;
+        }
+    }
+
+    FILE* file = fopen(g_objects_path, "rb");
+    if (!file || fseek(file, g_type_offsets[item_id], SEEK_SET) != 0) {
+        if (file) {
+            fclose(file);
+        }
+        return 0;
+    }
+
+    ObjectActionCacheEntry loaded;
+    memset(&loaded, 0, sizeof(loaded));
+    loaded.item_id = item_id;
+    char line[512];
+    int first_type = 1;
+    int found = 0;
+    while (fgets(line, sizeof(line), file)) {
+        int parsed_id;
+        if (sscanf(line, "TypeID = %d", &parsed_id) == 1) {
+            if (!first_type) {
+                break;
+            }
+            first_type = 0;
+            continue;
+        }
+
+        uint32_t value = 0;
+        if (!(found & 1) && parse_u32_attribute(line, "ChangeTarget", &value)) {
+            loaded.change_target = value <= 0xFFFFu ? (uint16_t)value : 0;
+            found |= 1;
+        }
+        if (!(found & 2) && parse_u32_attribute(line, "ExpireTarget", &value)) {
+            loaded.expire_target = value <= 0xFFFFu ? (uint16_t)value : 0;
+            found |= 2;
+        }
+        if (!(found & 4) &&
+            parse_u32_attribute(line, "TotalExpireTime", &value)) {
+            loaded.total_expire_time = value;
+            found |= 4;
+        }
+        if (!(found & 8) && parse_u32_attribute(line, "Brightness", &value)) {
+            loaded.brightness = (uint8_t)(value > 255u ? 255u : value);
+            found |= 8;
+        }
+        if (!(found & 16) && parse_u32_attribute(line, "LightColor", &value)) {
+            loaded.light_color = (uint8_t)(value > 255u ? 255u : value);
+            found |= 16;
+        }
+        if (found == 31) {
+            break;
+        }
+    }
+    const int read_failed = ferror(file);
+    fclose(file);
+    if (read_failed) {
+        return 0;
+    }
+    loaded.valid = 1;
+    loaded.age = object_action_cache_next_age();
+    *victim = loaded;
+    return victim;
+}
+
+uint16_t world_map_change_target(uint16_t item_id)
+{
+    const ObjectActionCacheEntry* entry = object_action_attributes(item_id);
+    return entry ? entry->change_target : 0;
+}
+
+uint16_t world_map_expire_target(uint16_t item_id)
+{
+    const ObjectActionCacheEntry* entry = object_action_attributes(item_id);
+    return entry ? entry->expire_target : 0;
+}
+
+uint32_t world_map_total_expire_time(uint16_t item_id)
+{
+    const ObjectActionCacheEntry* entry = object_action_attributes(item_id);
+    return entry ? entry->total_expire_time : 0;
+}
+
+uint8_t world_map_item_brightness(uint16_t item_id)
+{
+    const ObjectActionCacheEntry* entry = object_action_attributes(item_id);
+    return entry ? entry->brightness : 0;
+}
+
+uint8_t world_map_item_light_color(uint16_t item_id)
+{
+    const ObjectActionCacheEntry* entry = object_action_attributes(item_id);
+    return entry ? entry->light_color : 0;
+}
+
+int world_map_item_name(uint16_t item_id, char* out, int outcap)
+{
+    if (!out || outcap <= 0) {
+        return 0;
+    }
+    out[0] = 0;
+    if (!world_map_item_exists(item_id)) {
+        return 0;
+    }
+
+    for (int i = 0; i < OBJECT_NAME_CACHE_COUNT; ++i) {
+        const ObjectNameCacheEntry* entry = &g_object_name_cache[i];
+        if (entry->valid && entry->item_id == item_id) {
+            snprintf(out, (size_t)outcap, "%s", entry->name);
+            out[outcap - 1] = 0;
+            return 1;
+        }
+    }
+
+    FILE* file = fopen(g_objects_path, "rb");
+    if (!file || fseek(file, g_type_offsets[item_id], SEEK_SET) != 0) {
+        if (file) {
+            fclose(file);
+        }
+        return 0;
+    }
+
+    char line[512];
+    int first_type = 1;
+    char name[256];
+    name[0] = 0;
+    int found = 0;
+    while (fgets(line, sizeof(line), file)) {
+        int parsed_id;
+        if (sscanf(line, "TypeID = %d", &parsed_id) == 1) {
+            if (!first_type) {
+                break;
+            }
+            first_type = 0;
+            continue;
+        }
+        if (sscanf(line, "Name = \"%255[^\"]\"", name) == 1) {
+            found = 1;
+            break;
+        }
+    }
+    const int read_failed = ferror(file);
+    fclose(file);
+    if (read_failed || !found) {
+        return 0;
+    }
+
+    snprintf(out, (size_t)outcap, "%s", name);
+    out[outcap - 1] = 0;
+    if (strlen(name) < OBJECT_NAME_CACHE_CAPACITY) {
+        ObjectNameCacheEntry* entry =
+            &g_object_name_cache[g_object_name_cache_next];
+        snprintf(entry->name, sizeof(entry->name), "%s", name);
+        entry->item_id = item_id;
+        entry->valid = 1;
+        g_object_name_cache_next = (uint8_t)(
+            (g_object_name_cache_next + 1) % OBJECT_NAME_CACHE_COUNT);
+    }
+    return found;
+}
+
+int world_map_item_text(int x, int y, int z, uint8_t item_index,
+                        char* out, int outcap)
+{
+    if (!out || outcap <= 0) {
+        return 0;
+    }
+    out[0] = 0;
+    if (!g_enabled || x < 0 || y < 0 || z < 0 || z > 15 ||
+        item_index >= WORLD_MAP_TILE_ITEMS) {
+        return 0;
+    }
+
+    char filename[WORLD_PATH_CAPACITY];
+    int n = snprintf(filename, sizeof(filename), "%s/%04d-%04d-%02d.sec",
+                     g_sector_path, x / SECTOR_SIZE, y / SECTOR_SIZE, z);
+    if (n <= 0 || n >= (int)sizeof(filename)) {
+        return 0;
+    }
+    FILE* file = fopen(filename, "rb");
+    if (!file) {
+        return 0;
+    }
+
+    int found = 0;
+    while (fgets(g_sector_line, sizeof(g_sector_line), file)) {
+        int local_x;
+        int local_y;
+        if (sscanf(g_sector_line, "%d-%d:", &local_x, &local_y) != 2 ||
+            local_x != x % SECTOR_SIZE || local_y != y % SECTOR_SIZE) {
+            continue;
+        }
+        const char* content = strstr(g_sector_line, "Content={");
+        if (!content) {
+            break;
+        }
+        const char* p = content + 9;
+        uint8_t visible_index = 0;
+        while (*p && visible_index < WORLD_MAP_TILE_ITEMS) {
+            while (*p == ' ' || *p == '\t' || *p == ',') {
+                ++p;
+            }
+            if (*p == '}' || *p == '\r' || *p == '\n' || *p == 0) {
+                break;
+            }
+            if (*p < '0' || *p > '9') {
+                ++p;
+                continue;
+            }
+
+            char* after_id = 0;
+            int id = (int)strtol(p, &after_id, 10);
+            if (after_id == p) {
+                break;
+            }
+            const char* end = find_object_end(after_id);
+            if (id >= 100 && id < WORLD_ITEM_TYPE_COUNT) {
+                if (visible_index == item_index) {
+                    found = object_string_attribute(after_id, end, "String",
+                                                    out, outcap);
+                    break;
+                }
+                ++visible_index;
+            }
+            if (*end != ',') {
+                break;
+            }
+            p = end + 1;
+        }
+        break;
+    }
+    fclose(file);
+    return found;
+}
+
 void world_map_look_text(uint16_t item_id, char* out, int outcap)
 {
     if (!out || outcap <= 0) {
         return;
     }
     out[0] = 0;
-    FILE* file = item_id < WORLD_ITEM_TYPE_COUNT && g_type_offsets[item_id] >= 0
-        ? fopen(g_objects_path, "rb") : 0;
-    if (file) {
-        char line[512];
-        fseek(file, g_type_offsets[item_id], SEEK_SET);
-        int first_type = 1;
-        while (fgets(line, sizeof(line), file)) {
-            int parsed_id;
-            if (sscanf(line, "TypeID = %d", &parsed_id) == 1) {
-                if (!first_type) {
-                    break;
-                }
-                first_type = 0;
-                continue;
-            }
-            char name[256];
-            if (sscanf(line, "Name = \"%255[^\"]\"", name) == 1) {
-                snprintf(out, (size_t)outcap, "You see %s.", name);
-                break;
-            }
-        }
-        fclose(file);
+    char name[256];
+    if (world_map_item_name(item_id, name, sizeof(name)) && name[0]) {
+        snprintf(out, (size_t)outcap, "You see %s.", name);
     }
     if (!out[0]) {
         snprintf(out, (size_t)outcap, "You see an item (client id %u).",

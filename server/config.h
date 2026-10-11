@@ -21,6 +21,9 @@
 /* Milliseconds to wait for a client's first packet before giving up. */
 #define CLIENT_TIMEOUT_MS       5000
 
+/* A client that stops reading must not stall the single-threaded world. */
+#define CLIENT_SEND_TIMEOUT_MS  100
+
 /* How often the server pings a player in the game world. */
 #define PING_INTERVAL_MS        5000
 
@@ -32,12 +35,7 @@
 
 /* ---- account and character -------------------------------------------- */
 
-/* The one test account this server accepts. Everything else is rejected. */
-#define TEST_ACCOUNT_NUMBER     1234u
-#define TEST_ACCOUNT_PASSWORD   "1234"
-
 #define GAME_WORLD_NAME         "TibiaESP"
-#define TEST_CHARACTER_NAME     "Test"
 #define PREMIUM_DAYS            0
 
 /* Message of the day shown by the login screen. The client only shows it
@@ -69,18 +67,18 @@
 #define START_X                 32097
 #define START_Y                 32219
 
+/* Shared fixed bounds for the Rookgaard-only data indexes. */
+#define ROOKGAARD_MIN_X         31950
+#define ROOKGAARD_MAX_X         32200
+#define ROOKGAARD_MIN_Y         32050
+#define ROOKGAARD_MAX_Y         32300
+
 /* ---- player ------------------------------------------------------------ */
 
-#define PLAYER_ID               0x10000001u
 #define PLAYER_LOOKTYPE         128      /* citizen outfit */
-#define PLAYER_LOOK_HEAD        78
-#define PLAYER_LOOK_BODY        69
-#define PLAYER_LOOK_LEGS        58
-#define PLAYER_LOOK_FEET        76
 #define PLAYER_SPEED            220      /* level 1 base speed */
 #define PLAYER_HEALTH           185
-#define PLAYER_MANA             35
-#define PLAYER_CAPACITY         420
+#define PLAYER_MANA             100
 #define PLAYER_LEVEL            1
 #define PLAYER_SOUL             100
 

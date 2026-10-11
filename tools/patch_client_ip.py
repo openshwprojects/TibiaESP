@@ -7,8 +7,9 @@ Usage:
 The 7.7 client keeps its login server addresses as NUL-terminated strings
 inside Tibia.exe (originally "tibia1.cipsoft.com" and friends, in 20-byte
 slots). This script finds every such string, by default any dotted IPv4
-address or tibiaN.cipsoft.com / loginNN.tibia.com host name, and overwrites
-it in place with the new address. Nothing else in the file is touched.
+address or tibiaN.cipsoft.com / server.tibia.com / loginNN.tibia.com host
+name, and overwrites it in place with the new address. Nothing else in the
+file is touched.
 
 A backup (Tibia.exe.bak) is written next to the exe if none exists yet.
 
@@ -20,7 +21,11 @@ import re
 import shutil
 import sys
 
-HOST_PATTERN = rb"(?:\d{1,3}\.){3}\d{1,3}|tibia\d+\.cipsoft\.com|login\d+\.tibia\.com"
+HOST_PATTERN = (
+    rb"(?:\d{1,3}\.){3}\d{1,3}"
+    rb"|tibia\d+\.cipsoft\.com"
+    rb"|(?:server|login\d+)\.tibia\.com"
+)
 MAX_ADDRESS_LEN = 18  # length of the original "tibia1.cipsoft.com" slot content
 
 

@@ -2,44 +2,45 @@
  * inventory.cpp - see inventory.h
  */
 #include "inventory.h"
+#include "fluids.h"
+#include "world_map.h"
 
 #include <stdio.h>
 #include <string.h>
 
 #define SERVER_OPEN_CONTAINER    0x6E
+#define SERVER_CLOSE_CONTAINER   0x6F
 #define SERVER_INVENTORY_ITEM    0x78
 #define SERVER_INVENTORY_EMPTY   0x79
 
-enum SampleItemTypeId {
-    ITEM_NONE,
-    ITEM_BAG,
-    ITEM_BACKPACK,
-    ITEM_ROPE,
-    ITEM_CRYSTAL_RING,
-    ITEM_GOLD_COIN,
-    ITEM_SWORD,
-    ITEM_STEEL_HELMET,
-    ITEM_CHAIN_ARMOR,
-    ITEM_STUDDED_LEGS,
-    ITEM_WOODEN_SHIELD,
-    ITEM_ARROW,
-    ITEM_LEATHER_BOOTS,
-    ITEM_SCARF,
-    ITEM_MEAT,
-    ITEM_APPLE,
-    ITEM_BREAD,
-    ITEM_TYPE_COUNT
+enum StarterItemClientId {
+    ITEM_NONE          = 0,
+    ITEM_VIAL          = 2874,
+    ITEM_BAG           = 2853,
+    ITEM_BACKPACK      = 2854,
+    ITEM_TORCH         = 2920,
+    ITEM_ROPE          = 3003,
+    ITEM_CRYSTAL_RING  = 3007,
+    ITEM_GOLD_COIN     = 3031,
+    ITEM_MAGIC_LIGHT_WAND = 3046,
+    ITEM_SWORD         = 3264,
+    ITEM_STEEL_HELMET  = 3351,
+    ITEM_CHAIN_ARMOR   = 3358,
+    ITEM_STUDDED_LEGS  = 3362,
+    ITEM_WOODEN_SHIELD = 3412,
+    ITEM_ARROW         = 3447,
+    ITEM_LEATHER_BOOTS = 3552,
+    ITEM_SCARF         = 3572,
+    ITEM_MEAT          = 3577,
+    ITEM_APPLE         = 3585,
+    ITEM_BLUEBERRY     = 3588,
+    ITEM_BREAD         = 3600
 };
 
-/*
- * OTB server ids identify game objects internally; client ids identify the
- * corresponding Tibia.dat sprites on the wire. Protocol metadata lives here
- * once and mutable items keep only a compact table index.
- */
+/* The small table contains only presentation/consumption overrides.  Slot,
+ * combat, container-capacity and weight facts all come from objects.srv. */
 struct InventoryItemType {
-    uint16_t server_id;
     uint16_t client_id;
-    uint16_t equipment_slots;
     uint8_t kind;
     uint8_t food_units;
     const char* singular;
@@ -47,72 +48,73 @@ struct InventoryItemType {
     const char* eat_sound;
 };
 
-/*
- * Tibia 7.7 lets every carried item occupy either hand or the ammo slot.
- * Body-specific flags are added for items that may also be dressed there.
- */
-#define EQUIP_SLOT(n)       ((uint16_t)(1u << ((n) - 1)))
-#define EQUIP_CARRIED       (EQUIP_SLOT(5) | EQUIP_SLOT(6) | EQUIP_SLOT(10))
-
-/* server/client ids, equipment mask, wire subtype, food, names, eat sound */
-static const InventoryItemType g_item_types[ITEM_TYPE_COUNT] = {
-    {0,    0,    0,                                  INVENTORY_ITEM_PLAIN,     0,  "nothing",          "nothing",        0},
-    {1987, 2853, EQUIP_CARRIED | EQUIP_SLOT(3),       INVENTORY_ITEM_PLAIN,     0,  "a bag",            "bags",           0},
-    {1988, 2854, EQUIP_CARRIED | EQUIP_SLOT(3),       INVENTORY_ITEM_PLAIN,     0,  "a backpack",       "backpacks",      0},
-    {2120, 3003, EQUIP_CARRIED,                       INVENTORY_ITEM_PLAIN,     0,  "a rope",           "ropes",          0},
-    {2124, 3007, EQUIP_CARRIED | EQUIP_SLOT(9),       INVENTORY_ITEM_PLAIN,     0,  "a crystal ring",   "crystal rings",  0},
-    {2148, 3031, EQUIP_CARRIED,                       INVENTORY_ITEM_STACKABLE, 0,  "a gold coin",      "gold coins",     0},
-    {2376, 3264, EQUIP_CARRIED,                       INVENTORY_ITEM_PLAIN,     0,  "a sword",          "swords",         0},
-    {2457, 3351, EQUIP_CARRIED | EQUIP_SLOT(1),       INVENTORY_ITEM_PLAIN,     0,  "a steel helmet",   "steel helmets",  0},
-    {2464, 3358, EQUIP_CARRIED | EQUIP_SLOT(4),       INVENTORY_ITEM_PLAIN,     0,  "a chain armor",    "chain armors",   0},
-    {2468, 3362, EQUIP_CARRIED | EQUIP_SLOT(7),       INVENTORY_ITEM_PLAIN,     0,  "studded legs",     "studded legs",   0},
-    {2512, 3412, EQUIP_CARRIED,                       INVENTORY_ITEM_PLAIN,     0,  "a wooden shield",  "wooden shields", 0},
-    {2544, 3447, EQUIP_CARRIED,                       INVENTORY_ITEM_STACKABLE, 0,  "an arrow",         "arrows",         0},
-    {2643, 3552, EQUIP_CARRIED | EQUIP_SLOT(8),       INVENTORY_ITEM_PLAIN,     0,  "leather boots",    "leather boots",  0},
-    {2661, 3572, EQUIP_CARRIED | EQUIP_SLOT(2),       INVENTORY_ITEM_PLAIN,     0,  "a scarf",          "scarves",        0},
-    {2666, 3577, EQUIP_CARRIED,                       INVENTORY_ITEM_STACKABLE, 15, "meat",             "pieces of meat", "Munch."},
-    {2674, 3585, EQUIP_CARRIED,                       INVENTORY_ITEM_STACKABLE, 6,  "an apple",         "apples",         "Yum."},
-    {2689, 3600, EQUIP_CARRIED,                       INVENTORY_ITEM_STACKABLE, 10, "bread",            "loaves of bread","Crunch."}
+/* client TypeID, wire subtype, food, names, eat sound */
+static const InventoryItemType g_item_types[] = {
+    {0,    INVENTORY_ITEM_PLAIN,     0,  "nothing",          "nothing",        0},
+    {2853, INVENTORY_ITEM_PLAIN,     0,  "a bag",            "bags",           0},
+    {2854, INVENTORY_ITEM_PLAIN,     0,  "a backpack",       "backpacks",      0},
+    {3003, INVENTORY_ITEM_PLAIN,     0,  "a rope",           "ropes",          0},
+    {3007, INVENTORY_ITEM_PLAIN,     0,  "a crystal ring",   "crystal rings",  0},
+    {3031, INVENTORY_ITEM_STACKABLE, 0,  "a gold coin",      "gold coins",     0},
+    {3264, INVENTORY_ITEM_PLAIN,     0,  "a sword",          "swords",         0},
+    {3351, INVENTORY_ITEM_PLAIN,     0,  "a steel helmet",   "steel helmets",  0},
+    {3358, INVENTORY_ITEM_PLAIN,     0,  "a chain armor",    "chain armors",   0},
+    {3362, INVENTORY_ITEM_PLAIN,     0,  "studded legs",     "studded legs",   0},
+    {3412, INVENTORY_ITEM_PLAIN,     0,  "a wooden shield",  "wooden shields", 0},
+    {3447, INVENTORY_ITEM_STACKABLE, 0,  "an arrow",         "arrows",         0},
+    {3552, INVENTORY_ITEM_PLAIN,     0,  "leather boots",    "leather boots",  0},
+    {3572, INVENTORY_ITEM_PLAIN,     0,  "a scarf",          "scarves",        0},
+    {3577, INVENTORY_ITEM_STACKABLE, 15, "meat",             "pieces of meat", "Munch."},
+    {3585, INVENTORY_ITEM_STACKABLE, 6,  "an apple",         "apples",         "Yum."},
+    {3600, INVENTORY_ITEM_STACKABLE, 10, "bread",            "loaves of bread","Crunch."},
+    {3588, INVENTORY_ITEM_STACKABLE, 1,  "a blueberry",      "blueberries",    "Munch."},
+    {2874, INVENTORY_ITEM_FLUID,      0,  "a vial",           "vials",          0}
 };
 
-struct SampleContainerType {
-    uint8_t item_type;
+struct ContainerNameOverride {
+    uint16_t item_type;
     const char* name;
-    uint8_t capacity;
 };
 
-static const SampleContainerType g_container_types[INVENTORY_CONTAINER_COUNT] = {
-    {ITEM_BACKPACK, "Backpack", 20},
-    {ITEM_BAG, "Bag", 8}
+static const ContainerNameOverride g_container_names[] = {
+    {ITEM_BACKPACK, "Backpack"},
+    {ITEM_BAG, "Bag"}
 };
 
 static const InventoryItem g_initial_backpack[] = {
-    {ITEM_ROPE,       0, INVENTORY_NO_CONTAINER},
-    {ITEM_GOLD_COIN, 75, INVENTORY_NO_CONTAINER},
-    {ITEM_BAG,        0, 1},
-    {ITEM_MEAT,       1, INVENTORY_NO_CONTAINER}
+    {ITEM_ROPE,       0, INVENTORY_NO_CONTAINER, 0},
+    {ITEM_GOLD_COIN, 75, INVENTORY_NO_CONTAINER, 0},
+    {ITEM_BAG,        0, INVENTORY_NO_CONTAINER, 0},
+    {ITEM_MEAT,       1, INVENTORY_NO_CONTAINER, 0},
+    {ITEM_VIAL,      10, INVENTORY_NO_CONTAINER, 0}   /* logical mana fluid */
 };
 
 static const InventoryItem g_initial_bag[] = {
-    {ITEM_GOLD_COIN, 37, INVENTORY_NO_CONTAINER},
-    {ITEM_APPLE,      1, INVENTORY_NO_CONTAINER},
-    {ITEM_BREAD,      1, INVENTORY_NO_CONTAINER},
-    {ITEM_ARROW,     20, INVENTORY_NO_CONTAINER}
+    {ITEM_GOLD_COIN, 37, INVENTORY_NO_CONTAINER, 0},
+    {ITEM_APPLE,      1, INVENTORY_NO_CONTAINER, 0},
+    {ITEM_BREAD,      1, INVENTORY_NO_CONTAINER, 0},
+    {ITEM_TORCH,      0, INVENTORY_NO_CONTAINER, 0},
+    {ITEM_MAGIC_LIGHT_WAND, 0, INVENTORY_NO_CONTAINER, 0}
 };
 
 static const InventoryItem g_initial_slots[INVENTORY_LAST_SLOT + 1] = {
-    {ITEM_NONE,           0, INVENTORY_NO_CONTAINER}, /* unused slot zero */
-    {ITEM_STEEL_HELMET,   0, INVENTORY_NO_CONTAINER},
-    {ITEM_SCARF,          0, INVENTORY_NO_CONTAINER},
-    {ITEM_BACKPACK,       0, 0},
-    {ITEM_CHAIN_ARMOR,    0, INVENTORY_NO_CONTAINER},
-    {ITEM_SWORD,          0, INVENTORY_NO_CONTAINER},
-    {ITEM_WOODEN_SHIELD,  0, INVENTORY_NO_CONTAINER},
-    {ITEM_STUDDED_LEGS,   0, INVENTORY_NO_CONTAINER},
-    {ITEM_LEATHER_BOOTS,  0, INVENTORY_NO_CONTAINER},
-    {ITEM_CRYSTAL_RING,   0, INVENTORY_NO_CONTAINER},
-    {ITEM_ARROW,        100, INVENTORY_NO_CONTAINER}
+    {ITEM_NONE,           0, INVENTORY_NO_CONTAINER, 0}, /* unused slot zero */
+    {ITEM_STEEL_HELMET,   0, INVENTORY_NO_CONTAINER, 0},
+    {ITEM_SCARF,          0, INVENTORY_NO_CONTAINER, 0},
+    {ITEM_BACKPACK,       0, INVENTORY_NO_CONTAINER, 0},
+    {ITEM_CHAIN_ARMOR,    0, INVENTORY_NO_CONTAINER, 0},
+    {ITEM_SWORD,          0, INVENTORY_NO_CONTAINER, 0},
+    {ITEM_WOODEN_SHIELD,  0, INVENTORY_NO_CONTAINER, 0},
+    {ITEM_STUDDED_LEGS,   0, INVENTORY_NO_CONTAINER, 0},
+    {ITEM_LEATHER_BOOTS,  0, INVENTORY_NO_CONTAINER, 0},
+    {ITEM_CRYSTAL_RING,   0, INVENTORY_NO_CONTAINER, 0},
+    {ITEM_ARROW,         20, INVENTORY_NO_CONTAINER, 0}
 };
+
+/* Set exactly once from mon/human.mon during world initialization. */
+static uint8_t g_race_attack;
+static uint8_t g_race_defense;
+static uint8_t g_race_armor;
 
 enum ItemLocationKind {
     LOCATION_INVALID,
@@ -126,12 +128,148 @@ struct ItemLocation {
     uint8_t index;
 };
 
-static const InventoryItemType* item_type(const InventoryItem* item)
+static const InventoryItemType* known_item_type(uint16_t client_id)
 {
-    if (!item || item->type == ITEM_NONE || item->type >= ITEM_TYPE_COUNT) {
-        return &g_item_types[ITEM_NONE];
+    for (unsigned i = 1; i < sizeof(g_item_types) / sizeof(g_item_types[0]); ++i) {
+        if (g_item_types[i].client_id == client_id) {
+            return &g_item_types[i];
+        }
     }
-    return &g_item_types[item->type];
+    return 0;
+}
+
+static uint8_t item_kind(const InventoryItem* item)
+{
+    if (!item || item->type == ITEM_NONE) {
+        return INVENTORY_ITEM_PLAIN;
+    }
+    const InventoryItemType* known = known_item_type(item->type);
+    if (known) {
+        return known->kind;
+    }
+    if (world_map_item_is_stackable(item->type)) {
+        return INVENTORY_ITEM_STACKABLE;
+    }
+    if (world_map_item_type_flags(item->type) & WORLD_MAP_ITEM_FLUID) {
+        return INVENTORY_ITEM_FLUID;
+    }
+    return INVENTORY_ITEM_PLAIN;
+}
+
+static const ContainerNameOverride* container_name_override(
+    uint16_t item_type_id)
+{
+    for (unsigned i = 0;
+         i < sizeof(g_container_names) / sizeof(g_container_names[0]); ++i) {
+        if (g_container_names[i].item_type == item_type_id) {
+            return &g_container_names[i];
+        }
+    }
+    return 0;
+}
+
+static uint8_t container_capacity(uint16_t item_type_id)
+{
+    const uint8_t catalog_capacity =
+        world_map_container_capacity(item_type_id);
+    return catalog_capacity < INVENTORY_CONTAINER_MAX
+        ? catalog_capacity : INVENTORY_CONTAINER_MAX;
+}
+
+static void container_name(uint16_t item_type_id, char* out, int outcap)
+{
+    const ContainerNameOverride* known = container_name_override(item_type_id);
+    if (known) {
+        snprintf(out, (size_t)outcap, "%s", known->name);
+    } else if (!world_map_item_name(item_type_id, out, outcap)) {
+        snprintf(out, (size_t)outcap, "Container");
+    }
+    out[outcap - 1] = 0;
+}
+
+static InventoryContainer* container_mut(InventoryState* state, uint8_t id)
+{
+    if (!state || !state->store || id >= INVENTORY_CONTAINER_COUNT ||
+        !state->store->containers[id].used) {
+        return 0;
+    }
+    return &state->store->containers[id];
+}
+
+static const InventoryContainer* container_at(const InventoryState* state,
+                                               uint8_t id)
+{
+    if (!state || !state->store || id >= INVENTORY_CONTAINER_COUNT ||
+        !state->store->containers[id].used) {
+        return 0;
+    }
+    return &state->store->containers[id];
+}
+
+static int item_has_valid_container(const InventoryState* state,
+                                    const InventoryItem* item)
+{
+    const InventoryContainer* container = item
+        ? container_at(state, item->container) : 0;
+    return container && container->item_type == item->type;
+}
+
+static uint8_t allocate_container(InventoryStore* store, uint16_t item_type_id,
+                                  const InventoryItem* items, uint8_t size)
+{
+    uint8_t capacity = container_capacity(item_type_id);
+    if (!store || capacity == 0 || size > capacity ||
+        size > INVENTORY_CONTAINER_MAX) {
+        return INVENTORY_NO_CONTAINER;
+    }
+    for (uint8_t id = 0; id < INVENTORY_CONTAINER_COUNT; ++id) {
+        InventoryContainer* container = &store->containers[id];
+        if (container->used) {
+            continue;
+        }
+        memset(container, 0, sizeof(*container));
+        container->used = 1;
+        container->item_type = item_type_id;
+        container->size = size;
+        if (size > 0) {
+            memcpy(container->items, items, size * sizeof(items[0]));
+        }
+        return id;
+    }
+    return INVENTORY_NO_CONTAINER;
+}
+
+static void release_container_tree(InventoryStore* store, uint8_t id,
+                                   uint8_t visited[INVENTORY_CONTAINER_COUNT])
+{
+    if (!store || id >= INVENTORY_CONTAINER_COUNT || visited[id] ||
+        !store->containers[id].used) {
+        return;
+    }
+
+    /* Iterative traversal keeps worst-case cleanup off the ESP task's call
+     * stack. Each fixed-pool handle is pushed at most once, even if corrupt
+     * input ever creates a cycle or duplicate reference. */
+    uint8_t pending[INVENTORY_CONTAINER_COUNT];
+    uint16_t pending_count = 0;
+    visited[id] = 1;
+    pending[pending_count++] = id;
+    while (pending_count > 0) {
+        uint8_t current = pending[--pending_count];
+        InventoryContainer* container = &store->containers[current];
+        if (!container->used) {
+            continue;
+        }
+        for (uint8_t i = 0; i < container->size; ++i) {
+            uint8_t child = container->items[i].container;
+            if (child < INVENTORY_CONTAINER_COUNT && !visited[child] &&
+                store->containers[child].used) {
+                visited[child] = 1;
+                pending[pending_count++] = child;
+            }
+        }
+        memset(container, 0, sizeof(*container));
+    }
 }
 
 static void clear_item(InventoryItem* item)
@@ -139,14 +277,375 @@ static void clear_item(InventoryItem* item)
     item->type = ITEM_NONE;
     item->subtype = 0;
     item->container = INVENTORY_NO_CONTAINER;
+    item->expires_at_ms = 0;
+}
+
+int inventory_make_item(uint16_t client_id, uint8_t subtype,
+                        InventoryItem* item)
+{
+    if (!item) {
+        return 0;
+    }
+    clear_item(item);
+
+    const InventoryItemType* known = known_item_type(client_id);
+    if (!known && !world_map_item_exists(client_id)) {
+        return 0;
+    }
+    InventoryItem probe = {client_id, subtype, INVENTORY_NO_CONTAINER, 0};
+    uint8_t kind = known ? known->kind : item_kind(&probe);
+    if (kind == INVENTORY_ITEM_STACKABLE &&
+        (subtype == 0 || subtype > 100)) {
+        return 0;
+    }
+    if (kind == INVENTORY_ITEM_FLUID && subtype > 12) {
+        return 0;
+    }
+    item->type = client_id;
+    item->subtype = kind == INVENTORY_ITEM_PLAIN ? 0 : subtype;
+    return 1;
+}
+
+int inventory_make_container(InventoryStore* store, uint16_t client_id,
+                             const InventoryItem* contents, uint8_t count,
+                             InventoryItem* item)
+{
+    if (!item || (count > 0 && !contents)) {
+        return 0;
+    }
+    clear_item(item);
+    uint8_t handle = allocate_container(store, client_id, contents, count);
+    if (handle == INVENTORY_NO_CONTAINER) {
+        return 0;
+    }
+    item->type = client_id;
+    item->container = handle;
+    return 1;
+}
+
+void inventory_release_item(InventoryStore* store, InventoryItem* item)
+{
+    if (!item) {
+        return;
+    }
+    if (store && item->container < INVENTORY_CONTAINER_COUNT) {
+        uint8_t visited[INVENTORY_CONTAINER_COUNT];
+        memset(visited, 0, sizeof(visited));
+        release_container_tree(store, item->container, visited);
+    }
+    clear_item(item);
+}
+
+static int decay_due(uint32_t now_ms, uint32_t deadline_ms)
+{
+    return deadline_ms != 0 &&
+           (int32_t)(now_ms - deadline_ms) >= 0;
+}
+
+static uint32_t decay_deadline(uint32_t now_ms, uint32_t seconds)
+{
+    /* Signed subtraction is used for wrap-safe timer comparisons. Keep every
+     * scheduled interval inside that comparison's half-range. */
+    const uint32_t max_seconds = 0x7FFFFFFFu / 1000u;
+    if (seconds == 0) {
+        return 0;
+    }
+    if (seconds > max_seconds) {
+        seconds = max_seconds;
+    }
+    uint32_t deadline = now_ms + seconds * 1000u;
+    return deadline != 0 ? deadline : 1u;
+}
+
+static uint32_t decay_deadline_from_remaining(uint32_t now_ms,
+                                              uint32_t remaining_ms)
+{
+    if (remaining_ms == 0) {
+        return 0;
+    }
+    if (remaining_ms > 0x7FFFFFFFu) {
+        remaining_ms = 0x7FFFFFFFu;
+    }
+    uint32_t deadline = now_ms + remaining_ms;
+    return deadline != 0 ? deadline : 1u;
+}
+
+static uint32_t decay_remaining(uint32_t now_ms, uint32_t deadline_ms)
+{
+    if (deadline_ms == 0) {
+        return 0;
+    }
+    int32_t remaining = (int32_t)(deadline_ms - now_ms);
+    /* A use packet can race the world tick at the exact deadline. Preserve a
+     * minimal non-zero charge so relighting expires immediately rather than
+     * incorrectly granting a fresh full stage. */
+    return remaining > 0 ? (uint32_t)remaining : 1u;
+}
+
+void inventory_start_decay(InventoryItem* item, uint32_t now_ms)
+{
+    if (!item) {
+        return;
+    }
+    if (!item->type || !world_map_item_can_expire(item->type)) {
+        item->expires_at_ms = 0;
+        return;
+    }
+    item->expires_at_ms = decay_deadline(
+        now_ms, world_map_total_expire_time(item->type));
+}
+
+static InventoryContainer* decay_container(InventoryStore* store,
+                                            const InventoryItem* item)
+{
+    if (!store || !item || item->container >= INVENTORY_CONTAINER_COUNT) {
+        return 0;
+    }
+    InventoryContainer* container = &store->containers[item->container];
+    return container->used && container->item_type == item->type
+        ? container : 0;
+}
+
+int inventory_decay_item(InventoryStore* store, InventoryItem* item,
+                         uint32_t now_ms)
+{
+    if (!store || !item || !item->type ||
+        !decay_due(now_ms, inventory_item_decay_deadline(item))) {
+        return INVENTORY_DECAY_NONE;
+    }
+
+    const uint16_t target = world_map_expire_target(item->type);
+    if (!target || !world_map_item_exists(target)) {
+        inventory_release_item(store, item);
+        return INVENTORY_DECAY_REMOVED;
+    }
+
+    InventoryContainer* source = decay_container(store, item);
+    const int target_is_container = world_map_item_is_container(target);
+    if (source && target_is_container) {
+        uint8_t capacity = container_capacity(target);
+        while (source->size > capacity) {
+            --source->size;
+            inventory_release_item(store, &source->items[source->size]);
+        }
+        source->item_type = target;
+        item->type = target;
+        item->subtype = 0;
+    } else if (source) {
+        inventory_release_item(store, item);
+        if (!inventory_make_item(target, 0, item)) {
+            return INVENTORY_DECAY_REMOVED;
+        }
+    } else if (target_is_container) {
+        inventory_release_item(store, item);
+        if (!inventory_make_container(store, target, 0, 0, item)) {
+            return INVENTORY_DECAY_REMOVED;
+        }
+    } else {
+        inventory_release_item(store, item);
+        if (!inventory_make_item(target, 0, item)) {
+            return INVENTORY_DECAY_REMOVED;
+        }
+    }
+
+    inventory_start_decay(item, now_ms);
+    return INVENTORY_DECAY_TRANSFORMED;
+}
+
+unsigned inventory_decay_store(InventoryStore* store, uint32_t now_ms)
+{
+    if (!store) {
+        return 0;
+    }
+    unsigned changed = 0;
+    for (uint16_t id = 0; id < INVENTORY_CONTAINER_COUNT; ++id) {
+        InventoryContainer* container = &store->containers[id];
+        if (!container->used) {
+            continue;
+        }
+        uint8_t index = 0;
+        while (container->used && index < container->size) {
+            int result = inventory_decay_item(store,
+                                              &container->items[index],
+                                              now_ms);
+            if (result == INVENTORY_DECAY_REMOVED) {
+                for (uint8_t i = index; i + 1 < container->size; ++i) {
+                    container->items[i] = container->items[i + 1];
+                }
+                --container->size;
+                clear_item(&container->items[container->size]);
+                ++changed;
+                continue;
+            }
+            if (result == INVENTORY_DECAY_TRANSFORMED) {
+                ++changed;
+            }
+            ++index;
+        }
+    }
+    return changed;
+}
+
+static void consider_decay_deadline(uint32_t candidate, uint32_t* earliest)
+{
+    if (candidate != 0 &&
+        (*earliest == 0 || (int32_t)(candidate - *earliest) < 0)) {
+        *earliest = candidate;
+    }
+}
+
+uint32_t inventory_item_decay_deadline(const InventoryItem* item)
+{
+    return item && item->type && world_map_item_can_expire(item->type)
+        ? item->expires_at_ms : 0;
+}
+
+uint32_t inventory_store_next_decay(const InventoryStore* store)
+{
+    uint32_t earliest = 0;
+    if (!store) {
+        return earliest;
+    }
+    for (uint16_t id = 0; id < INVENTORY_CONTAINER_COUNT; ++id) {
+        const InventoryContainer* container = &store->containers[id];
+        if (!container->used) {
+            continue;
+        }
+        for (uint8_t index = 0; index < container->size; ++index) {
+            consider_decay_deadline(
+                inventory_item_decay_deadline(&container->items[index]),
+                &earliest);
+        }
+    }
+    return earliest;
+}
+
+InventoryCombatStats inventory_combat_stats(const InventoryState* state)
+{
+    InventoryCombatStats stats;
+    stats.attack_skill = 0;                  /* fist */
+    stats.defense_skill = 0;
+    stats.attack = g_race_attack;
+    stats.defense = g_race_defense;
+    stats.armor = g_race_armor;
+    stats.has_shield = 0;
+    stats.range = 1;
+
+    if (!state) {
+        return stats;
+    }
+
+    WorldMapEquipmentInfo shield;
+    WorldMapEquipmentInfo close_weapon;
+    WorldMapEquipmentInfo bow;
+    WorldMapEquipmentInfo thrown;
+    WorldMapEquipmentInfo wand;
+    int has_close = 0;
+    int has_bow = 0;
+    int has_throw = 0;
+    int has_wand = 0;
+    memset(&shield, 0, sizeof(shield));
+    memset(&close_weapon, 0, sizeof(close_weapon));
+    memset(&bow, 0, sizeof(bow));
+    memset(&thrown, 0, sizeof(thrown));
+    memset(&wand, 0, sizeof(wand));
+
+    /* The original scans right then left and keeps the last object of each
+     * class. Slot validation guarantees at most one attack weapon. */
+    for (uint8_t slot = 5; slot <= 6; ++slot) {
+        WorldMapEquipmentInfo info;
+        if (!world_map_item_equipment_info(state->slots[slot].type, &info)) {
+            continue;
+        }
+        if (info.flags & WORLD_MAP_EQUIPMENT_SHIELD) {
+            shield = info;
+            stats.has_shield = 1;
+        }
+        if (info.flags & WORLD_MAP_EQUIPMENT_WEAPON) {
+            close_weapon = info;
+            has_close = 1;
+        }
+        if (info.flags & WORLD_MAP_EQUIPMENT_BOW) {
+            bow = info;
+            has_bow = 1;
+        }
+        if (info.flags & WORLD_MAP_EQUIPMENT_THROW) {
+            thrown = info;
+            has_throw = 1;
+        }
+        if (info.flags & WORLD_MAP_EQUIPMENT_WAND) {
+            wand = info;
+            has_wand = 1;
+        }
+    }
+
+    if (has_close) {
+        switch (close_weapon.weapon_type) {
+        case 1: stats.attack_skill = 2; break; /* sword */
+        case 2: stats.attack_skill = 1; break; /* club */
+        case 3: stats.attack_skill = 3; break; /* axe */
+        default: stats.attack_skill = 0; break;
+        }
+        stats.defense_skill = stats.attack_skill;
+        stats.attack = close_weapon.attack;
+        stats.defense = close_weapon.defense;
+    } else if (has_bow) {
+        WorldMapEquipmentInfo ammo;
+        stats.attack_skill = 4;               /* distance */
+        stats.defense_skill = 4;
+        stats.attack = 0;
+        stats.defense = 0;
+        stats.range = bow.range;
+        if (world_map_item_equipment_info(state->slots[10].type, &ammo) &&
+            (ammo.flags & WORLD_MAP_EQUIPMENT_AMMO) &&
+            ammo.ammo_type == bow.ammo_type) {
+            stats.attack = ammo.attack;
+        }
+    } else if (has_throw) {
+        stats.attack_skill = 4;               /* distance */
+        stats.defense_skill = 4;
+        stats.attack = thrown.attack;
+        stats.defense = thrown.defense;
+        stats.range = thrown.range;
+    } else if (has_wand) {
+        /* Wands have a separate mana/magic damage path in the original. */
+        stats.attack = 0;
+        stats.range = wand.range;
+    }
+
+    if (stats.has_shield) {
+        stats.defense_skill = 5;              /* shielding */
+        stats.defense = shield.defense;
+    }
+    if (stats.range == 0) {
+        stats.range = 1;
+    }
+
+    unsigned armor = g_race_armor;
+    for (uint8_t slot = INVENTORY_FIRST_SLOT;
+         slot <= INVENTORY_LAST_SLOT; ++slot) {
+        WorldMapEquipmentInfo info;
+        if (world_map_item_equipment_info(state->slots[slot].type, &info) &&
+            (info.flags & WORLD_MAP_EQUIPMENT_CLOTHES) &&
+            (info.flags & WORLD_MAP_EQUIPMENT_ARMOR) &&
+            info.body_position == slot) {
+            armor += info.armor;
+        }
+    }
+    stats.armor = (uint8_t)(armor > 255u ? 255u : armor);
+    return stats;
 }
 
 static void add_item(NetMsgWriter* w, const InventoryItem* item)
 {
-    const InventoryItemType* type = item_type(item);
-    nmw_u16(w, type->client_id);
-    if (type->kind != INVENTORY_ITEM_PLAIN) {
+    uint8_t kind = item_kind(item);
+    nmw_u16(w, item ? item->type : 0);
+    if (kind == INVENTORY_ITEM_STACKABLE) {
         nmw_u8(w, item->subtype);
+    } else if (kind == INVENTORY_ITEM_FLUID) {
+        /* Tibia 7.7 sends one of eight display colors, not the logical fluid
+         * enum stored by the game. Mana fluid (10) shares wine's color (7). */
+        nmw_u8(w, fluid_wire_color(item->subtype));
     }
 }
 
@@ -157,19 +656,128 @@ void inventory_write_item(NetMsgWriter* w, const InventoryItem* item)
 
 uint16_t inventory_client_id(const InventoryItem* item)
 {
-    return item_type(item)->client_id;
+    return item ? item->type : 0;
 }
 
 int inventory_item_is_stackable(const InventoryItem* item)
 {
-    return item_type(item)->kind == INVENTORY_ITEM_STACKABLE;
+    return item_kind(item) == INVENTORY_ITEM_STACKABLE;
+}
+
+int inventory_item_is_container(const InventoryItem* item)
+{
+    return item && item->container < INVENTORY_CONTAINER_COUNT;
+}
+
+static void add_catalog_weight(uint64_t* total, const InventoryItem* item,
+                               uint8_t root_count)
+{
+    if (!total || !item || !item->type || *total >= 0xFFFFFFFFu) {
+        return;
+    }
+    uint32_t units = 1;
+    if (inventory_item_is_stackable(item)) {
+        units = root_count ? root_count : item->subtype;
+        if (units > item->subtype) {
+            units = item->subtype;
+        }
+    }
+    *total += (uint64_t)world_map_item_weight(item->type) * units;
+    if (*total > 0xFFFFFFFFu) {
+        *total = 0xFFFFFFFFu;
+    }
+}
+
+static int queue_item_container(const InventoryStore* store,
+                                const InventoryItem* item,
+                                uint8_t pending[INVENTORY_CONTAINER_COUNT],
+                                uint16_t* pending_count,
+                                uint8_t visited[INVENTORY_CONTAINER_COUNT])
+{
+    if (!store || !item || item->container >= INVENTORY_CONTAINER_COUNT ||
+        visited[item->container]) {
+        return 0;
+    }
+    const InventoryContainer* container = &store->containers[item->container];
+    if (!container->used || container->item_type != item->type ||
+        *pending_count >= INVENTORY_CONTAINER_COUNT) {
+        return 0;
+    }
+    visited[item->container] = 1;
+    pending[(*pending_count)++] = item->container;
+    return 1;
+}
+
+static void add_nested_container_weight(
+    const InventoryStore* store,
+    uint8_t pending[INVENTORY_CONTAINER_COUNT], uint16_t* pending_count,
+    uint8_t visited[INVENTORY_CONTAINER_COUNT], uint64_t* total)
+{
+    while (*pending_count > 0 && *total < 0xFFFFFFFFu) {
+        const uint8_t handle = pending[--(*pending_count)];
+        const InventoryContainer* container = &store->containers[handle];
+        const uint8_t size = container->size < INVENTORY_CONTAINER_MAX
+            ? container->size : INVENTORY_CONTAINER_MAX;
+        for (uint8_t i = 0; i < size; ++i) {
+            const InventoryItem* child = &container->items[i];
+            add_catalog_weight(total, child, 0);
+            queue_item_container(store, child, pending, pending_count, visited);
+        }
+    }
+}
+
+uint32_t inventory_item_complete_weight(const InventoryStore* store,
+                                        const InventoryItem* item,
+                                        uint8_t count)
+{
+    if (!item || !item->type) {
+        return 0;
+    }
+    uint64_t total = 0;
+    uint8_t pending[INVENTORY_CONTAINER_COUNT];
+    uint8_t visited[INVENTORY_CONTAINER_COUNT];
+    uint16_t pending_count = 0;
+    memset(visited, 0, sizeof(visited));
+
+    add_catalog_weight(&total, item, count);
+    queue_item_container(store, item, pending, &pending_count, visited);
+    add_nested_container_weight(store, pending, &pending_count, visited,
+                                &total);
+    return (uint32_t)total;
+}
+
+uint32_t inventory_total_weight(const InventoryState* state)
+{
+    if (!state) {
+        return 0;
+    }
+    uint64_t total = 0;
+    uint8_t pending[INVENTORY_CONTAINER_COUNT];
+    uint8_t visited[INVENTORY_CONTAINER_COUNT];
+    uint16_t pending_count = 0;
+    memset(visited, 0, sizeof(visited));
+
+    for (uint8_t slot = INVENTORY_FIRST_SLOT;
+         slot <= INVENTORY_LAST_SLOT; ++slot) {
+        const InventoryItem* item = &state->slots[slot];
+        add_catalog_weight(&total, item, 0);
+        queue_item_container(state->store, item, pending, &pending_count,
+                             visited);
+    }
+    add_nested_container_weight(state->store, pending, &pending_count, visited,
+                                &total);
+    return (uint32_t)total;
 }
 
 static uint8_t container_parent(const InventoryState* state, uint8_t child)
 {
     for (uint8_t parent = 0; parent < INVENTORY_CONTAINER_COUNT; ++parent) {
-        for (uint8_t i = 0; i < state->container_sizes[parent]; ++i) {
-            if (state->containers[parent][i].container == child) {
+        const InventoryContainer* container = container_at(state, parent);
+        if (!container) {
+            continue;
+        }
+        for (uint8_t i = 0; i < container->size; ++i) {
+            if (container->items[i].container == child) {
                 return parent;
             }
         }
@@ -193,16 +801,22 @@ static void write_slot(const InventoryState* state, NetMsgWriter* w, uint8_t slo
 static void write_container(const InventoryState* state, NetMsgWriter* w,
                             uint8_t window_id, uint8_t container_id)
 {
-    const SampleContainerType* container = &g_container_types[container_id];
+    const InventoryContainer* contents = container_at(state, container_id);
+    uint8_t capacity = contents ? container_capacity(contents->item_type) : 0;
+    if (!contents || capacity == 0) {
+        return;
+    }
+    char name[128];
+    container_name(contents->item_type, name, sizeof(name));
     nmw_u8(w, SERVER_OPEN_CONTAINER);
     nmw_u8(w, window_id);
-    nmw_u16(w, g_item_types[container->item_type].client_id);
-    nmw_string(w, container->name);
-    nmw_u8(w, container->capacity);
+    nmw_u16(w, contents->item_type);
+    nmw_string(w, name);
+    nmw_u8(w, capacity);
     nmw_u8(w, container_parent(state, container_id) != INVENTORY_NO_CONTAINER ? 1 : 0);
-    nmw_u8(w, state->container_sizes[container_id]);
-    for (uint8_t i = 0; i < state->container_sizes[container_id]; ++i) {
-        add_item(w, &state->containers[container_id][i]);
+    nmw_u8(w, contents->size);
+    for (uint8_t i = 0; i < contents->size; ++i) {
+        add_item(w, &contents->items[i]);
     }
 }
 
@@ -210,23 +824,90 @@ static void write_open_containers(const InventoryState* state, NetMsgWriter* w)
 {
     for (uint8_t window_id = 0; window_id < INVENTORY_WINDOW_COUNT; ++window_id) {
         uint8_t container_id = state->open[window_id];
-        if (container_id < INVENTORY_CONTAINER_COUNT) {
+        if (container_at(state, container_id)) {
             write_container(state, w, window_id, container_id);
         }
     }
 }
 
-void inventory_state_init(InventoryState* state)
+void inventory_store_init(InventoryStore* store)
 {
+    if (store) {
+        memset(store, 0, sizeof(*store));
+    }
+}
+
+void inventory_set_race_combat(uint8_t attack, uint8_t defense,
+                               uint8_t armor)
+{
+    g_race_attack = attack;
+    g_race_defense = defense;
+    g_race_armor = armor;
+}
+
+void inventory_state_clear(InventoryState* state)
+{
+    if (!state) {
+        return;
+    }
+    InventoryStore* store = state->store;
+    uint8_t visited[INVENTORY_CONTAINER_COUNT];
+    memset(visited, 0, sizeof(visited));
+    if (store) {
+        for (uint8_t slot = INVENTORY_FIRST_SLOT;
+             slot <= INVENTORY_LAST_SLOT; ++slot) {
+            uint8_t container = state->slots[slot].container;
+            if (container < INVENTORY_CONTAINER_COUNT) {
+                release_container_tree(store, container, visited);
+            }
+        }
+    }
     memset(state, 0, sizeof(*state));
-    memcpy(state->slots, g_initial_slots, sizeof(g_initial_slots));
-    memcpy(state->containers[0], g_initial_backpack, sizeof(g_initial_backpack));
-    memcpy(state->containers[1], g_initial_bag, sizeof(g_initial_bag));
-    state->container_sizes[0] =
-        (uint8_t)(sizeof(g_initial_backpack) / sizeof(g_initial_backpack[0]));
-    state->container_sizes[1] =
-        (uint8_t)(sizeof(g_initial_bag) / sizeof(g_initial_bag[0]));
+    state->store = store;
+    for (uint8_t slot = 0; slot <= INVENTORY_LAST_SLOT; ++slot) {
+        clear_item(&state->slots[slot]);
+    }
     memset(state->open, INVENTORY_NO_CONTAINER, sizeof(state->open));
+    memset(state->open_anchor, INVENTORY_NO_CONTAINER,
+           sizeof(state->open_anchor));
+}
+
+int inventory_state_init(InventoryState* state, InventoryStore* store)
+{
+    if (!state || !store) {
+        return 0;
+    }
+    memset(state, 0, sizeof(*state));
+    state->store = store;
+    memcpy(state->slots, g_initial_slots, sizeof(g_initial_slots));
+    memset(state->open, INVENTORY_NO_CONTAINER, sizeof(state->open));
+    memset(state->open_anchor, INVENTORY_NO_CONTAINER,
+           sizeof(state->open_anchor));
+
+    uint8_t bag = allocate_container(
+        store, ITEM_BAG, g_initial_bag,
+        (uint8_t)(sizeof(g_initial_bag) / sizeof(g_initial_bag[0])));
+    if (bag == INVENTORY_NO_CONTAINER) {
+        inventory_state_clear(state);
+        return 0;
+    }
+
+    InventoryItem backpack_items[
+        sizeof(g_initial_backpack) / sizeof(g_initial_backpack[0])];
+    memcpy(backpack_items, g_initial_backpack, sizeof(backpack_items));
+    backpack_items[2].container = bag;
+    uint8_t backpack = allocate_container(
+        store, ITEM_BACKPACK, backpack_items,
+        (uint8_t)(sizeof(backpack_items) / sizeof(backpack_items[0])));
+    if (backpack == INVENTORY_NO_CONTAINER) {
+        uint8_t visited[INVENTORY_CONTAINER_COUNT];
+        memset(visited, 0, sizeof(visited));
+        release_container_tree(store, bag, visited);
+        inventory_state_clear(state);
+        return 0;
+    }
+    state->slots[3].container = backpack;
+    return 1;
 }
 
 void inventory_write_initial(const InventoryState* state, NetMsgWriter* w)
@@ -248,12 +929,32 @@ const InventoryItem* inventory_find(const InventoryState* state,
     if (y >= 0x40 && y < 0x40 + INVENTORY_WINDOW_COUNT) {
         uint8_t window_id = (uint8_t)(y - 0x40);
         uint8_t container_id = state->open[window_id];
-        if (container_id < INVENTORY_CONTAINER_COUNT &&
-            z < state->container_sizes[container_id]) {
-            return &state->containers[container_id][z];
+        const InventoryContainer* container = container_at(state, container_id);
+        if (container && z < container->size) {
+            return &container->items[z];
         }
     }
     return 0;
+}
+
+int inventory_position_is_owned(const InventoryState* state,
+                                uint16_t x, uint16_t y)
+{
+    if (!state || x != 0xFFFF) {
+        return -1;
+    }
+    if (y >= INVENTORY_FIRST_SLOT && y <= INVENTORY_LAST_SLOT) {
+        return 1;
+    }
+    if (y >= 0x40 && y < 0x40 + INVENTORY_WINDOW_COUNT) {
+        uint8_t window = (uint8_t)(y - 0x40);
+        if (!container_at(state, state->open[window]) ||
+            state->open_anchor[window] == INVENTORY_NO_CONTAINER) {
+            return -1;
+        }
+        return state->open_anchor[window] == INVENTORY_OWNED_ROOT ? 1 : 0;
+    }
+    return -1;
 }
 
 int inventory_open(InventoryState* state, NetMsgWriter* w,
@@ -265,10 +966,33 @@ int inventory_open(InventoryState* state, NetMsgWriter* w,
     }
     const InventoryItem* item = inventory_find(state, x, y, z);
     if (!item || inventory_client_id(item) != sprite_id ||
-        item->container >= INVENTORY_CONTAINER_COUNT) {
+        !item_has_valid_container(state, item)) {
+        return 0;
+    }
+    uint8_t anchor = INVENTORY_OWNED_ROOT;
+    if (y >= 0x40 && y < 0x40 + INVENTORY_WINDOW_COUNT) {
+        anchor = state->open_anchor[y - 0x40];
+        if (anchor == INVENTORY_NO_CONTAINER) {
+            return 0;
+        }
+    }
+    state->open[window_id] = item->container;
+    state->open_anchor[window_id] = anchor;
+    write_container(state, w, window_id, item->container);
+    return 1;
+}
+
+int inventory_open_world(InventoryState* state, NetMsgWriter* w,
+                         const InventoryItem* item, uint16_t sprite_id,
+                         uint8_t window_id)
+{
+    if (window_id >= INVENTORY_WINDOW_COUNT || !item ||
+        inventory_client_id(item) != sprite_id ||
+        !item_has_valid_container(state, item)) {
         return 0;
     }
     state->open[window_id] = item->container;
+    state->open_anchor[window_id] = item->container;
     write_container(state, w, window_id, item->container);
     return 1;
 }
@@ -277,6 +1001,7 @@ void inventory_close(InventoryState* state, uint8_t window_id)
 {
     if (window_id < INVENTORY_WINDOW_COUNT) {
         state->open[window_id] = INVENTORY_NO_CONTAINER;
+        state->open_anchor[window_id] = INVENTORY_NO_CONTAINER;
     }
 }
 
@@ -286,11 +1011,11 @@ int inventory_up(InventoryState* state, NetMsgWriter* w, uint8_t window_id)
         return 0;
     }
     uint8_t container_id = state->open[window_id];
-    if (container_id >= INVENTORY_CONTAINER_COUNT) {
+    if (!container_at(state, container_id)) {
         return 0;
     }
     uint8_t parent = container_parent(state, container_id);
-    if (parent >= INVENTORY_CONTAINER_COUNT) {
+    if (!container_at(state, parent)) {
         return 0;
     }
     state->open[window_id] = parent;
@@ -304,7 +1029,7 @@ int inventory_refresh(const InventoryState* state, NetMsgWriter* w, uint8_t wind
         return 0;
     }
     uint8_t container_id = state->open[window_id];
-    if (container_id >= INVENTORY_CONTAINER_COUNT) {
+    if (!container_at(state, container_id)) {
         return 0;
     }
     write_container(state, w, window_id, container_id);
@@ -332,10 +1057,11 @@ static int resolve_location(const InventoryState* state,
     if (y >= 0x40 && y < 0x40 + INVENTORY_WINDOW_COUNT) {
         uint8_t window_id = (uint8_t)(y - 0x40);
         uint8_t container_id = state->open[window_id];
-        if (container_id >= INVENTORY_CONTAINER_COUNT) {
+        const InventoryContainer* container = container_at(state, container_id);
+        if (!container) {
             return 0;
         }
-        if (require_item && z >= state->container_sizes[container_id]) {
+        if (require_item && z >= container->size) {
             return 0;
         }
         location->kind = LOCATION_CONTAINER;
@@ -351,9 +1077,24 @@ static InventoryItem* location_item(InventoryState* state, const ItemLocation* l
     if (location->kind == LOCATION_SLOT) {
         return &state->slots[location->index];
     }
-    if (location->kind == LOCATION_CONTAINER &&
-        location->index < state->container_sizes[location->owner]) {
-        return &state->containers[location->owner][location->index];
+    InventoryContainer* container = container_mut(state, location->owner);
+    if (location->kind == LOCATION_CONTAINER && container &&
+        location->index < container->size) {
+        return &container->items[location->index];
+    }
+    return 0;
+}
+
+static const InventoryItem* location_item_const(
+    const InventoryState* state, const ItemLocation* location)
+{
+    if (location->kind == LOCATION_SLOT) {
+        return &state->slots[location->index];
+    }
+    const InventoryContainer* container = container_at(state, location->owner);
+    if (location->kind == LOCATION_CONTAINER && container &&
+        location->index < container->size) {
+        return &container->items[location->index];
     }
     return 0;
 }
@@ -364,31 +1105,35 @@ static void remove_location(InventoryState* state, const ItemLocation* location)
         clear_item(&state->slots[location->index]);
         return;
     }
-    uint8_t size = state->container_sizes[location->owner];
-    for (uint8_t i = location->index; i + 1 < size; ++i) {
-        state->containers[location->owner][i] =
-            state->containers[location->owner][i + 1];
+    InventoryContainer* container = container_mut(state, location->owner);
+    if (!container || location->index >= container->size) {
+        return;
     }
-    --state->container_sizes[location->owner];
-    clear_item(&state->containers[location->owner][size - 1]);
+    uint8_t size = container->size;
+    for (uint8_t i = location->index; i + 1 < size; ++i) {
+        container->items[i] = container->items[i + 1];
+    }
+    --container->size;
+    clear_item(&container->items[size - 1]);
 }
 
 static int insert_container_item(InventoryState* state, uint8_t container_id,
                                  uint8_t index, const InventoryItem* item)
 {
-    uint8_t size = state->container_sizes[container_id];
-    if (size >= g_container_types[container_id].capacity) {
+    InventoryContainer* container = container_mut(state, container_id);
+    uint8_t capacity = container ? container_capacity(container->item_type) : 0;
+    if (!container || capacity == 0 || container->size >= capacity) {
         return 0;
     }
+    uint8_t size = container->size;
     if (index == 0xFF || index > size) {
         index = size;
     }
     for (int i = size; i > index; --i) {
-        state->containers[container_id][i] =
-            state->containers[container_id][i - 1];
+        container->items[i] = container->items[i - 1];
     }
-    state->containers[container_id][index] = *item;
-    ++state->container_sizes[container_id];
+    container->items[index] = *item;
+    ++container->size;
     return 1;
 }
 
@@ -396,7 +1141,7 @@ static int creates_container_cycle(const InventoryState* state,
                                    uint8_t moving_container,
                                    uint8_t destination_container)
 {
-    if (moving_container >= INVENTORY_CONTAINER_COUNT) {
+    if (!container_at(state, moving_container)) {
         return 0;
     }
     uint8_t current = destination_container;
@@ -405,11 +1150,105 @@ static int creates_container_cycle(const InventoryState* state,
             return 1;
         }
         current = container_parent(state, current);
-        if (current >= INVENTORY_CONTAINER_COUNT) {
+        if (!container_at(state, current)) {
             return 0;
         }
     }
     return 1;
+}
+
+static int container_is_within(const InventoryState* state, uint8_t candidate,
+                               uint8_t root)
+{
+    if (!container_at(state, candidate) || !container_at(state, root)) {
+        return 0;
+    }
+    uint8_t current = candidate;
+    for (uint8_t depth = 0; depth < INVENTORY_CONTAINER_COUNT; ++depth) {
+        if (current == root) {
+            return 1;
+        }
+        current = container_parent(state, current);
+        if (!container_at(state, current)) {
+            return 0;
+        }
+    }
+    return 0;
+}
+
+static void close_container_tree_windows(InventoryState* state,
+                                         NetMsgWriter* w, uint8_t root)
+{
+    if (!container_at(state, root)) {
+        return;
+    }
+    for (uint8_t window_id = 0; window_id < INVENTORY_WINDOW_COUNT; ++window_id) {
+        if (!container_is_within(state, state->open[window_id], root)) {
+            continue;
+        }
+        state->open[window_id] = INVENTORY_NO_CONTAINER;
+        state->open_anchor[window_id] = INVENTORY_NO_CONTAINER;
+        nmw_u8(w, SERVER_CLOSE_CONTAINER);
+        nmw_u8(w, window_id);
+    }
+}
+
+static int container_is_owned(const InventoryState* state, uint8_t candidate)
+{
+    for (uint8_t slot = INVENTORY_FIRST_SLOT;
+         slot <= INVENTORY_LAST_SLOT; ++slot) {
+        uint8_t root = state->slots[slot].container;
+        if (container_is_within(state, candidate, root)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int floor_root_is_accessible(uint8_t root, const uint8_t* floor_roots,
+                                    uint8_t floor_root_count)
+{
+    for (uint8_t i = 0; i < floor_root_count; ++i) {
+        if (floor_roots[i] == root) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int inventory_revalidate_windows(InventoryState* state, NetMsgWriter* w,
+                                 const uint8_t* floor_roots,
+                                 uint8_t floor_root_count, int refresh)
+{
+    int writes = 0;
+    for (uint8_t window_id = 0; window_id < INVENTORY_WINDOW_COUNT; ++window_id) {
+        uint8_t container = state->open[window_id];
+        uint8_t anchor = state->open_anchor[window_id];
+        if (container == INVENTORY_NO_CONTAINER) {
+            continue;
+        }
+
+        int valid = 0;
+        if (anchor == INVENTORY_OWNED_ROOT) {
+            valid = container_is_owned(state, container);
+        } else if (container_at(state, anchor) &&
+                   floor_root_is_accessible(anchor, floor_roots,
+                                            floor_root_count)) {
+            valid = container_is_within(state, container, anchor);
+        }
+
+        if (!valid) {
+            state->open[window_id] = INVENTORY_NO_CONTAINER;
+            state->open_anchor[window_id] = INVENTORY_NO_CONTAINER;
+            nmw_u8(w, SERVER_CLOSE_CONTAINER);
+            nmw_u8(w, window_id);
+            ++writes;
+        } else if (refresh && anchor != INVENTORY_OWNED_ROOT) {
+            write_container(state, w, window_id, container);
+            ++writes;
+        }
+    }
+    return writes;
 }
 
 static void write_move_state(const InventoryState* state, NetMsgWriter* w)
@@ -423,15 +1262,283 @@ void inventory_write_state(const InventoryState* state, NetMsgWriter* w)
     write_move_state(state, w);
 }
 
+int inventory_toggle_light_item(InventoryItem* item, uint32_t now_ms)
+{
+    if (!item || !item->type ||
+        !(world_map_item_type_flags(item->type) &
+          WORLD_MAP_ITEM_CHANGE_USE) ||
+        !world_map_item_is_light(item->type) ||
+        item->container < INVENTORY_CONTAINER_COUNT) {
+        return 0;
+    }
+    uint16_t target = world_map_change_target(item->type);
+    InventoryItem replacement;
+    if (!target || !world_map_item_is_light(target) ||
+        !inventory_make_item(target, 0, &replacement)) {
+        return 0;
+    }
+
+    const int source_expires = world_map_item_can_expire(item->type);
+    const int target_expires = world_map_item_can_expire(target);
+    const uint32_t source_timer = item->expires_at_ms;
+    *item = replacement;
+    if (target_expires) {
+        if (source_expires && source_timer != 0) {
+            /* Changing between active stages does not refill either stage. */
+            item->expires_at_ms = source_timer;
+        } else if (!source_expires && source_timer != 0) {
+            /* ExpireStop stores a duration, not an absolute clock value. */
+            item->expires_at_ms = decay_deadline_from_remaining(
+                now_ms, source_timer);
+        } else {
+            inventory_start_decay(item, now_ms);
+        }
+    } else if (source_expires) {
+        item->expires_at_ms = decay_remaining(now_ms, source_timer);
+    } else {
+        /* Preserve an already-paused timer across any stable ChangeUse stage. */
+        item->expires_at_ms = source_timer;
+    }
+    return 1;
+}
+
+int inventory_toggle_light(InventoryState* state, NetMsgWriter* w,
+                           uint16_t x, uint16_t y, uint8_t z,
+                           uint16_t sprite_id, uint32_t now_ms)
+{
+    ItemLocation location;
+    if (!state || !w ||
+        !resolve_location(state, x, y, z, 1, &location)) {
+        return 0;
+    }
+    InventoryItem* item = location_item(state, &location);
+    if (!item || inventory_client_id(item) != sprite_id ||
+        !inventory_toggle_light_item(item, now_ms)) {
+        return 0;
+    }
+    write_move_state(state, w);
+    return 1;
+}
+
+uint8_t inventory_equipped_light(const InventoryState* state, uint8_t* color)
+{
+    uint8_t best_level = 0;
+    uint8_t best_color = 0;
+    if (state) {
+        for (uint8_t slot = INVENTORY_FIRST_SLOT;
+             slot <= INVENTORY_LAST_SLOT; ++slot) {
+            const InventoryItem* item = &state->slots[slot];
+            if (!world_map_item_is_light(item->type)) {
+                continue;
+            }
+            uint8_t level = world_map_item_brightness(item->type);
+            if (level > best_level) {
+                best_level = level;
+                best_color = world_map_item_light_color(item->type);
+            }
+        }
+    }
+    if (color) {
+        *color = best_color;
+    }
+    return best_level;
+}
+
 static int item_fits_slot(const InventoryItem* item, uint8_t slot)
 {
-    return (item_type(item)->equipment_slots & EQUIP_SLOT(slot)) != 0;
+    WorldMapEquipmentInfo info;
+    if (!item || !item->type ||
+        !world_map_item_equipment_info(item->type, &info) ||
+        !(info.flags & WORLD_MAP_EQUIPMENT_TAKE)) {
+        return 0;
+    }
+    /* Tibia 7.7 accepts every carried object in either hand and in the ammo
+     * position. Other body positions require Clothes and an exact match. */
+    if (slot == 5 || slot == 6 || slot == 10) {
+        return 1;
+    }
+    return (info.flags & WORLD_MAP_EQUIPMENT_CLOTHES) &&
+           info.body_position != 0 && info.body_position == slot;
+}
+
+static int item_is_two_handed(const InventoryItem* item)
+{
+    WorldMapEquipmentInfo info;
+    return item && item->type &&
+           world_map_item_equipment_info(item->type, &info) &&
+           (info.flags & WORLD_MAP_EQUIPMENT_CLOTHES) &&
+           info.body_position == 0;
+}
+
+static int item_is_weapon_class(const InventoryItem* item)
+{
+    WorldMapEquipmentInfo info;
+    const uint16_t weapon_flags = WORLD_MAP_EQUIPMENT_WEAPON |
+                                  WORLD_MAP_EQUIPMENT_BOW |
+                                  WORLD_MAP_EQUIPMENT_THROW |
+                                  WORLD_MAP_EQUIPMENT_WAND;
+    return item && item->type &&
+           world_map_item_equipment_info(item->type, &info) &&
+           (info.flags & weapon_flags) != 0;
+}
+
+static int hand_pair_is_valid(const InventoryItem* right,
+                              const InventoryItem* left)
+{
+    if ((!right || !right->type) && (!left || !left->type)) {
+        return 1;
+    }
+    if (right && right->type && left && left->type &&
+        (item_is_two_handed(right) || item_is_two_handed(left))) {
+        return 0;
+    }
+    return !(item_is_weapon_class(right) && item_is_weapon_class(left));
+}
+
+static int slot_move_is_valid(const InventoryState* state,
+                              const ItemLocation* from,
+                              const InventoryItem* moving,
+                              const ItemLocation* to,
+                              const InventoryItem* target,
+                              int moving_whole_item)
+{
+    if (!state || !from || !moving || !to || to->kind != LOCATION_SLOT ||
+        !item_fits_slot(moving, to->index)) {
+        return 0;
+    }
+    if (target && target->type && from->kind == LOCATION_SLOT &&
+        !item_fits_slot(target, from->index)) {
+        return 0;
+    }
+
+    InventoryItem right = state->slots[5];
+    InventoryItem left = state->slots[6];
+    InventoryItem empty;
+    clear_item(&empty);
+    if (from->kind == LOCATION_SLOT && moving_whole_item) {
+        if (from->index == 5) {
+            right = target && target->type ? *target : empty;
+        } else if (from->index == 6) {
+            left = target && target->type ? *target : empty;
+        }
+    }
+    if (to->index == 5) {
+        right = *moving;
+    } else if (to->index == 6) {
+        left = *moving;
+    }
+    return hand_pair_is_valid(&right, &left);
+}
+
+static int external_slot_put_is_valid(const InventoryState* state,
+                                      const InventoryItem* moving,
+                                      uint8_t slot)
+{
+    if (!state || !item_fits_slot(moving, slot)) {
+        return 0;
+    }
+    InventoryItem right = state->slots[5];
+    InventoryItem left = state->slots[6];
+    if (slot == 5) {
+        right = *moving;
+    } else if (slot == 6) {
+        left = *moving;
+    }
+    return hand_pair_is_valid(&right, &left);
 }
 
 static int reject_move(const InventoryState* state, NetMsgWriter* w)
 {
     write_move_state(state, w);
     return -1;
+}
+
+int inventory_move_weight_change(const InventoryState* state,
+                                 uint16_t from_x, uint16_t from_y,
+                                 uint8_t from_z, uint16_t sprite_id,
+                                 uint8_t from_stackpos, uint16_t to_x,
+                                 uint16_t to_y, uint8_t to_z, uint8_t count,
+                                 uint32_t* added, uint32_t* removed)
+{
+    ItemLocation from;
+    ItemLocation to;
+    (void)from_stackpos;
+    if (!state || !added || !removed) {
+        return 0;
+    }
+    *added = 0;
+    *removed = 0;
+
+    int from_owned = inventory_position_is_owned(state, from_x, from_y);
+    int to_owned = inventory_position_is_owned(state, to_x, to_y);
+    if (from_owned < 0 || to_owned < 0 ||
+        !resolve_location(state, from_x, from_y, from_z, 1, &from) ||
+        !resolve_location(state, to_x, to_y, to_z, 0, &to)) {
+        return 0;
+    }
+
+    const InventoryItem* source = location_item_const(state, &from);
+    if (!source || inventory_client_id(source) != sprite_id) {
+        return 0;
+    }
+    if (from_owned == to_owned) {
+        return 1;
+    }
+
+    InventoryItem moving = *source;
+    uint8_t move_count = 1;
+    if (inventory_item_is_stackable(&moving)) {
+        if (count == 0) {
+            return 0;
+        }
+        move_count = count < moving.subtype ? count : moving.subtype;
+    }
+
+    const InventoryItem* target = location_item_const(state, &to);
+    if (target && target->type != ITEM_NONE &&
+        container_at(state, target->container)) {
+        to.kind = LOCATION_CONTAINER;
+        to.owner = target->container;
+        to.index = 0xFF;
+        target = 0;
+    }
+
+    uint8_t transferred = move_count;
+    int merges_stack = target && target->type == moving.type &&
+                       inventory_item_is_stackable(&moving);
+    if (merges_stack) {
+        uint8_t free_count = (uint8_t)(100 - target->subtype);
+        transferred = move_count < free_count ? move_count : free_count;
+    }
+    if (transferred == 0) {
+        return 1;
+    }
+
+    InventoryItem transferred_item = moving;
+    if (inventory_item_is_stackable(&transferred_item)) {
+        transferred_item.subtype = transferred;
+    }
+    uint32_t moving_weight = inventory_item_complete_weight(
+        state->store, &transferred_item, 0);
+    if (from_owned) {
+        *removed = moving_weight;
+    } else {
+        *added = moving_weight;
+    }
+
+    int moving_whole_item = !inventory_item_is_stackable(&moving) ||
+                            move_count == moving.subtype;
+    if (!merges_stack && to.kind == LOCATION_SLOT && target &&
+        target->type != ITEM_NONE && moving_whole_item) {
+        uint32_t exchange_weight = inventory_item_complete_weight(
+            state->store, target, 0);
+        if (to_owned) {
+            *removed = exchange_weight;
+        } else {
+            *added = exchange_weight;
+        }
+    }
+    return 1;
 }
 
 int inventory_move(InventoryState* state, NetMsgWriter* w,
@@ -456,18 +1563,23 @@ int inventory_move(InventoryState* state, NetMsgWriter* w,
         return 0;
     }
     InventoryItem moving = *source;
-    const InventoryItemType* moving_type = item_type(&moving);
+    if (inventory_item_is_container(&moving) &&
+        !item_has_valid_container(state, &moving)) {
+        return 0;
+    }
+    uint8_t moving_kind = item_kind(&moving);
     uint8_t move_count = 1;
-    if (moving_type->kind == INVENTORY_ITEM_STACKABLE) {
+    if (moving_kind == INVENTORY_ITEM_STACKABLE) {
         if (count == 0) {
-            return 0;
+            return reject_move(state, w);
         }
         move_count = count < moving.subtype ? count : moving.subtype;
     }
 
     /* Dropping onto a container icon means dropping into that container. */
     InventoryItem* target = location_item(state, &to);
-    if (target && target->container < INVENTORY_CONTAINER_COUNT) {
+    if (target && target->type != ITEM_NONE &&
+        container_at(state, target->container)) {
         to.kind = LOCATION_CONTAINER;
         to.owner = target->container;
         to.index = 0xFF;
@@ -476,7 +1588,7 @@ int inventory_move(InventoryState* state, NetMsgWriter* w,
 
     if (to.kind == LOCATION_CONTAINER &&
         creates_container_cycle(state, moving.container, to.owner)) {
-        return 0;
+        return reject_move(state, w);
     }
 
     if (to.kind == LOCATION_SLOT && !item_fits_slot(&moving, to.index)) {
@@ -485,11 +1597,11 @@ int inventory_move(InventoryState* state, NetMsgWriter* w,
 
     target = location_item(state, &to);
     if (target && target->type == moving.type &&
-        moving_type->kind == INVENTORY_ITEM_STACKABLE) {
+        moving_kind == INVENTORY_ITEM_STACKABLE) {
         uint8_t free_count = (uint8_t)(100 - target->subtype);
         uint8_t merged = move_count < free_count ? move_count : free_count;
         if (merged == 0) {
-            return 0;
+            return reject_move(state, w);
         }
         target->subtype = (uint8_t)(target->subtype + merged);
         source->subtype = (uint8_t)(source->subtype - merged);
@@ -500,29 +1612,29 @@ int inventory_move(InventoryState* state, NetMsgWriter* w,
         return 1;
     }
 
-    int moving_whole_item = moving_type->kind != INVENTORY_ITEM_STACKABLE ||
+    int moving_whole_item = moving_kind != INVENTORY_ITEM_STACKABLE ||
                             move_count == moving.subtype;
 
     if (to.kind == LOCATION_SLOT) {
         target = &state->slots[to.index];
+        if (!slot_move_is_valid(state, &from, &moving, &to, target,
+                                moving_whole_item)) {
+            return reject_move(state, w);
+        }
         if (target->type != ITEM_NONE) {
             if (!moving_whole_item) {
-                return 0;
-            }
-            if (from.kind == LOCATION_SLOT &&
-                !item_fits_slot(target, from.index)) {
                 return reject_move(state, w);
             }
             if (from.kind == LOCATION_CONTAINER &&
                 creates_container_cycle(state, target->container, from.owner)) {
-                return 0;
+                return reject_move(state, w);
             }
             InventoryItem exchanged = *target;
             *target = moving;
             *location_item(state, &from) = exchanged;
         } else {
             InventoryItem placed = moving;
-            placed.subtype = moving_type->kind == INVENTORY_ITEM_STACKABLE ? move_count : moving.subtype;
+            placed.subtype = moving_kind == INVENTORY_ITEM_STACKABLE ? move_count : moving.subtype;
             *target = placed;
             if (moving_whole_item) {
                 remove_location(state, &from);
@@ -534,16 +1646,22 @@ int inventory_move(InventoryState* state, NetMsgWriter* w,
         return 1;
     }
 
-    uint8_t destination_size = state->container_sizes[to.owner];
+    const InventoryContainer* destination = container_at(state, to.owner);
+    uint8_t destination_capacity = destination
+        ? container_capacity(destination->item_type) : 0;
+    if (!destination || destination_capacity == 0) {
+        return 0;
+    }
+    uint8_t destination_size = destination->size;
     int source_leaves_destination = moving_whole_item &&
         from.kind == LOCATION_CONTAINER && from.owner == to.owner;
-    if (destination_size >= g_container_types[to.owner].capacity &&
+    if (destination_size >= destination_capacity &&
         !source_leaves_destination) {
-        return 0;
+        return reject_move(state, w);
     }
 
     InventoryItem placed = moving;
-    placed.subtype = moving_type->kind == INVENTORY_ITEM_STACKABLE ? move_count : moving.subtype;
+    placed.subtype = moving_kind == INVENTORY_ITEM_STACKABLE ? move_count : moving.subtype;
     uint8_t insert_index = to.index;
     if (moving_whole_item) {
         if (from.kind == LOCATION_CONTAINER && from.owner == to.owner &&
@@ -555,7 +1673,7 @@ int inventory_move(InventoryState* state, NetMsgWriter* w,
         source->subtype = (uint8_t)(source->subtype - move_count);
     }
     if (!insert_container_item(state, to.owner, insert_index, &placed)) {
-        return 0; /* capacity was validated; retained as a defensive guard */
+        return reject_move(state, w); /* retained as a defensive guard */
     }
     write_move_state(state, w);
     return 1;
@@ -577,8 +1695,7 @@ int inventory_take(InventoryState* state, NetMsgWriter* w,
     }
 
     *taken = *source;
-    const InventoryItemType* type = item_type(source);
-    if (type->kind == INVENTORY_ITEM_STACKABLE) {
+    if (item_kind(source) == INVENTORY_ITEM_STACKABLE) {
         if (count == 0) {
             return 0;
         }
@@ -589,6 +1706,7 @@ int inventory_take(InventoryState* state, NetMsgWriter* w,
             remove_location(state, &from);
         }
     } else {
+        close_container_tree_windows(state, w, taken->container);
         remove_location(state, &from);
     }
 
@@ -596,7 +1714,7 @@ int inventory_take(InventoryState* state, NetMsgWriter* w,
     return 1;
 }
 
-int inventory_put(InventoryState* state, NetMsgWriter* w,
+int inventory_put(InventoryState* state,
                   uint16_t to_x, uint16_t to_y, uint8_t to_z,
                   const InventoryItem* item)
 {
@@ -607,8 +1725,12 @@ int inventory_put(InventoryState* state, NetMsgWriter* w,
     }
 
     InventoryItem moving = *item;
+    if (inventory_item_is_container(&moving) &&
+        !item_has_valid_container(state, &moving)) {
+        return 0;
+    }
     InventoryItem* target = location_item(state, &to);
-    if (target && target->container < INVENTORY_CONTAINER_COUNT) {
+    if (target && container_at(state, target->container)) {
         to.kind = LOCATION_CONTAINER;
         to.owner = target->container;
         to.index = 0xFF;
@@ -619,7 +1741,8 @@ int inventory_put(InventoryState* state, NetMsgWriter* w,
         creates_container_cycle(state, moving.container, to.owner)) {
         return 0;
     }
-    if (to.kind == LOCATION_SLOT && !item_fits_slot(&moving, to.index)) {
+    if (to.kind == LOCATION_SLOT &&
+        !external_slot_put_is_valid(state, &moving, to.index)) {
         return 0;
     }
 
@@ -630,10 +1753,9 @@ int inventory_put(InventoryState* state, NetMsgWriter* w,
             return 0;
         }
         target->subtype = (uint8_t)(target->subtype + moving.subtype);
-        write_move_state(state, w);
         return 1;
     }
-    if (target) {
+    if (target && target->type != ITEM_NONE) {
         return 0;                            /* no floor/equipment exchange yet */
     }
 
@@ -642,7 +1764,35 @@ int inventory_put(InventoryState* state, NetMsgWriter* w,
     } else if (!insert_container_item(state, to.owner, to.index, &moving)) {
         return 0;
     }
-    write_move_state(state, w);
+    return 1;
+}
+
+int inventory_consume_food_item(InventoryItem* item,
+                                uint16_t available_seconds,
+                                uint16_t* food_seconds, const char** sound,
+                                int* remove_item)
+{
+    if (!item || !food_seconds || !sound || !remove_item) {
+        return 0;
+    }
+    const InventoryItemType* type = known_item_type(item->type);
+    if (!type || type->food_units == 0) {
+        return 0;
+    }
+
+    uint16_t duration = (uint16_t)(type->food_units * 12u);
+    if (duration > available_seconds) {
+        return -1;
+    }
+
+    *remove_item = 0;
+    if (item_kind(item) == INVENTORY_ITEM_STACKABLE && item->subtype > 1) {
+        --item->subtype;
+    } else {
+        *remove_item = 1;
+    }
+    *food_seconds = duration;
+    *sound = type->eat_sound;
     return 1;
 }
 
@@ -660,23 +1810,37 @@ int inventory_eat(InventoryState* state, NetMsgWriter* w,
     if (!item || inventory_client_id(item) != sprite_id) {
         return 0;
     }
-    const InventoryItemType* type = item_type(item);
-    if (type->food_units == 0) {
+    int remove_item = 0;
+    int result = inventory_consume_food_item(
+        item, available_seconds, food_seconds, sound, &remove_item);
+    if (result <= 0) {
+        return result;
+    }
+    if (remove_item) {
+        remove_location(state, &location);
+    }
+    write_move_state(state, w);
+    return 1;
+}
+
+int inventory_drink(InventoryState* state, NetMsgWriter* w,
+                    uint16_t x, uint16_t y, uint8_t z, uint16_t sprite_id,
+                    uint16_t* mana_gain, const char** sound)
+{
+    ItemLocation location;
+    if (!mana_gain || !sound ||
+        !resolve_location(state, x, y, z, 1, &location)) {
+        return 0;
+    }
+    InventoryItem* item = location_item(state, &location);
+    if (!item || inventory_client_id(item) != sprite_id ||
+        item_kind(item) != INVENTORY_ITEM_FLUID || item->subtype != 10) {
         return 0;
     }
 
-    uint16_t duration = (uint16_t)(type->food_units * 12u);
-    if (duration > available_seconds) {
-        return -1;
-    }
-
-    if (type->kind == INVENTORY_ITEM_STACKABLE && item->subtype > 1) {
-        --item->subtype;
-    } else {
-        remove_location(state, &location);
-    }
-    *food_seconds = duration;
-    *sound = type->eat_sound;
+    item->subtype = 0;                       /* keep the empty vial */
+    *mana_gain = 50;                         /* lower bound of 7.7's 50..100 */
+    *sound = "Aaaah...";
     write_move_state(state, w);
     return 1;
 }
@@ -686,12 +1850,19 @@ void inventory_look_text(const InventoryItem* item, char* out, int outcap)
     if (!item || outcap <= 0) {
         return;
     }
-    const InventoryItemType* type = item_type(item);
-    if (type->kind == INVENTORY_ITEM_STACKABLE && item->subtype > 1) {
+    const InventoryItemType* type = known_item_type(item->type);
+    uint8_t kind = item_kind(item);
+    if (kind == INVENTORY_ITEM_FLUID && item->subtype == 10) {
+        snprintf(out, (size_t)outcap, "You see a vial of mana fluid.");
+    } else if (kind == INVENTORY_ITEM_FLUID && item->subtype == 0) {
+        snprintf(out, (size_t)outcap, "You see an empty vial.");
+    } else if (type && kind == INVENTORY_ITEM_STACKABLE && item->subtype > 1) {
         snprintf(out, (size_t)outcap, "You see %u %s.",
                  (unsigned)item->subtype, type->plural);
-    } else {
+    } else if (type) {
         snprintf(out, (size_t)outcap, "You see %s.", type->singular);
+    } else {
+        world_map_look_text(item->type, out, outcap);
     }
     out[outcap - 1] = 0;
 }

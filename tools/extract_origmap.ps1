@@ -10,10 +10,24 @@ if (-not (Test-Path -LiteralPath $Archive -PathType Leaf)) {
 }
 
 New-Item -ItemType Directory -Force -Path $Destination | Out-Null
-& tar -xzf $Archive -C $Destination `
-    './origmap' `
-    './dat/map.dat' `
-    './dat/objects.srv'
+$rookgaardNpcs = @(
+    'aldee.npc', 'amber.npc', 'billy.npc', 'blindorc.npc',
+    'cipfried.npc', 'dallheim.npc', 'dixi.npc', 'gatekeeper.npc',
+    'hyacinth.npc', 'leedelle.npc', 'lily.npc', 'loui.npc',
+    'norma.npc', 'obi.npc', 'oracle.npc', 'seymour.npc',
+    'tom.npc', 'willie.npc', 'zerbrus.npc'
+)
+$archiveMembers = @(
+    './origmap',
+    './mon',
+    './dat/map.dat',
+    './dat/monster.db',
+    './dat/objects.srv',
+    './dat/moveuse.dat'
+)
+$archiveMembers += $rookgaardNpcs | ForEach-Object { "./npc/$_" }
+
+& tar -xzf $Archive -C $Destination @archiveMembers
 
 if ($LASTEXITCODE -ne 0) {
     throw "tar failed with exit code $LASTEXITCODE"
@@ -21,4 +35,6 @@ if ($LASTEXITCODE -ne 0) {
 
 $sectorCount = (Get-ChildItem -LiteralPath (Join-Path $Destination 'origmap') `
     -Filter '*.sec' -File).Count
-Write-Host "Extracted $sectorCount original map sectors into $Destination"
+$npcCount = (Get-ChildItem -LiteralPath (Join-Path $Destination 'npc') `
+    -Filter '*.npc' -File).Count
+Write-Host "Extracted $sectorCount original map sectors and $npcCount Rookgaard NPC scripts into $Destination"

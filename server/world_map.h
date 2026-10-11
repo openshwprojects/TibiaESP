@@ -15,7 +15,39 @@
 enum WorldMapItemFlags {
     WORLD_MAP_ITEM_SUBTYPE        = 1,
     WORLD_MAP_ITEM_BLOCKS         = 2,
-    WORLD_MAP_ITEM_BEFORE_CREATURE = 4
+    WORLD_MAP_ITEM_BEFORE_CREATURE = 4,
+    WORLD_MAP_ITEM_FLUID          = 8,
+    WORLD_MAP_ITEM_USE            = 16,
+    WORLD_MAP_ITEM_ROPE_SPOT      = 32,
+    WORLD_MAP_ITEM_TEXT           = 64,
+    WORLD_MAP_ITEM_CHANGE_USE     = 128
+};
+
+/* Compact, immutable equipment facts loaded from dat/objects.srv.  These
+ * flags deliberately describe the original object catalogue rather than
+ * guesses based on sprite ids. */
+enum WorldMapEquipmentFlags {
+    WORLD_MAP_EQUIPMENT_TAKE    = 0x001,
+    WORLD_MAP_EQUIPMENT_CLOTHES = 0x002,
+    WORLD_MAP_EQUIPMENT_WEAPON  = 0x004,
+    WORLD_MAP_EQUIPMENT_SHIELD  = 0x008,
+    WORLD_MAP_EQUIPMENT_BOW     = 0x010,
+    WORLD_MAP_EQUIPMENT_THROW   = 0x020,
+    WORLD_MAP_EQUIPMENT_WAND    = 0x040,
+    WORLD_MAP_EQUIPMENT_AMMO    = 0x080,
+    WORLD_MAP_EQUIPMENT_ARMOR   = 0x100
+};
+
+struct WorldMapEquipmentInfo {
+    uint32_t weight;          /* hundredths of an ounce, per object/unit */
+    uint16_t flags;           /* WorldMapEquipmentFlags */
+    uint8_t body_position;    /* original inventory position; 0 = 2 hands */
+    uint8_t weapon_type;      /* 1 sword, 2 club, 3 axe */
+    uint8_t attack;
+    uint8_t defense;
+    uint8_t armor;
+    uint8_t range;
+    uint8_t ammo_type;        /* shared AmmoType/BowAmmoType value */
 };
 
 struct WorldMapItem {
@@ -33,6 +65,7 @@ struct WorldMapTile {
  * used to verify the matching sector exists. Returns 1 on success. */
 int world_map_init(const char* root, int start_x, int start_y, int start_z);
 int world_map_enabled(void);
+int world_map_catalog_ready(void);
 
 /* Returns 1 and fills tile when a non-empty map tile exists. */
 int world_map_get_tile(int x, int y, int z, WorldMapTile* tile);
@@ -42,6 +75,53 @@ int world_map_is_walkable(int x, int y, int z);
 
 /* Waypoints value of a tile's ground object, or fallback when unavailable. */
 uint16_t world_map_walk_speed(int x, int y, int z, uint16_t fallback);
+
+/* Object-type action metadata from dat/objects.srv. A zero target/time means
+ * that the corresponding attribute is absent. Flags are the public
+ * WorldMapItemFlags for a client TypeID. */
+uint8_t world_map_item_type_flags(uint16_t item_id);
+int world_map_item_is_light(uint16_t item_id);
+/* Source-backed portable/static light values. A dark ChangeUse stage has
+ * brightness zero even though it still carries the Light catalogue flag. */
+uint8_t world_map_item_brightness(uint16_t item_id);
+uint8_t world_map_item_light_color(uint16_t item_id);
+/* TEXT objects with FontSize >= 2 are read through LOOK within that many
+ * tiles. FontSize 1 objects (books, writable paper and house doors) use the
+ * text-window action instead. Zero means that no FontSize was declared. */
+uint8_t world_map_item_read_range(uint16_t item_id);
+/* Compact collision movement loaded from the original moveuse.dat. The
+ * displacement is relative to the colliding map object's position, exactly
+ * like MoveTopRel(Obj1,[dx,dy,dz]). */
+int world_map_collision_displacement(uint16_t item_id,
+                                     int8_t* dx, int8_t* dy, int8_t* dz);
+/* Generic object metadata, keyed by the TypeID used in objects.srv and on
+ * the 7.70 client wire. Names are copied from objects.srv and are always
+ * NUL-terminated when outcap is positive. */
+int world_map_item_exists(uint16_t item_id);
+int world_map_item_is_stackable(uint16_t item_id);
+int world_map_item_is_container(uint16_t item_id);
+int world_map_item_is_corpse(uint16_t item_id);
+int world_map_item_can_expire(uint16_t item_id);
+uint8_t world_map_container_capacity(uint16_t item_id);
+int world_map_item_is_takeable(uint16_t item_id);
+uint32_t world_map_item_weight(uint16_t item_id);
+/* Returns 1 for a known TypeID and fills every field, including zero values. */
+int world_map_item_equipment_info(uint16_t item_id,
+                                  WorldMapEquipmentInfo* info);
+int world_map_item_name(uint16_t item_id, char* out, int outcap);
+/* Original monster loot uses a bag for equipment and timed objects instead
+ * of first trying an empty body slot. */
+int world_map_item_prefers_loot_bag(uint16_t item_id);
+uint16_t world_map_change_target(uint16_t item_id);
+uint16_t world_map_expire_target(uint16_t item_id);
+uint32_t world_map_total_expire_time(uint16_t item_id);
+
+/* Decode the exact per-instance String="..." attribute from one original-map
+ * item. item_index is its index in WorldMapTile::items, not a composed client
+ * stack position. Returns 1 when a String attribute exists, including an
+ * empty one, and always NUL-terminates a valid output buffer. */
+int world_map_item_text(int x, int y, int z, uint8_t item_index,
+                        char* out, int outcap);
 
 /* Produce an objects.srv-backed traditional look description. */
 void world_map_look_text(uint16_t item_id, char* out, int outcap);

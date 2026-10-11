@@ -32,6 +32,7 @@
 #  include <unistd.h>
 #  include <errno.h>
 #  include <time.h>
+#  include <signal.h>
 #  define NET_FD(s)      ((int)(s))
 #  define NET_CLOSE(s)   close(NET_FD(s))
 #  define NET_LAST_ERROR() errno
@@ -45,6 +46,10 @@ int net_init(void)
         fprintf(stderr, "WSAStartup failed\n");
         return 0;
     }
+#elif !defined(ESP_PLATFORM)
+    /* A peer can disappear between select() and a broadcast. Do not let a
+     * POSIX SIGPIPE terminate the whole multiplayer process. */
+    signal(SIGPIPE, SIG_IGN);
 #endif
     return 1;
 }
@@ -123,23 +128,36 @@ void net_set_recv_timeout(net_sock s, int milliseconds)
     setsockopt(NET_FD(s), SOL_SOCKET, SO_RCVTIMEO, (const char*)&tv, sizeof(tv));
 }
 
-int net_recv_exact(net_sock s, uint8_t* buf, int len)
+static void net_set_send_timeout(net_sock s, int milliseconds)
 {
-    int got = 0;
-    while (got < len) {
-        int n = (int)recv(NET_FD(s), (char*)buf + got, (size_t)(len - got), 0);
-        if (n <= 0) {
-            return 0;               /* closed, timed out or failed */
-        }
-        got += n;
-    }
-    return 1;
+#if defined(_WIN32)
+    DWORD tv = (DWORD)milliseconds;
+#else
+    struct timeval tv;
+    tv.tv_sec = milliseconds / 1000;
+    tv.tv_usec = (milliseconds % 1000) * 1000;
+#endif
+    setsockopt(NET_FD(s), SOL_SOCKET, SO_SNDTIMEO, (const char*)&tv, sizeof(tv));
 }
 
-int net_send_all(net_sock s, const uint8_t* buf, int len)
+int net_recv_some(net_sock s, uint8_t* buf, int capacity)
 {
+    if (capacity <= 0) {
+        return -1;
+    }
+    return (int)recv(NET_FD(s), (char*)buf, (size_t)capacity, 0);
+}
+
+int net_send_all(net_sock s, const uint8_t* buf, int len, int timeout_ms)
+{
+    uint32_t started_ms = net_now_ms();
     int sent = 0;
     while (sent < len) {
+        uint32_t elapsed_ms = net_now_ms() - started_ms;
+        if (timeout_ms <= 0 || elapsed_ms >= (uint32_t)timeout_ms) {
+            return 0;
+        }
+        net_set_send_timeout(s, timeout_ms - (int)elapsed_ms);
         int n = (int)send(NET_FD(s), (const char*)buf + sent, (size_t)(len - sent), 0);
         if (n <= 0) {
             return 0;

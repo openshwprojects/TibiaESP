@@ -3,6 +3,7 @@
  */
 #include "login_protocol.h"
 
+#include "accounts.h"
 #include "config.h"
 #include "frame.h"
 #include "netmsg.h"
@@ -38,7 +39,7 @@ static void write_login_error(NetMsgWriter* w, const char* message)
     nmw_string(w, message);
 }
 
-static void write_character_list(NetMsgWriter* w)
+static void write_character_list(NetMsgWriter* w, const AccountRecord* account)
 {
     char motd[256];
     snprintf(motd, sizeof(motd), "%d\n%s", MOTD_NUMBER, MOTD_TEXT);
@@ -52,7 +53,7 @@ static void write_character_list(NetMsgWriter* w)
 
     nmw_u8(w, SERVER_OPCODE_CHARACTER_LIST);
     nmw_u8(w, 1);                           /* one character */
-    nmw_string(w, TEST_CHARACTER_NAME);
+    nmw_string(w, account->character);
     nmw_string(w, GAME_WORLD_NAME);
     nmw_bytes(w, ip, 4);                    /* network byte order */
     nmw_u16(w, GAME_PORT);
@@ -104,22 +105,23 @@ int login_handle_packet(const uint8_t* in, int inlen,
         return 0;
     }
 
-    printf("[%s] login request: version %u, os %u, account %u, password \"%s\"\n",
-           peer_ip, (unsigned)version, (unsigned)client_os, (unsigned)account, password);
+    printf("[%s] login request: version %u, os %u, account %u\n",
+           peer_ip, (unsigned)version, (unsigned)client_os, (unsigned)account);
 
     NetMsgWriter w;
     nmw_init(&w, out + FRAME_HEADER_BYTES, outcap - FRAME_HEADER_BYTES - FRAME_PADDING_BYTES);
 
+    const AccountRecord* record = account_authenticate(account, password);
     if (version < MIN_CLIENT_VERSION || version > MAX_CLIENT_VERSION) {
         printf("[%s] -> rejected: unsupported client version\n", peer_ip);
         write_login_error(&w, "Only clients with protocol 7.7 - 7.72 allowed!");
-    } else if (account != TEST_ACCOUNT_NUMBER || strcmp(password, TEST_ACCOUNT_PASSWORD) != 0) {
+    } else if (!record) {
         printf("[%s] -> rejected: wrong account number or password\n", peer_ip);
         write_login_error(&w, "Please enter a valid account number and password.");
     } else {
         printf("[%s] -> accepted, sending character list (%s @ %s, game server %s:%d)\n",
-               peer_ip, TEST_CHARACTER_NAME, GAME_WORLD_NAME, GAME_IP, GAME_PORT);
-        write_character_list(&w);
+               peer_ip, record->character, GAME_WORLD_NAME, GAME_IP, GAME_PORT);
+        write_character_list(&w, record);
     }
 
     if (w.error) {
