@@ -24,10 +24,11 @@
 /* How often the server pings a player in the game world. */
 #define PING_INTERVAL_MS        5000
 
-/* Largest packet accepted from a client, and the output buffer size. The
- * biggest thing we ever send is the initial 18x14 map (about 1.2 KB). */
+/* Largest packet accepted from a client. Login replies stay tiny, while a
+ * populated 18x14 map description needs a larger game output buffer. */
 #define MAX_PACKET_IN           1024
-#define MAX_PACKET_OUT          2048
+#define MAX_LOGIN_PACKET_OUT    2048
+#define MAX_GAME_PACKET_OUT     16384
 
 /* ---- account and character -------------------------------------------- */
 
@@ -45,7 +46,7 @@
 #define MOTD_TEXT               "Welcome to the TibiaESP login server!"
 
 /* Printed in the game window right after entering the world. */
-#define WELCOME_TEXT            "Welcome to TibiaESP. It is grass in every direction, forever."
+#define WELCOME_TEXT            "Welcome to TibiaESP and the original Tibia 7.7 map."
 
 /* Accepted client protocol versions (770 = Tibia 7.7 ... 772 = Tibia 7.72). */
 #define MIN_CLIENT_VERSION      770
@@ -57,11 +58,16 @@
  * CipSoft objects.srv lists it as "grass" with Waypoints=140). */
 #define GROUND_ITEM_ID          106
 #define GROUND_SPEED            140      /* "waypoints": bigger = slower */
-#define GROUND_FLOOR            7        /* surface level, the only floor */
+#define GROUND_FLOOR            7        /* surface level */
 
-/* Where a character appears after logging in. */
-#define START_X                 1000
-#define START_Y                 1000
+/* Directory containing origmap/ and dat/objects.srv. The environment
+ * variable TIBIAESP_MAP_ROOT can override this without rebuilding. */
+#define WORLD_MAP_ROOT          "data/realots-map"
+#define WORLD_MAP_ROOT_FROM_SERVER "../data/realots-map"
+
+/* Original map.dat NewbieStart, in Rookgaard. */
+#define START_X                 32097
+#define START_Y                 32219
 
 /* ---- player ------------------------------------------------------------ */
 

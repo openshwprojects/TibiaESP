@@ -14,14 +14,16 @@
 #include "login_protocol.h"
 #include "net.h"
 #include "rsa.h"
+#include "world_map.h"
 #include "xtea.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* Static so they do not land on a (small) task stack later on. */
 static uint8_t g_login_in[MAX_PACKET_IN];
-static uint8_t g_login_out[MAX_PACKET_OUT];
+static uint8_t g_login_out[MAX_LOGIN_PACKET_OUT];
 
 static int self_test(void)
 {
@@ -122,6 +124,27 @@ int main(int argc, char** argv)
 
     if (argc > 1 && strcmp(argv[1], "--selftest") == 0) {
         return self_test();
+    }
+
+    const char* map_root = getenv("TIBIAESP_MAP_ROOT");
+    const char* loaded_map_root = map_root;
+    int map_loaded = 0;
+    if (map_root && map_root[0]) {
+        map_loaded = world_map_init(map_root, START_X, START_Y, GROUND_FLOOR);
+    } else {
+        loaded_map_root = WORLD_MAP_ROOT;
+        map_loaded = world_map_init(loaded_map_root, START_X, START_Y,
+                                    GROUND_FLOOR);
+        if (!map_loaded) {
+            loaded_map_root = WORLD_MAP_ROOT_FROM_SERVER;
+            map_loaded = world_map_init(loaded_map_root, START_X, START_Y,
+                                        GROUND_FLOOR);
+        }
+    }
+    if (map_loaded) {
+        printf("Original map loaded from %s\n", loaded_map_root);
+    } else {
+        printf("Original map unavailable; using endless grass fallback\n");
     }
 
     if (!net_init()) {

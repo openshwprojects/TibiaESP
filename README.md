@@ -3,7 +3,8 @@
 A Tibia 7.7 server written in plain, old-style C++ (C++98, no STL, no heap,
 no exceptions) so that it can later run on an ESP32. Today it is one small
 PC binary that a stock Tibia 7.7 / 7.72 client can log into and walk around
-in: the world is an endless field of grass.
+in. It reads the original Tibia 7.7 text-sector map directly and starts the
+test character in Rookgaard.
 
 ```
 server/                 login + game server in one process
@@ -11,6 +12,7 @@ server/                 login + game server in one process
   main.cpp              select() loop over both listeners and the player
   login_protocol.*      login handshake: MOTD + character list
   game_session.*        game world: login, map, walking, turning, talking
+  world_map.*           cached original .sec map + objects.srv metadata
   frame.*               XTEA packet framing shared by both protocols
   netmsg.*              little-endian message reader/writer
   net.*                 tiny BSD-socket wrapper (Winsock / POSIX / lwIP)
@@ -22,11 +24,24 @@ tools/
   patch_client_ip.py    point a Tibia.exe at another login server address
   test_login.py         fake client: logs in, prints the character list
   test_game.py          fake client: enters the world, walks, talks, logs out
+  extract_origmap.ps1   extracts only the map files needed by this server
   gen_rsa_keys.py       regenerates server/rsa_keys.h from the primes
 Tibia 7.7/              Tibia 7.70 client, already patched to 192.168.0.213
 ```
 
 ## Build and run (Windows, MSYS2/MinGW g++)
+
+First extract the local map data. The destination is ignored by Git, so the
+roughly 180 MB of proprietary data never enters the repository:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\extract_origmap.ps1
+```
+
+By default the script reads `W:\Tibia\tibia-game.tarball.tar.gz` and creates
+`data\realots-map\origmap`, `data\realots-map\dat\map.dat`, and
+`data\realots-map\dat\objects.srv`. Both archive and destination can be passed
+as script arguments.
 
 ```bat
 cd server
@@ -42,7 +57,8 @@ On Linux/macOS use `make` and `make test` instead. The server listens on
 [192.168.0.213] login request: version 772, os 2, account 1234, password "1234"
 [192.168.0.213] -> accepted, sending character list (Test @ TibiaESP, game server 192.168.0.213:7172)
 [192.168.0.213] game login: version 772, os 2, account 1234, character "Test", password "1234"
-[192.168.0.213] -> Test enters the world at 1000,1000,7
+Original map loaded from ../data/realots-map
+[192.168.0.213] -> Test enters the world at 32097,32219,7
 ```
 
 Test account is **1234 / 1234** (see `config.h`). Anything else is answered
@@ -52,15 +68,28 @@ with the usual "Please enter a valid account number and password." dialog.
 
 1. Start `tibiaesp.exe`.
 2. Run `Tibia 7.7/Tibia.exe`, log in with `1234` / `1234`, pick `Test`.
-3. You stand on grass that goes on forever. Walking (keys and click-to-walk),
-   turning, looking and talking work. Sample equipment fills all ten inventory
+3. You start at the original `NewbieStart` in Rookgaard. The server streams
+   the visible floors and map objects from the original 32x32 `.sec` sectors;
+   walking respects basic `Unpass` collision. Turning, looking and talking
+   work. Sample equipment fills all ten inventory
    slots; double-click the backpack to open it and its nested bag. Items can
    be dragged between equipment slots and open containers, including splitting
-   and merging stacks. Say
+   and merging stacks. Body slots enforce their 7.7 item types, while both
+   hands and the arrow slot retain the classic permissive behavior and accept
+   any carried item. Carried items can also be dropped on an adjacent floor
+   tile and picked up again; this small mutable floor overlay lasts for the
+   current session. Double-click the meat, apple or bread to eat it; food is
+   removed from its stack, adds up to 20 minutes of regeneration time, and
+   produces its traditional `Munch.`, `Yum.` or `Crunch.` speech. Say
    `!effects` to display six sample magic effects, `!effects all` for all 25
-   effects in a grid, or `!effect 0-24` to inspect one effect. There are no
-   ground items, creatures, stairs or other players: one session at a time,
+   effects in a grid, or `!effect 0-24` to inspect one effect. Original map
+   objects remain read-only: stairs, teleports, doors, NPCs, monsters and
+   other players are not implemented yet. One session is active at a time,
    and a new connection replaces the previous one.
+
+Set `TIBIAESP_MAP_ROOT` to a directory containing `origmap/` and
+`dat/objects.srv` to use a different location. If no valid map is found, the
+server keeps the old endless-grass world as a safe fallback.
 
 If a client on another machine cannot connect, allow `tibiaesp.exe` through
 the Windows firewall (TCP 7171 and 7172).
@@ -81,6 +110,7 @@ place and keeps a `Tibia.exe.bak` the first time. Change `GAME_IP` in
 python tools/test_login.py                  # character list from 192.168.0.213
 python tools/test_login.py 127.0.0.1 1234 wrong
 python tools/test_game.py                   # enter the world, walk, talk, log out
+python tools/test_game.py 127.0.0.1 --v770 # attached stock 7.70 layout
 ```
 
 Both scripts build the exact packets a 7.72 client sends (RSA with the
@@ -152,6 +182,9 @@ metadata also decides whether a subtype byte is required; stack counts are not
 inferred from whether the count happens to be nonzero. Each session owns about
 171 bytes of fixed-size item/container state in total, including its 16 client
 window ids; no heap allocation or item-tree copying is used while moving items.
+The same immutable item table carries equipment-slot and food metadata, keeping
+movement and use-item validation data-driven rather than duplicating item-id
+switches in the session handler.
 
 ## ESP32 notes
 
@@ -170,9 +203,13 @@ The code was written with the port in mind, nothing has been flashed yet.
   products of 32 limbs. That is milliseconds on a PC and well under a
   second on a 240 MHz ESP32. If that ever matters, use CRT with the two
   primes (4x faster) or `mbedtls_rsa` which ships with ESP-IDF.
-- Static RAM use is about 6 KB: two 1 KB input buffers, two 2 KB output
-  buffers, the key and the session.
-- The endless world needs no map storage at all, which is the point.
+- With the original map enabled, static RAM is roughly 140 KB: a two-sector
+  LRU cache, item metadata/offsets, the longest-sector-line buffer, packet
+  buffers, key and session. Two slots avoid repeatedly reopening sectors as
+  an 18x14 view crosses a boundary.
+- The extracted map is about 180 MB, so an ESP32 port will need external flash
+  or an SD card plus a filesystem adapter. Without it, the endless-grass
+  fallback still needs no map storage.
 
 ## References
 

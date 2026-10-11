@@ -39,30 +39,40 @@ enum SampleItemTypeId {
 struct InventoryItemType {
     uint16_t server_id;
     uint16_t client_id;
+    uint16_t equipment_slots;
     uint8_t kind;
+    uint8_t food_units;
     const char* singular;
     const char* plural;
+    const char* eat_sound;
 };
 
-/* server id, 7.70 client id, wire subtype, singular name, plural name */
+/*
+ * Tibia 7.7 lets every carried item occupy either hand or the ammo slot.
+ * Body-specific flags are added for items that may also be dressed there.
+ */
+#define EQUIP_SLOT(n)       ((uint16_t)(1u << ((n) - 1)))
+#define EQUIP_CARRIED       (EQUIP_SLOT(5) | EQUIP_SLOT(6) | EQUIP_SLOT(10))
+
+/* server/client ids, equipment mask, wire subtype, food, names, eat sound */
 static const InventoryItemType g_item_types[ITEM_TYPE_COUNT] = {
-    {0,    0,    INVENTORY_ITEM_PLAIN,     "nothing",          "nothing"},
-    {1987, 2853, INVENTORY_ITEM_PLAIN,     "a bag",            "bags"},
-    {1988, 2854, INVENTORY_ITEM_PLAIN,     "a backpack",       "backpacks"},
-    {2120, 3003, INVENTORY_ITEM_PLAIN,     "a rope",           "ropes"},
-    {2124, 3007, INVENTORY_ITEM_PLAIN,     "a crystal ring",   "crystal rings"},
-    {2148, 3031, INVENTORY_ITEM_STACKABLE, "a gold coin",      "gold coins"},
-    {2376, 3264, INVENTORY_ITEM_PLAIN,     "a sword",          "swords"},
-    {2457, 3351, INVENTORY_ITEM_PLAIN,     "a steel helmet",   "steel helmets"},
-    {2464, 3358, INVENTORY_ITEM_PLAIN,     "a chain armor",    "chain armors"},
-    {2468, 3362, INVENTORY_ITEM_PLAIN,     "studded legs",     "studded legs"},
-    {2512, 3412, INVENTORY_ITEM_PLAIN,     "a wooden shield",  "wooden shields"},
-    {2544, 3447, INVENTORY_ITEM_STACKABLE, "an arrow",         "arrows"},
-    {2643, 3552, INVENTORY_ITEM_PLAIN,     "leather boots",    "leather boots"},
-    {2661, 3572, INVENTORY_ITEM_PLAIN,     "a scarf",          "scarves"},
-    {2666, 3577, INVENTORY_ITEM_STACKABLE, "meat",             "pieces of meat"},
-    {2674, 3585, INVENTORY_ITEM_STACKABLE, "an apple",         "apples"},
-    {2689, 3600, INVENTORY_ITEM_STACKABLE, "bread",            "loaves of bread"}
+    {0,    0,    0,                                  INVENTORY_ITEM_PLAIN,     0,  "nothing",          "nothing",        0},
+    {1987, 2853, EQUIP_CARRIED | EQUIP_SLOT(3),       INVENTORY_ITEM_PLAIN,     0,  "a bag",            "bags",           0},
+    {1988, 2854, EQUIP_CARRIED | EQUIP_SLOT(3),       INVENTORY_ITEM_PLAIN,     0,  "a backpack",       "backpacks",      0},
+    {2120, 3003, EQUIP_CARRIED,                       INVENTORY_ITEM_PLAIN,     0,  "a rope",           "ropes",          0},
+    {2124, 3007, EQUIP_CARRIED | EQUIP_SLOT(9),       INVENTORY_ITEM_PLAIN,     0,  "a crystal ring",   "crystal rings",  0},
+    {2148, 3031, EQUIP_CARRIED,                       INVENTORY_ITEM_STACKABLE, 0,  "a gold coin",      "gold coins",     0},
+    {2376, 3264, EQUIP_CARRIED,                       INVENTORY_ITEM_PLAIN,     0,  "a sword",          "swords",         0},
+    {2457, 3351, EQUIP_CARRIED | EQUIP_SLOT(1),       INVENTORY_ITEM_PLAIN,     0,  "a steel helmet",   "steel helmets",  0},
+    {2464, 3358, EQUIP_CARRIED | EQUIP_SLOT(4),       INVENTORY_ITEM_PLAIN,     0,  "a chain armor",    "chain armors",   0},
+    {2468, 3362, EQUIP_CARRIED | EQUIP_SLOT(7),       INVENTORY_ITEM_PLAIN,     0,  "studded legs",     "studded legs",   0},
+    {2512, 3412, EQUIP_CARRIED,                       INVENTORY_ITEM_PLAIN,     0,  "a wooden shield",  "wooden shields", 0},
+    {2544, 3447, EQUIP_CARRIED,                       INVENTORY_ITEM_STACKABLE, 0,  "an arrow",         "arrows",         0},
+    {2643, 3552, EQUIP_CARRIED | EQUIP_SLOT(8),       INVENTORY_ITEM_PLAIN,     0,  "leather boots",    "leather boots",  0},
+    {2661, 3572, EQUIP_CARRIED | EQUIP_SLOT(2),       INVENTORY_ITEM_PLAIN,     0,  "a scarf",          "scarves",        0},
+    {2666, 3577, EQUIP_CARRIED,                       INVENTORY_ITEM_STACKABLE, 15, "meat",             "pieces of meat", "Munch."},
+    {2674, 3585, EQUIP_CARRIED,                       INVENTORY_ITEM_STACKABLE, 6,  "an apple",         "apples",         "Yum."},
+    {2689, 3600, EQUIP_CARRIED,                       INVENTORY_ITEM_STACKABLE, 10, "bread",            "loaves of bread","Crunch."}
 };
 
 struct SampleContainerType {
@@ -140,9 +150,19 @@ static void add_item(NetMsgWriter* w, const InventoryItem* item)
     }
 }
 
+void inventory_write_item(NetMsgWriter* w, const InventoryItem* item)
+{
+    add_item(w, item);
+}
+
 uint16_t inventory_client_id(const InventoryItem* item)
 {
     return item_type(item)->client_id;
+}
+
+int inventory_item_is_stackable(const InventoryItem* item)
+{
+    return item_type(item)->kind == INVENTORY_ITEM_STACKABLE;
 }
 
 static uint8_t container_parent(const InventoryState* state, uint8_t child)
@@ -398,6 +418,22 @@ static void write_move_state(const InventoryState* state, NetMsgWriter* w)
     write_open_containers(state, w);
 }
 
+void inventory_write_state(const InventoryState* state, NetMsgWriter* w)
+{
+    write_move_state(state, w);
+}
+
+static int item_fits_slot(const InventoryItem* item, uint8_t slot)
+{
+    return (item_type(item)->equipment_slots & EQUIP_SLOT(slot)) != 0;
+}
+
+static int reject_move(const InventoryState* state, NetMsgWriter* w)
+{
+    write_move_state(state, w);
+    return -1;
+}
+
 int inventory_move(InventoryState* state, NetMsgWriter* w,
                    uint16_t from_x, uint16_t from_y, uint8_t from_z,
                    uint16_t sprite_id, uint8_t from_stackpos,
@@ -443,6 +479,10 @@ int inventory_move(InventoryState* state, NetMsgWriter* w,
         return 0;
     }
 
+    if (to.kind == LOCATION_SLOT && !item_fits_slot(&moving, to.index)) {
+        return reject_move(state, w);
+    }
+
     target = location_item(state, &to);
     if (target && target->type == moving.type &&
         moving_type->kind == INVENTORY_ITEM_STACKABLE) {
@@ -468,6 +508,10 @@ int inventory_move(InventoryState* state, NetMsgWriter* w,
         if (target->type != ITEM_NONE) {
             if (!moving_whole_item) {
                 return 0;
+            }
+            if (from.kind == LOCATION_SLOT &&
+                !item_fits_slot(target, from.index)) {
+                return reject_move(state, w);
             }
             if (from.kind == LOCATION_CONTAINER &&
                 creates_container_cycle(state, target->container, from.owner)) {
@@ -513,6 +557,126 @@ int inventory_move(InventoryState* state, NetMsgWriter* w,
     if (!insert_container_item(state, to.owner, insert_index, &placed)) {
         return 0; /* capacity was validated; retained as a defensive guard */
     }
+    write_move_state(state, w);
+    return 1;
+}
+
+int inventory_take(InventoryState* state, NetMsgWriter* w,
+                   uint16_t from_x, uint16_t from_y, uint8_t from_z,
+                   uint16_t sprite_id, uint8_t count, InventoryItem* taken)
+{
+    ItemLocation from;
+    if (!taken ||
+        !resolve_location(state, from_x, from_y, from_z, 1, &from)) {
+        return 0;
+    }
+
+    InventoryItem* source = location_item(state, &from);
+    if (!source || inventory_client_id(source) != sprite_id) {
+        return 0;
+    }
+
+    *taken = *source;
+    const InventoryItemType* type = item_type(source);
+    if (type->kind == INVENTORY_ITEM_STACKABLE) {
+        if (count == 0) {
+            return 0;
+        }
+        uint8_t move_count = count < source->subtype ? count : source->subtype;
+        taken->subtype = move_count;
+        source->subtype = (uint8_t)(source->subtype - move_count);
+        if (source->subtype == 0) {
+            remove_location(state, &from);
+        }
+    } else {
+        remove_location(state, &from);
+    }
+
+    write_move_state(state, w);
+    return 1;
+}
+
+int inventory_put(InventoryState* state, NetMsgWriter* w,
+                  uint16_t to_x, uint16_t to_y, uint8_t to_z,
+                  const InventoryItem* item)
+{
+    ItemLocation to;
+    if (!item || item->type == ITEM_NONE ||
+        !resolve_location(state, to_x, to_y, to_z, 0, &to)) {
+        return 0;
+    }
+
+    InventoryItem moving = *item;
+    InventoryItem* target = location_item(state, &to);
+    if (target && target->container < INVENTORY_CONTAINER_COUNT) {
+        to.kind = LOCATION_CONTAINER;
+        to.owner = target->container;
+        to.index = 0xFF;
+        target = 0;
+    }
+
+    if (to.kind == LOCATION_CONTAINER &&
+        creates_container_cycle(state, moving.container, to.owner)) {
+        return 0;
+    }
+    if (to.kind == LOCATION_SLOT && !item_fits_slot(&moving, to.index)) {
+        return 0;
+    }
+
+    target = location_item(state, &to);
+    if (target && target->type == moving.type &&
+        inventory_item_is_stackable(&moving)) {
+        if ((unsigned)target->subtype + moving.subtype > 100u) {
+            return 0;
+        }
+        target->subtype = (uint8_t)(target->subtype + moving.subtype);
+        write_move_state(state, w);
+        return 1;
+    }
+    if (target) {
+        return 0;                            /* no floor/equipment exchange yet */
+    }
+
+    if (to.kind == LOCATION_SLOT) {
+        state->slots[to.index] = moving;
+    } else if (!insert_container_item(state, to.owner, to.index, &moving)) {
+        return 0;
+    }
+    write_move_state(state, w);
+    return 1;
+}
+
+int inventory_eat(InventoryState* state, NetMsgWriter* w,
+                  uint16_t x, uint16_t y, uint8_t z, uint16_t sprite_id,
+                  uint16_t available_seconds, uint16_t* food_seconds,
+                  const char** sound)
+{
+    ItemLocation location;
+    if (!resolve_location(state, x, y, z, 1, &location)) {
+        return 0;
+    }
+
+    InventoryItem* item = location_item(state, &location);
+    if (!item || inventory_client_id(item) != sprite_id) {
+        return 0;
+    }
+    const InventoryItemType* type = item_type(item);
+    if (type->food_units == 0) {
+        return 0;
+    }
+
+    uint16_t duration = (uint16_t)(type->food_units * 12u);
+    if (duration > available_seconds) {
+        return -1;
+    }
+
+    if (type->kind == INVENTORY_ITEM_STACKABLE && item->subtype > 1) {
+        --item->subtype;
+    } else {
+        remove_location(state, &location);
+    }
+    *food_seconds = duration;
+    *sound = type->eat_sound;
     write_move_state(state, w);
     return 1;
 }

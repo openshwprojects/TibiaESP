@@ -1,10 +1,10 @@
 /*
  * game_session.h - one player inside the game world.
  *
- * The world is an endless field of grass on the surface floor. The session
- * handles the game login handshake, sends the map, and answers walking,
- * turning, looking and talking. One session at a time: a new connection
- * replaces the previous one, which keeps things trivial on an ESP32.
+ * The session handles the game login handshake, streams the configured world
+ * map, and answers walking, turning, looking and talking. One session at a
+ * time: a new connection replaces the previous one, which keeps things
+ * trivial on an ESP32.
  *
  * Game login (client -> server, 1 packet, unencrypted except the RSA block).
  * Tibia 7.70 (the attached client):
@@ -25,6 +25,15 @@
 #include "net.h"
 
 #define WALK_QUEUE_SIZE 32
+#define FLOOR_ITEM_CAPACITY 32
+
+/* Mutable items are kept as a tiny overlay over the read-only original map. */
+struct FloorItem {
+    uint16_t x;
+    uint16_t y;
+    uint8_t z;
+    InventoryItem item;
+};
 
 struct GameSession {
     net_sock sock;
@@ -40,6 +49,14 @@ struct GameSession {
     uint8_t  dir;                   /* 0 north, 1 east, 2 south, 3 west */
     int      client_knows_player;   /* creature already described in full */
     InventoryState inventory;       /* fixed-size equipment/container state */
+    uint16_t health;
+    uint16_t mana;
+    uint16_t food_seconds;          /* bounded regeneration condition */
+    uint8_t  food_regen_progress;   /* seconds toward the next regen pulse */
+    uint32_t next_food_tick_ms;
+
+    FloorItem floor_items[FLOOR_ITEM_CAPACITY];
+    uint8_t  floor_count;
 
     uint8_t  walk_queue[WALK_QUEUE_SIZE];
     int      walk_count;
