@@ -79,6 +79,8 @@ struct ObjectNameCacheEntry {
 
 static int g_enabled;
 static char g_sector_path[WORLD_PATH_CAPACITY];
+static char g_snapshot_path[WORLD_PATH_CAPACITY];
+static int g_snapshot_enabled;
 static char g_objects_path[WORLD_PATH_CAPACITY];
 static char g_moveuse_path[WORLD_PATH_CAPACITY];
 static uint32_t g_type_flags[WORLD_ITEM_TYPE_COUNT];
@@ -411,7 +413,8 @@ int world_map_init(const char* root, int start_x, int start_y, int start_z)
     memset(g_object_action_cache, 0, sizeof(g_object_action_cache));
     g_object_action_cache_age = 0;
     memset(g_object_name_cache, 0, sizeof(g_object_name_cache));
-    g_object_name_cache_next = 0;
+    g_enabled = 0;
+    g_snapshot_enabled = 0;
     if (!root || !root[0] ||
         !path_join(g_sector_path, sizeof(g_sector_path), root, "origmap") ||
         !path_join(g_objects_path, sizeof(g_objects_path), root, "dat/objects.srv") ||
@@ -419,6 +422,20 @@ int world_map_init(const char* root, int start_x, int start_y, int start_z)
                    "dat/moveuse.dat") ||
         !load_object_types() || !load_collision_moves()) {
         return 0;
+    }
+
+    if (path_join(g_snapshot_path, sizeof(g_snapshot_path), root, "map")) {
+        char probe_snap[WORLD_PATH_CAPACITY];
+        int n_snap = snprintf(probe_snap, sizeof(probe_snap), "%s/%04d-%04d-%02d.sec",
+                              g_snapshot_path, start_x / SECTOR_SIZE,
+                              start_y / SECTOR_SIZE, start_z);
+        if (n_snap > 0 && n_snap < (int)sizeof(probe_snap)) {
+            FILE* f_snap = fopen(probe_snap, "rb");
+            if (f_snap) {
+                fclose(f_snap);
+                g_snapshot_enabled = 1;
+            }
+        }
     }
 
     char probe[WORLD_PATH_CAPACITY];
@@ -429,10 +446,12 @@ int world_map_init(const char* root, int start_x, int start_y, int start_z)
         return 0;
     }
     FILE* file = fopen(probe, "rb");
-    if (!file) {
+    if (!file && !g_snapshot_enabled) {
         return 0;
     }
-    fclose(file);
+    if (file) {
+        fclose(file);
+    }
     g_enabled = 1;
     return 1;
 }
@@ -659,12 +678,22 @@ static void load_sector(SectorCache* cache, int sector_x, int sector_y,
     memset(cache->tiles, 0, sizeof(cache->tiles));
 
     char filename[WORLD_PATH_CAPACITY];
-    int n = snprintf(filename, sizeof(filename), "%s/%04d-%04d-%02d.sec",
-                     g_sector_path, sector_x, sector_y, sector_z);
-    if (n <= 0 || n >= (int)sizeof(filename)) {
-        return;
+    FILE* file = 0;
+    if (g_snapshot_enabled) {
+        int n = snprintf(filename, sizeof(filename), "%s/%04d-%04d-%02d.sec",
+                         g_snapshot_path, sector_x, sector_y, sector_z);
+        if (n > 0 && n < (int)sizeof(filename)) {
+            file = fopen(filename, "rb");
+        }
     }
-    FILE* file = fopen(filename, "rb");
+    if (!file) {
+        int n = snprintf(filename, sizeof(filename), "%s/%04d-%04d-%02d.sec",
+                         g_sector_path, sector_x, sector_y, sector_z);
+        if (n <= 0 || n >= (int)sizeof(filename)) {
+            return;
+        }
+        file = fopen(filename, "rb");
+    }
     if (!file) {
         return;
     }
@@ -1204,4 +1233,51 @@ void world_map_look_text(uint16_t item_id, char* out, int outcap)
                  (unsigned)item_id);
     }
     out[outcap - 1] = 0;
+}
+
+int world_map_remove_item(int x, int y, int z, uint8_t item_index)
+{
+    if (!g_enabled || x < 0 || y < 0 || z < 0 || z > 15) {
+        return 0;
+    }
+    int sector_x = x / SECTOR_SIZE;
+    int sector_y = y / SECTOR_SIZE;
+    SectorCache* cache = get_sector(sector_x, sector_y, z);
+    if (!cache->exists) {
+        return 0;
+    }
+    SectorTileIndex* index =
+        &cache->tiles[(x % SECTOR_SIZE) * SECTOR_SIZE + (y % SECTOR_SIZE)];
+    if (item_index >= index->count) {
+        return 0;
+    }
+    for (uint8_t i = item_index; i + 1 < index->count; ++i) {
+        uint16_t dst = (uint16_t)(index->first + i);
+        uint16_t src = (uint16_t)(index->first + i + 1);
+        cache->item_ids[dst] = cache->item_ids[src];
+        cache->item_subtypes[dst] = cache->item_subtypes[src];
+        cache->item_flags[dst] = cache->item_flags[src];
+    }
+    --index->count;
+    return 1;
+}
+
+int world_map_set_subtype(int x, int y, int z, uint8_t item_index, uint8_t subtype)
+{
+    if (!g_enabled || x < 0 || y < 0 || z < 0 || z > 15) {
+        return 0;
+    }
+    int sector_x = x / SECTOR_SIZE;
+    int sector_y = y / SECTOR_SIZE;
+    SectorCache* cache = get_sector(sector_x, sector_y, z);
+    if (!cache->exists) {
+        return 0;
+    }
+    SectorTileIndex* index =
+        &cache->tiles[(x % SECTOR_SIZE) * SECTOR_SIZE + (y % SECTOR_SIZE)];
+    if (item_index >= index->count) {
+        return 0;
+    }
+    cache->item_subtypes[index->first + item_index] = subtype;
+    return 1;
 }

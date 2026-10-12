@@ -234,4 +234,26 @@ uint16_t inventory_client_id(const InventoryItem* item);
 /* Produce a traditional "You see ..." line for inventory items. */
 void inventory_look_text(const InventoryItem* item, char* out, int outcap);
 
+/* Coin client IDs */
+#define ITEM_GOLD_COIN_ID     3031
+#define ITEM_PLATINUM_COIN_ID 3035
+#define ITEM_CRYSTAL_COIN_ID  3043
+
+/* Count matching items across slots 1..10 and all carried containers.
+ * For stackables, returns the total sum of subtypes. For plain items, returns the count. */
+uint32_t inventory_count_item(const InventoryState* state, uint16_t item_type);
+
+/* Count total gold value across all coin types (gold=1, platinum=100, crystal=10000). */
+uint32_t inventory_count_money(const InventoryState* state);
+
+/* Delete amount of item_type from player slots and containers. Returns 1 on success, 0 on failure. */
+int inventory_delete_item(InventoryState* state, uint16_t item_type, uint32_t amount);
+
+/* Delete gold amount from player. Returns 1 on success, 0 on failure. */
+int inventory_delete_money(InventoryState* state, uint32_t amount);
+
+/* Add item into carried containers (preferring equipped backpack slot 3), hands, or arrow slot.
+ * Returns 1 if placed, 0 if inventory is completely full. */
+int inventory_give_item(InventoryState* state, InventoryItem item);
+
 #endif /* TIBIAESP_INVENTORY_H */

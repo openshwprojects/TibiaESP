@@ -23,6 +23,17 @@ struct NpcRuleAction {
     char response[256];
     uint8_t has_response;
     uint8_t idle;
+    uint8_t topic;
+    uint8_t set_topic;
+    uint16_t trade_type;
+    uint8_t set_type;
+    uint32_t trade_amount;
+    uint8_t set_amount;
+    uint32_t trade_price;
+    uint8_t set_price;
+    uint16_t action_flags;
+    uint16_t create_type;
+    uint16_t delete_type;
 };
 
 static NpcDefinition g_definitions[NPC_CATALOG_MAX_NPCS];
@@ -673,8 +684,38 @@ static int compare_level(const char* condition, uint16_t level)
     }
 }
 
+static int extract_first_number(const char* text, uint32_t* number)
+{
+    if (!text || !number) return 0;
+    for (const char* p = text; *p; ++p) {
+        if (*p >= '0' && *p <= '9' && (p == text || !ascii_is_word(p[-1]))) {
+            char* end = 0;
+            errno = 0;
+            unsigned long val = strtoul(p, &end, 10);
+            if (!errno && end != p) {
+                *number = (uint32_t)val;
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static void strip_spaces(char* dst, size_t cap, const char* src)
+{
+    size_t d = 0;
+    while (*src && d + 1 < cap) {
+        if (!ascii_is_space(*src)) {
+            dst[d++] = *src;
+        }
+        ++src;
+    }
+    dst[d] = 0;
+}
+
 static int match_rule(char* lhs, uint8_t situation,
                       const NpcReplyContext* context, const char* text,
+                      uint32_t var_num, int has_var_num,
                       int* condition_count, int* short_circuit)
 {
     char* cursor = lhs;
@@ -691,6 +732,10 @@ static int match_rule(char* lhs, uint8_t situation,
             *short_circuit = 1;
             return 1;
         }
+
+        char clean[128];
+        strip_spaces(clean, sizeof(clean), condition);
+
         if (condition[0] == '"') {
             if (!match_text_condition(condition, text, &text_cursor)) return 0;
         } else if (ascii_equal(condition, "ADDRESS")) {
@@ -707,9 +752,53 @@ static int match_rule(char* lhs, uint8_t situation,
             if (!context->premium) return 0;
         } else if (ascii_starts_with(condition, "level")) {
             if (!compare_level(condition, context->level)) return 0;
+        } else if (ascii_starts_with(clean, "Topic=")) {
+            char* end = 0;
+            unsigned long t = strtoul(clean + 6, &end, 10);
+            if (end == clean + 6 || (uint8_t)t != context->topic) return 0;
+        } else if (ascii_equal(clean, "CountMoney>=Price")) {
+            if (context->player_money < context->trade_price) return 0;
+        } else if (ascii_equal(clean, "Count(Type)>=Amount")) {
+            if (context->item_count < context->trade_amount) return 0;
+        } else if (ascii_starts_with(clean, "Count(") && strchr(clean, ')')) {
+            const char* close = strchr(clean, ')');
+            char* end = 0;
+            unsigned long item_id = strtoul(clean + 6, &end, 10);
+            if (end != close) return 0;
+            const char* op_ptr = close + 1;
+            int op = 0;
+            if (*op_ptr == '>' && op_ptr[1] == '=') { op = 1; op_ptr += 2; }
+            else if (*op_ptr == '>') { op = 2; ++op_ptr; }
+            else if (*op_ptr == '=') { op = 3; ++op_ptr; }
+            else return 0;
+            unsigned long req = strtoul(op_ptr, &end, 10);
+            if (end == op_ptr) return 0;
+            uint32_t actual = 0;
+            if (context->count_item_callback) {
+                actual = context->count_item_callback(context->user_data, (uint16_t)item_id);
+            }
+            if (op == 1 && actual < req) return 0;
+            if (op == 2 && actual <= req) return 0;
+            if (op == 3 && actual != req) return 0;
+        } else if (ascii_starts_with(clean, "Amount>")) {
+            char* end = 0;
+            unsigned long thresh = strtoul(clean + 7, &end, 10);
+            if (end == clean + 7 || context->trade_amount <= thresh) return 0;
+        } else if (strcmp(clean, "%1") == 0) {
+            if (!has_var_num) return 0;
+        } else if (strstr(clean, "<%1")) {
+            char* end = 0;
+            unsigned long thresh = strtoul(clean, &end, 10);
+            if (end == clean || !has_var_num || thresh >= var_num) return 0;
+        } else if (ascii_starts_with(clean, "%1<")) {
+            char* end = 0;
+            unsigned long thresh = strtoul(clean + 3, &end, 10);
+            if (end == clean + 3 || !has_var_num || var_num >= thresh) return 0;
+        } else if (ascii_starts_with(clean, "%1>")) {
+            char* end = 0;
+            unsigned long thresh = strtoul(clean + 3, &end, 10);
+            if (end == clean + 3 || !has_var_num || var_num <= thresh) return 0;
         } else {
-            /* Inventory, quest, topic, spell, vocation, and combat-state
-             * expressions are intentionally not guessed by this safe subset. */
             return 0;
         }
     }
@@ -737,8 +826,12 @@ static int contains_identifier(const char* actions, const char* identifier)
 
 static int parse_rule_action(const char* rhs,
                              const NpcRuleAction* previous,
-                             NpcRuleAction* action)
+                             NpcRuleAction* action,
+                             const NpcReplyContext* context,
+                             uint32_t var_num,
+                             int has_var_num)
 {
+    (void)has_var_num;
     const char* p = rhs;
     memset(action, 0, sizeof(*action));
     while (*p && ascii_is_space(*p)) ++p;
@@ -747,23 +840,90 @@ static int parse_rule_action(const char* rhs,
         return 1;
     }
     action->idle = contains_identifier(rhs, "Idle") ? 1 : 0;
+
     while (*p) {
-        if (*p != '"') {
+        while (*p && (ascii_is_space(*p) || *p == ',')) ++p;
+        if (!*p) break;
+        if (*p == '"') {
             ++p;
+            unsigned length = 0;
+            while (*p && *p != '"') {
+                char c = *p++;
+                if (c == '\\' && *p) c = *p++;
+                if (length + 1 >= sizeof(action->response)) return 0;
+                action->response[length++] = c;
+            }
+            if (*p != '"') return 0;
+            ++p;
+            action->response[length] = 0;
+            action->has_response = 1;
             continue;
         }
-        ++p;
-        unsigned length = 0;
-        while (*p && *p != '"') {
-            char c = *p++;
-            if (c == '\\' && *p) c = *p++;
-            if (length + 1 >= sizeof(action->response)) return 0;
-            action->response[length++] = c;
+
+        char token[128];
+        unsigned tlen = 0;
+        while (*p && *p != ',') {
+            if (!ascii_is_space(*p) && tlen + 1 < sizeof(token)) {
+                token[tlen++] = *p;
+            }
+            ++p;
         }
-        if (*p != '"') return 0;
-        action->response[length] = 0;
-        action->has_response = 1;
-        return 1;
+        token[tlen] = 0;
+
+        if (ascii_starts_with(token, "Topic=")) {
+            action->set_topic = 1;
+            action->topic = (uint8_t)strtoul(token + 6, 0, 10);
+        } else if (ascii_starts_with(token, "Type=")) {
+            action->set_type = 1;
+            action->trade_type = (uint16_t)strtoul(token + 5, 0, 10);
+        } else if (ascii_starts_with(token, "Amount=")) {
+            action->set_amount = 1;
+            if (strcmp(token + 7, "%1") == 0) {
+                action->trade_amount = var_num;
+            } else if (ascii_starts_with(token + 7, "%1*")) {
+                unsigned long mult = strtoul(token + 10, 0, 10);
+                action->trade_amount = var_num * (uint32_t)mult;
+            } else if (ascii_starts_with(token + 7, "Count(") && strchr(token + 7, ')')) {
+                unsigned long item_id = strtoul(token + 13, 0, 10);
+                uint32_t cnt = context && context->count_item_callback
+                    ? context->count_item_callback(context->user_data, (uint16_t)item_id) : 0;
+                action->trade_amount = cnt;
+            } else {
+                action->trade_amount = (uint32_t)strtoul(token + 7, 0, 10);
+            }
+        } else if (ascii_starts_with(token, "Price=")) {
+            action->set_price = 1;
+            if (ascii_starts_with(token + 6, "Amount*")) {
+                unsigned long mult = strtoul(token + 13, 0, 10);
+                uint32_t amt = action->set_amount ? action->trade_amount : (context ? context->trade_amount : 0);
+                action->trade_price = amt * (uint32_t)mult;
+            } else if (strstr(token + 6, "*%1")) {
+                unsigned long mult = strtoul(token + 6, 0, 10);
+                action->trade_price = (uint32_t)mult * var_num;
+            } else {
+                action->trade_price = (uint32_t)strtoul(token + 6, 0, 10);
+            }
+        } else if (ascii_equal(token, "DeleteMoney")) {
+            action->action_flags |= NPC_ACTION_DELETE_MONEY;
+        } else if (ascii_equal(token, "CreateMoney")) {
+            action->action_flags |= NPC_ACTION_CREATE_MONEY;
+        } else if (ascii_starts_with(token, "Create(")) {
+            action->action_flags |= NPC_ACTION_CREATE_ITEM;
+            if (ascii_equal(token, "Create(Type)")) {
+                action->create_type = action->set_type ? action->trade_type
+                    : (context ? context->trade_type : 0);
+            } else {
+                action->create_type = (uint16_t)strtoul(token + 7, 0, 10);
+            }
+        } else if (ascii_starts_with(token, "Delete(")) {
+            action->action_flags |= NPC_ACTION_DELETE_ITEM;
+            if (ascii_equal(token, "Delete(Type)")) {
+                action->delete_type = action->set_type ? action->trade_type
+                    : (context ? context->trade_type : 0);
+            } else {
+                action->delete_type = (uint16_t)strtoul(token + 7, 0, 10);
+            }
+        }
     }
     return 1;
 }
@@ -780,7 +940,8 @@ static int append_text(char* out, unsigned capacity, unsigned* used,
 }
 
 static int format_response(char* out, unsigned capacity, const char* source,
-                           const NpcReplyContext* context)
+                           const NpcReplyContext* context,
+                           const NpcRuleAction* action)
 {
     unsigned used = 0;
     out[0] = 0;
@@ -801,6 +962,20 @@ static int format_response(char* out, unsigned capacity, const char* source,
             }
             if (!append_text(out, capacity, &used, clock_text)) return 0;
             ++p;
+        } else if (*p == '%' && p[1] == 'P') {
+            uint32_t price = action && action->set_price ? action->trade_price
+                : (context ? context->trade_price : 0);
+            char num_buf[16];
+            snprintf(num_buf, sizeof(num_buf), "%u", (unsigned)price);
+            if (!append_text(out, capacity, &used, num_buf)) return 0;
+            ++p;
+        } else if (*p == '%' && p[1] == 'A') {
+            uint32_t amount = action && action->set_amount ? action->trade_amount
+                : (context ? context->trade_amount : 0);
+            char num_buf[16];
+            snprintf(num_buf, sizeof(num_buf), "%u", (unsigned)amount);
+            if (!append_text(out, capacity, &used, num_buf)) return 0;
+            ++p;
         } else {
             char character[2];
             character[0] = *p;
@@ -817,7 +992,8 @@ int npc_catalog_reply(const NpcDefinition* definition,
                       const char* text,
                       char* response,
                       unsigned response_capacity,
-                      int* idle)
+                      int* idle,
+                      NpcReplyResult* result)
 {
     char path[NPC_PATH_CAPACITY];
     char line[NPC_LINE_CAPACITY];
@@ -826,9 +1002,12 @@ int npc_catalog_reply(const NpcDefinition* definition,
     int best_conditions = -1;
     int matched = 0;
     FILE* file;
+    uint32_t var_num = 0;
+    int has_var_num = extract_first_number(text, &var_num);
 
     if (response && response_capacity) response[0] = 0;
     if (idle) *idle = 0;
+    if (result) memset(result, 0, sizeof(*result));
     if (!g_ready || !definition || !context || !text || !response ||
         response_capacity == 0 || !idle || situation > NPC_SITUATION_VANISH) {
         set_error("invalid NPC reply request");
@@ -855,7 +1034,7 @@ int npc_catalog_reply(const NpcDefinition* definition,
         *mutable_arrow = 0;
         char* lhs = trim(content);
         const char* rhs = trim(mutable_arrow + 2);
-        if (!parse_rule_action(rhs, &previous, &action)) {
+        if (!parse_rule_action(rhs, &previous, &action, context, var_num, has_var_num)) {
             fclose(file);
             set_error("invalid or overlong NPC action in %s",
                       definition->file_name);
@@ -865,7 +1044,7 @@ int npc_catalog_reply(const NpcDefinition* definition,
 
         int conditions = 0;
         int short_circuit = 0;
-        if (match_rule(lhs, situation, context, text,
+        if (match_rule(lhs, situation, context, text, var_num, has_var_num,
                        &conditions, &short_circuit) &&
             (short_circuit || conditions > best_conditions)) {
             best = action;
@@ -884,10 +1063,23 @@ int npc_catalog_reply(const NpcDefinition* definition,
     if (!matched) return 0;
     *idle = best.idle;
     if (best.has_response &&
-        !format_response(response, response_capacity, best.response, context)) {
+        !format_response(response, response_capacity, best.response, context, &best)) {
         set_error("formatted NPC response is too long: %s", definition->name);
         response[0] = 0;
         return 0;
+    }
+    if (result) {
+        result->topic = best.topic;
+        result->set_topic = best.set_topic;
+        result->trade_type = best.trade_type;
+        result->set_type = best.set_type;
+        result->trade_amount = best.trade_amount;
+        result->set_amount = best.set_amount;
+        result->trade_price = best.trade_price;
+        result->set_price = best.set_price;
+        result->action_flags = best.action_flags;
+        result->create_type = best.create_type;
+        result->delete_type = best.delete_type;
     }
     return 1;
 }

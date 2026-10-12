@@ -150,6 +150,8 @@ class ProtocolClient(object):
         self.creature_health = {}
         self.light_updates = []
         self.creature_lights = {}
+        self.speed_updates = []
+        self.creature_speeds = {}
         self.magic_effects = []
         self.speech = []
         self.text_messages = []
@@ -469,6 +471,13 @@ class ProtocolClient(object):
                 pos += 6
                 self.creature_lights[creature_id] = (level, color)
                 self.light_updates.append((creature_id, level, color))
+            elif opcode == 0x8F:
+                creature_id, speed = struct.unpack_from("<IH", body, pos)
+                pos += 6
+                self.creature_speeds[creature_id] = speed
+                self.speed_updates.append((creature_id, speed))
+                if creature_id in self.creatures:
+                    self.creatures[creature_id]["speed"] = speed
             elif opcode == 0xA0:
                 values = struct.unpack_from("<HHHIHBHHBBB", body, pos)
                 pos += 20

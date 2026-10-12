@@ -126,4 +126,8 @@ int world_map_item_text(int x, int y, int z, uint8_t item_index,
 /* Produce an objects.srv-backed traditional look description. */
 void world_map_look_text(uint16_t item_id, char* out, int outcap);
 
+/* In-memory sector tile item manipulation for runtime pickups. */
+int world_map_remove_item(int x, int y, int z, uint8_t item_index);
+int world_map_set_subtype(int x, int y, int z, uint8_t item_index, uint8_t subtype);
+
 #endif /* TIBIAESP_WORLD_MAP_H */

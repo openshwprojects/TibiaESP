@@ -22,6 +22,8 @@ enum StarterItemClientId {
     ITEM_ROPE          = 3003,
     ITEM_CRYSTAL_RING  = 3007,
     ITEM_GOLD_COIN     = 3031,
+    ITEM_PLATINUM_COIN = 3035,
+    ITEM_CRYSTAL_COIN  = 3043,
     ITEM_MAGIC_LIGHT_WAND = 3046,
     ITEM_SWORD         = 3264,
     ITEM_STEEL_HELMET  = 3351,
@@ -32,9 +34,11 @@ enum StarterItemClientId {
     ITEM_LEATHER_BOOTS = 3552,
     ITEM_SCARF         = 3572,
     ITEM_MEAT          = 3577,
+    ITEM_HAM           = 3582,
     ITEM_APPLE         = 3585,
     ITEM_BLUEBERRY     = 3588,
-    ITEM_BREAD         = 3600
+    ITEM_BREAD         = 3600,
+    ITEM_CHEESE        = 3607
 };
 
 /* The small table contains only presentation/consumption overrides.  Slot,
@@ -56,6 +60,8 @@ static const InventoryItemType g_item_types[] = {
     {3003, INVENTORY_ITEM_PLAIN,     0,  "a rope",           "ropes",          0},
     {3007, INVENTORY_ITEM_PLAIN,     0,  "a crystal ring",   "crystal rings",  0},
     {3031, INVENTORY_ITEM_STACKABLE, 0,  "a gold coin",      "gold coins",     0},
+    {3035, INVENTORY_ITEM_STACKABLE, 0,  "a platinum coin",  "platinum coins", 0},
+    {3043, INVENTORY_ITEM_STACKABLE, 0,  "a crystal coin",   "crystal coins",  0},
     {3264, INVENTORY_ITEM_PLAIN,     0,  "a sword",          "swords",         0},
     {3351, INVENTORY_ITEM_PLAIN,     0,  "a steel helmet",   "steel helmets",  0},
     {3358, INVENTORY_ITEM_PLAIN,     0,  "a chain armor",    "chain armors",   0},
@@ -65,8 +71,10 @@ static const InventoryItemType g_item_types[] = {
     {3552, INVENTORY_ITEM_PLAIN,     0,  "leather boots",    "leather boots",  0},
     {3572, INVENTORY_ITEM_PLAIN,     0,  "a scarf",          "scarves",        0},
     {3577, INVENTORY_ITEM_STACKABLE, 15, "meat",             "pieces of meat", "Munch."},
+    {3582, INVENTORY_ITEM_STACKABLE, 30, "ham",              "pieces of ham",  "Munch."},
     {3585, INVENTORY_ITEM_STACKABLE, 6,  "an apple",         "apples",         "Yum."},
     {3600, INVENTORY_ITEM_STACKABLE, 10, "bread",            "loaves of bread","Crunch."},
+    {3607, INVENTORY_ITEM_STACKABLE, 9,  "cheese",           "pieces of cheese","Munch."},
     {3588, INVENTORY_ITEM_STACKABLE, 1,  "a blueberry",      "blueberries",    "Munch."},
     {2874, INVENTORY_ITEM_FLUID,      0,  "a vial",           "vials",          0}
 };
@@ -1866,3 +1874,296 @@ void inventory_look_text(const InventoryItem* item, char* out, int outcap)
     }
     out[outcap - 1] = 0;
 }
+
+uint32_t inventory_count_item(const InventoryState* state, uint16_t item_type)
+{
+    if (!state || !item_type) {
+        return 0;
+    }
+    uint32_t count = 0;
+    uint8_t pending[INVENTORY_CONTAINER_COUNT];
+    uint8_t visited[INVENTORY_CONTAINER_COUNT];
+    uint16_t pending_count = 0;
+    memset(visited, 0, sizeof(visited));
+
+    for (uint8_t slot = INVENTORY_FIRST_SLOT; slot <= INVENTORY_LAST_SLOT; ++slot) {
+        const InventoryItem* item = &state->slots[slot];
+        if (item->type == item_type) {
+            count += inventory_item_is_stackable(item)
+                ? (item->subtype > 0 ? (uint32_t)item->subtype : 1u) : 1u;
+        }
+        queue_item_container(state->store, item, pending, &pending_count, visited);
+    }
+    while (pending_count > 0) {
+        uint8_t container_id = pending[--pending_count];
+        const InventoryContainer* container = container_at(state, container_id);
+        if (!container) continue;
+        uint8_t size = container->size > INVENTORY_CONTAINER_MAX
+            ? (uint8_t)INVENTORY_CONTAINER_MAX : container->size;
+        for (uint8_t i = 0; i < size; ++i) {
+            const InventoryItem* child = &container->items[i];
+            if (child->type == item_type) {
+                count += inventory_item_is_stackable(child)
+                    ? (child->subtype > 0 ? (uint32_t)child->subtype : 1u) : 1u;
+            }
+            queue_item_container(state->store, child, pending, &pending_count, visited);
+        }
+    }
+    return count;
+}
+
+uint32_t inventory_count_money(const InventoryState* state)
+{
+    if (!state) {
+        return 0;
+    }
+    uint64_t total = 0;
+    uint8_t pending[INVENTORY_CONTAINER_COUNT];
+    uint8_t visited[INVENTORY_CONTAINER_COUNT];
+    uint16_t pending_count = 0;
+    memset(visited, 0, sizeof(visited));
+
+    for (uint8_t slot = INVENTORY_FIRST_SLOT; slot <= INVENTORY_LAST_SLOT; ++slot) {
+        const InventoryItem* item = &state->slots[slot];
+        if (item->type == ITEM_GOLD_COIN_ID) {
+            total += (uint32_t)(item->subtype > 0 ? item->subtype : 1);
+        } else if (item->type == ITEM_PLATINUM_COIN_ID) {
+            total += (uint32_t)(item->subtype > 0 ? item->subtype : 1) * 100u;
+        } else if (item->type == ITEM_CRYSTAL_COIN_ID) {
+            total += (uint32_t)(item->subtype > 0 ? item->subtype : 1) * 10000u;
+        }
+        queue_item_container(state->store, item, pending, &pending_count, visited);
+    }
+    while (pending_count > 0) {
+        uint8_t container_id = pending[--pending_count];
+        const InventoryContainer* container = container_at(state, container_id);
+        if (!container) continue;
+        uint8_t size = container->size > INVENTORY_CONTAINER_MAX
+            ? (uint8_t)INVENTORY_CONTAINER_MAX : container->size;
+        for (uint8_t i = 0; i < size; ++i) {
+            const InventoryItem* child = &container->items[i];
+            if (child->type == ITEM_GOLD_COIN_ID) {
+                total += (uint32_t)(child->subtype > 0 ? child->subtype : 1);
+            } else if (child->type == ITEM_PLATINUM_COIN_ID) {
+                total += (uint32_t)(child->subtype > 0 ? child->subtype : 1) * 100u;
+            } else if (child->type == ITEM_CRYSTAL_COIN_ID) {
+                total += (uint32_t)(child->subtype > 0 ? child->subtype : 1) * 10000u;
+            }
+            queue_item_container(state->store, child, pending, &pending_count, visited);
+        }
+    }
+    return total > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t)total;
+}
+
+int inventory_delete_item(InventoryState* state, uint16_t item_type, uint32_t amount)
+{
+    if (!state || !item_type || amount == 0) {
+        return 0;
+    }
+    if (inventory_count_item(state, item_type) < amount) {
+        return 0;
+    }
+    uint32_t remaining = amount;
+
+    /* First pass: containers */
+    uint8_t pending[INVENTORY_CONTAINER_COUNT];
+    uint8_t visited[INVENTORY_CONTAINER_COUNT];
+    uint16_t pending_count = 0;
+    memset(visited, 0, sizeof(visited));
+
+    for (uint8_t slot = INVENTORY_FIRST_SLOT; slot <= INVENTORY_LAST_SLOT; ++slot) {
+        queue_item_container(state->store, &state->slots[slot], pending, &pending_count, visited);
+    }
+    while (pending_count > 0 && remaining > 0) {
+        uint8_t container_id = pending[--pending_count];
+        InventoryContainer* container = container_mut(state, container_id);
+        if (!container || !container->used) continue;
+        for (int i = (int)container->size - 1; i >= 0 && remaining > 0; --i) {
+            InventoryItem* child = &container->items[i];
+            if (child->type != item_type) {
+                queue_item_container(state->store, child, pending, &pending_count, visited);
+                continue;
+            }
+            if (inventory_item_is_stackable(child)) {
+                uint8_t count = child->subtype > 0 ? child->subtype : 1;
+                if (count <= remaining) {
+                    remaining -= count;
+                    for (uint8_t j = (uint8_t)i; j + 1 < container->size; ++j) {
+                        container->items[j] = container->items[j + 1];
+                    }
+                    --container->size;
+                    clear_item(&container->items[container->size]);
+                } else {
+                    child->subtype = (uint8_t)(count - remaining);
+                    remaining = 0;
+                    break;
+                }
+            } else {
+                remaining -= 1;
+                for (uint8_t j = (uint8_t)i; j + 1 < container->size; ++j) {
+                    container->items[j] = container->items[j + 1];
+                }
+                --container->size;
+                clear_item(&container->items[container->size]);
+            }
+        }
+    }
+
+    /* Second pass: direct slots */
+    for (uint8_t slot = INVENTORY_FIRST_SLOT; slot <= INVENTORY_LAST_SLOT && remaining > 0; ++slot) {
+        InventoryItem* item = &state->slots[slot];
+        if (item->type != item_type) continue;
+        if (inventory_item_is_stackable(item)) {
+            uint8_t count = item->subtype > 0 ? item->subtype : 1;
+            if (count <= remaining) {
+                remaining -= count;
+                clear_item(item);
+            } else {
+                item->subtype = (uint8_t)(count - remaining);
+                remaining = 0;
+                break;
+            }
+        } else {
+            remaining -= 1;
+            clear_item(item);
+        }
+    }
+    return remaining == 0;
+}
+
+int inventory_give_item(InventoryState* state, InventoryItem item)
+{
+    if (!state || item.type == ITEM_NONE) {
+        return 0;
+    }
+    /* 1. Try to merge into an existing stackable stack in carried containers */
+    if (inventory_item_is_stackable(&item) && item.subtype > 0) {
+        uint8_t pending[INVENTORY_CONTAINER_COUNT];
+        uint8_t visited[INVENTORY_CONTAINER_COUNT];
+        uint16_t pending_count = 0;
+        memset(visited, 0, sizeof(visited));
+        for (uint8_t slot = INVENTORY_FIRST_SLOT; slot <= INVENTORY_LAST_SLOT; ++slot) {
+            queue_item_container(state->store, &state->slots[slot], pending, &pending_count, visited);
+        }
+        while (pending_count > 0 && item.subtype > 0) {
+            uint8_t container_id = pending[--pending_count];
+            InventoryContainer* container = container_mut(state, container_id);
+            if (!container || !container->used) continue;
+            for (uint8_t i = 0; i < container->size && item.subtype > 0; ++i) {
+                InventoryItem* child = &container->items[i];
+                if (child->type == item.type && child->subtype < 100) {
+                    uint8_t space = (uint8_t)(100 - child->subtype);
+                    uint8_t add = item.subtype < space ? item.subtype : space;
+                    child->subtype = (uint8_t)(child->subtype + add);
+                    item.subtype = (uint8_t)(item.subtype - add);
+                }
+                queue_item_container(state->store, child, pending, &pending_count, visited);
+            }
+        }
+        if (item.subtype == 0) {
+            return 1;
+        }
+    }
+
+    /* 2. Try to put into equipped backpack (slot 3) */
+    if (state->slots[3].container < INVENTORY_CONTAINER_COUNT) {
+        uint8_t bp_id = state->slots[3].container;
+        InventoryContainer* bp = container_mut(state, bp_id);
+        if (bp && bp->used && bp->size < INVENTORY_CONTAINER_MAX) {
+            insert_container_item(state, bp_id, 0, &item);
+            return 1;
+        }
+    }
+
+    /* 3. Try any other carried container */
+    uint8_t pending[INVENTORY_CONTAINER_COUNT];
+    uint8_t visited[INVENTORY_CONTAINER_COUNT];
+    uint16_t pending_count = 0;
+    memset(visited, 0, sizeof(visited));
+    for (uint8_t slot = INVENTORY_FIRST_SLOT; slot <= INVENTORY_LAST_SLOT; ++slot) {
+        queue_item_container(state->store, &state->slots[slot], pending, &pending_count, visited);
+    }
+    while (pending_count > 0) {
+        uint8_t container_id = pending[--pending_count];
+        InventoryContainer* container = container_mut(state, container_id);
+        if (!container || !container->used) continue;
+        if (container->size < INVENTORY_CONTAINER_MAX) {
+            insert_container_item(state, container_id, 0, &item);
+            return 1;
+        }
+        for (uint8_t i = 0; i < container->size; ++i) {
+            queue_item_container(state->store, &container->items[i], pending, &pending_count, visited);
+        }
+    }
+
+    /* 4. Try hands (slot 5 right hand, slot 6 left hand) or arrow slot 10 */
+    if (state->slots[5].type == ITEM_NONE) {
+        state->slots[5] = item;
+        return 1;
+    }
+    if (state->slots[6].type == ITEM_NONE) {
+        state->slots[6] = item;
+        return 1;
+    }
+    if (state->slots[10].type == ITEM_NONE && inventory_item_is_stackable(&item)) {
+        state->slots[10] = item;
+        return 1;
+    }
+    return 0;
+}
+
+int inventory_delete_money(InventoryState* state, uint32_t amount)
+{
+    if (!state || amount == 0) {
+        return 0;
+    }
+    if (inventory_count_money(state) < amount) {
+        return 0;
+    }
+    uint32_t gold_count = inventory_count_item(state, ITEM_GOLD_COIN_ID);
+    if (gold_count >= amount) {
+        return inventory_delete_item(state, ITEM_GOLD_COIN_ID, amount);
+    }
+    uint32_t needed = amount;
+    if (gold_count > 0) {
+        inventory_delete_item(state, ITEM_GOLD_COIN_ID, gold_count);
+        needed -= gold_count;
+    }
+    /* Check platinum coins (1 plat = 100 gold) */
+    uint32_t plat_needed = (needed + 99) / 100;
+    uint32_t plat_count = inventory_count_item(state, ITEM_PLATINUM_COIN_ID);
+    if (plat_count >= plat_needed) {
+        inventory_delete_item(state, ITEM_PLATINUM_COIN_ID, plat_needed);
+        uint32_t change = (plat_needed * 100) - needed;
+        while (change > 0) {
+            uint8_t chunk = (uint8_t)(change > 100 ? 100 : change);
+            InventoryItem coins;
+            inventory_make_item(ITEM_GOLD_COIN_ID, chunk, &coins);
+            inventory_give_item(state, coins);
+            change -= chunk;
+        }
+        return 1;
+    }
+    /* Check crystal coins (1 crystal = 10000 gold) */
+    uint32_t cryst_needed = (needed + 9999) / 10000;
+    if (inventory_delete_item(state, ITEM_CRYSTAL_COIN_ID, cryst_needed)) {
+        uint32_t change = (cryst_needed * 10000) - needed;
+        uint32_t plat_change = change / 100;
+        uint32_t gold_change = change % 100;
+        while (plat_change > 0) {
+            uint8_t chunk = (uint8_t)(plat_change > 100 ? 100 : plat_change);
+            InventoryItem coins;
+            inventory_make_item(ITEM_PLATINUM_COIN_ID, chunk, &coins);
+            inventory_give_item(state, coins);
+            plat_change -= chunk;
+        }
+        if (gold_change > 0) {
+            InventoryItem coins;
+            inventory_make_item(ITEM_GOLD_COIN_ID, (uint8_t)gold_change, &coins);
+            inventory_give_item(state, coins);
+        }
+        return 1;
+    }
+    return 0;
+}
+

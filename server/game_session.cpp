@@ -71,6 +71,8 @@
 #define SERVER_ANIMATED_TEXT    0x84
 #define SERVER_CREATURE_HEALTH  0x8C
 #define SERVER_CREATURE_LIGHT   0x8D
+#define SERVER_CREATURE_OUTFIT  0x8E
+#define SERVER_CREATURE_SPEED   0x8F
 #define SERVER_TEXT_WINDOW      0x96
 #define SERVER_STATS            0xA0
 #define SERVER_SKILLS           0xA1
@@ -276,7 +278,7 @@ static void add_creature(NetMsgWriter* w, GameSession* viewer,
     nmw_u8(w, subject->look_feet);
     nmw_u8(w, subject->light_level);
     nmw_u8(w, subject->light_color);
-    nmw_u16(w, PLAYER_SPEED);
+    nmw_u16(w, subject->speed ? subject->speed : PLAYER_SPEED);
     nmw_u8(w, 0);                           /* skull */
     nmw_u8(w, 0);                           /* party shield */
 }
@@ -695,6 +697,25 @@ static void broadcast_light(GameSession* subject)
             nmw_u32(&w, subject->creature_id);
             nmw_u8(&w, subject->light_level);
             nmw_u8(&w, subject->light_color);
+            out_send(viewer, &w);
+        }
+    }
+}
+
+static void broadcast_speed(GameSession* subject)
+{
+    for (int pass = 0; pass < 2; ++pass) {
+        for (int i = 0; i < subject->world->session_count; ++i) {
+            GameSession* viewer = &subject->world->sessions[i];
+            if ((viewer == subject) != (pass == 1) || !viewer->active ||
+                !position_visible(viewer, subject->x, subject->y, subject->z)) {
+                continue;
+            }
+            NetMsgWriter w;
+            out_begin(&w);
+            nmw_u8(&w, SERVER_CREATURE_SPEED);
+            nmw_u32(&w, subject->creature_id);
+            nmw_u16(&w, subject->speed ? subject->speed : PLAYER_SPEED);
             out_send(viewer, &w);
         }
     }
@@ -1264,11 +1285,17 @@ static void do_step(GameSession* s, uint8_t dir, uint32_t now)
     /* Step duration the way the client computes it, rounded up to the beat. */
     uint16_t ground_speed = world_map_enabled()
         ? world_map_walk_speed(nx, ny, z, GROUND_SPEED) : GROUND_SPEED;
-    uint32_t duration = 1000u * ground_speed / PLAYER_SPEED;
+    uint32_t speed = s->speed ? (uint32_t)s->speed : (uint32_t)PLAYER_SPEED;
+    uint32_t duration = 1000u * ground_speed / speed;
+    if (duration < 10) {
+        duration = 10;
+    }
     if (dx != 0 && dy != 0) {
         duration *= 2;                      /* 7.7 diagonal step factor */
     }
-    duration = ((duration + SERVER_BEAT_MS - 1) / SERVER_BEAT_MS) * SERVER_BEAT_MS;
+    if (speed <= PLAYER_SPEED) {
+        duration = ((duration + SERVER_BEAT_MS - 1) / SERVER_BEAT_MS) * SERVER_BEAT_MS;
+    }
     s->next_step_ms = now + duration;
     printf("[%s] %s walks %d,%d,%d -> %d,%d,%d (stack %u, ground %u)\n",
            s->peer_ip, s->name, ox, oy, z, nx, ny, z,
@@ -1392,6 +1419,31 @@ static void send_spatial_speech(GameSession* s, uint8_t type, const char* text)
     broadcast_spatial_speech(s, type, text, ++g_statement_id, 0);
 }
 
+static int floor_add(GameWorld* world, int x, int y, int z, InventoryItem item);
+static int append_container_window_sync(GameSession* s, NetMsgWriter* w, int refresh);
+static int make_loot_item(GameWorld* world, uint16_t object_id, uint8_t subtype, InventoryItem* item);
+
+static uint8_t calculate_dir_toward(int from_x, int from_y, int to_x, int to_y, uint8_t current_dir)
+{
+    int dx = to_x - from_x;
+    int dy = to_y - from_y;
+    int abs_x = dx < 0 ? -dx : dx;
+    int abs_y = dy < 0 ? -dy : dy;
+    if (abs_x > abs_y) {
+        return dx > 0 ? DIR_EAST : DIR_WEST;
+    } else if (abs_y > abs_x) {
+        return dy > 0 ? DIR_SOUTH : DIR_NORTH;
+    } else if (dx != 0 || dy != 0) {
+        uint8_t horiz = dx > 0 ? DIR_EAST : DIR_WEST;
+        uint8_t vert = dy > 0 ? DIR_SOUTH : DIR_NORTH;
+        if (current_dir == horiz || current_dir == vert) {
+            return current_dir;
+        }
+        return vert;
+    }
+    return current_dir;
+}
+
 static int npc_interlocutor_valid(const GameWorld* world, const Npc* npc,
                                   uint32_t now)
 {
@@ -1415,6 +1467,10 @@ static void npc_release_focus(Npc* npc)
     npc->interlocutor_slot = 0xFF;
     npc->interlocutor_generation = 0;
     npc->last_talk_ms = 0;
+    npc->topic = 0;
+    npc->trade_type = 0;
+    npc->trade_amount = 0;
+    npc->trade_price = 0;
 }
 
 static void release_stale_npc_focus(GameWorld* world, uint32_t now)
@@ -1456,6 +1512,120 @@ static void broadcast_npc_speech(GameWorld* world, const Npc* npc,
     }
 }
 
+static void broadcast_npc_turn(GameWorld* world, int slot, uint8_t dir)
+{
+    Npc* npc = &world->npcs[slot];
+    int stack = tile_stack_position(world, npc->x, npc->y, npc->z,
+                                    TILE_THING_NPC, (uint8_t)slot);
+    if (stack < 0) {
+        return;
+    }
+    for (int i = 0; i < world->session_count; ++i) {
+        GameSession* viewer = &world->sessions[i];
+        if (!viewer->active || !viewer->logged_in ||
+            !position_visible(viewer, npc->x, npc->y, npc->z)) {
+            continue;
+        }
+        NetMsgWriter w;
+        out_begin(&w);
+        nmw_u8(&w, SERVER_CREATURE_TURN);
+        add_position(&w, npc->x, npc->y, npc->z);
+        nmw_u8(&w, (uint8_t)stack);
+        nmw_u16(&w, CREATURE_TURN_MARKER);
+        nmw_u32(&w, npc->id);
+        nmw_u8(&w, dir);
+        out_send(viewer, &w);
+    }
+}
+
+static void turn_npc_toward(GameWorld* world, int slot, uint16_t tx, uint16_t ty)
+{
+    Npc* npc = &world->npcs[slot];
+    uint8_t dir = calculate_dir_toward(npc->x, npc->y, tx, ty, npc->dir);
+    if (npc->dir != dir) {
+        npc->dir = dir;
+        broadcast_npc_turn(world, slot, dir);
+    }
+}
+
+static void player_give_or_drop_item(GameSession* s, uint16_t item_type, uint32_t amount)
+{
+    if (!s || item_type == 0 || amount == 0) {
+        return;
+    }
+    GameWorld* world = s->world;
+    int floor_dropped = 0;
+
+    InventoryItem probe;
+    probe.type = item_type;
+    probe.subtype = 1;
+    probe.container = INVENTORY_NO_CONTAINER;
+    probe.expires_at_ms = 0;
+    int stackable = inventory_item_is_stackable(&probe);
+
+    if (stackable) {
+        while (amount > 0) {
+            uint8_t count = amount > 100 ? 100 : (uint8_t)amount;
+            amount -= count;
+            InventoryItem item;
+            if (!make_loot_item(world, item_type, count, &item)) {
+                break;
+            }
+            if (!inventory_give_item(&s->inventory, item)) {
+                floor_add(world, s->x, s->y, s->z, item);
+                floor_dropped = 1;
+            }
+        }
+    } else {
+        while (amount > 0) {
+            --amount;
+            InventoryItem item;
+            if (!make_loot_item(world, item_type, 0, &item)) {
+                break;
+            }
+            if (!inventory_give_item(&s->inventory, item)) {
+                floor_add(world, s->x, s->y, s->z, item);
+                floor_dropped = 1;
+            }
+        }
+    }
+
+    if (floor_dropped) {
+        broadcast_tile_refresh(world, s->x, s->y, s->z, 0);
+    }
+}
+
+static void player_give_or_drop_money(GameSession* s, uint32_t amount)
+{
+    if (!s || amount == 0) {
+        return;
+    }
+    uint32_t crystals = amount / 10000;
+    amount %= 10000;
+    uint32_t plats = amount / 100;
+    amount %= 100;
+    uint32_t golds = amount;
+
+    if (crystals > 0) {
+        player_give_or_drop_item(s, ITEM_CRYSTAL_COIN_ID, crystals);
+    }
+    if (plats > 0) {
+        player_give_or_drop_item(s, ITEM_PLATINUM_COIN_ID, plats);
+    }
+    if (golds > 0) {
+        player_give_or_drop_item(s, ITEM_GOLD_COIN_ID, golds);
+    }
+}
+
+static uint32_t npc_count_item_cb(void* user_data, uint16_t item_type)
+{
+    const GameSession* s = (const GameSession*)user_data;
+    if (!s) {
+        return 0;
+    }
+    return inventory_count_item(&s->inventory, item_type);
+}
+
 static void handle_npc_speech(GameSession* speaker, const char* text,
                               uint32_t now)
 {
@@ -1483,16 +1653,35 @@ static void handle_npc_speech(GameSession* speaker, const char* text,
         } else {
             situation = NPC_SITUATION_BUSY;
         }
+
+        if (situation == NPC_SITUATION_ADDRESS) {
+            npc->topic = 0;
+            npc->trade_type = 0;
+            npc->trade_amount = 0;
+            npc->trade_price = 0;
+        }
+
         NpcReplyContext context;
         context.player_name = speaker->name;
         context.level = speaker->level;
         context.sex = NPC_SEX_MALE;         /* current test characters use look 128 */
         context.premium = 0;
+        context.topic = npc->topic;
+        context.trade_type = npc->trade_type;
+        context.trade_amount = npc->trade_amount;
+        context.trade_price = npc->trade_price;
+        context.player_money = inventory_count_money(&speaker->inventory);
+        context.item_count = npc->trade_type ? inventory_count_item(&speaker->inventory, npc->trade_type) : 0;
+        context.count_item_callback = npc_count_item_cb;
+        context.user_data = speaker;
+
         char response[256];
         int idle = 0;
+        NpcReplyResult result;
+        memset(&result, 0, sizeof(result));
         int matched = npc_catalog_reply(npc->definition, situation, &context,
                                         text, response, sizeof(response),
-                                        &idle);
+                                        &idle, &result);
         if (!matched) {
             if (npc_catalog_last_error()[0]) {
                 fprintf(stderr, "NPC %s dialogue error: %s\n",
@@ -1511,6 +1700,67 @@ static void handle_npc_speech(GameSession* speaker, const char* text,
                 npc_release_focus(npc);
             }
         }
+
+        if (situation != NPC_SITUATION_BUSY && !idle) {
+            uint32_t amount = result.set_amount ? result.trade_amount : npc->trade_amount;
+            if (amount == 0) {
+                amount = 1;
+            }
+            uint32_t price = result.set_price ? result.trade_price : npc->trade_price;
+            uint16_t c_type = result.create_type ? result.create_type : npc->trade_type;
+            uint16_t d_type = result.delete_type ? result.delete_type : npc->trade_type;
+
+            if (result.action_flags != NPC_ACTION_NONE) {
+                int inventory_mutated = 0;
+                if (result.action_flags & NPC_ACTION_DELETE_MONEY) {
+                    if (inventory_delete_money(&speaker->inventory, price)) {
+                        inventory_mutated = 1;
+                    }
+                }
+                if (result.action_flags & NPC_ACTION_CREATE_ITEM) {
+                    player_give_or_drop_item(speaker, c_type, amount);
+                    inventory_mutated = 1;
+                }
+                if (result.action_flags & NPC_ACTION_DELETE_ITEM) {
+                    if (inventory_delete_item(&speaker->inventory, d_type, amount)) {
+                        inventory_mutated = 1;
+                    }
+                }
+                if (result.action_flags & NPC_ACTION_CREATE_MONEY) {
+                    player_give_or_drop_money(speaker, price);
+                    inventory_mutated = 1;
+                }
+                if (inventory_mutated) {
+                    NetMsgWriter inv_w;
+                    out_begin(&inv_w);
+                    append_container_window_sync(speaker, &inv_w, 0);
+                    inventory_write_state(&speaker->inventory, &inv_w);
+                    add_stats(&inv_w, speaker);
+                    out_send(speaker, &inv_w);
+                }
+            }
+
+            if (result.set_type) {
+                npc->trade_type = result.trade_type;
+            }
+            if (result.set_amount) {
+                npc->trade_amount = result.trade_amount;
+            }
+            if (result.set_price) {
+                npc->trade_price = result.trade_price;
+            }
+            if (result.set_topic) {
+                npc->topic = result.topic;
+            } else {
+                npc->topic = 0;
+                npc->trade_type = 0;
+                npc->trade_amount = 0;
+                npc->trade_price = 0;
+            }
+        }
+
+        turn_npc_toward(world, i, speaker->x, speaker->y);
+
         if (response[0]) {
             printf("[NPC] %s says to %s: %s\n", npc->definition->name,
                    speaker->name, response);
@@ -2018,15 +2268,46 @@ static int handle_slash_command(GameSession* s, const char* text)
         }
         return 1;
     }
-    if (strncmp(text, "/tp", 3) == 0) {
+    if (strcmp(text, "/coord") == 0 || strcmp(text, "/pos") == 0) {
+        char msg[64];
+        snprintf(msg, sizeof(msg), "Position: %u, %u, %u",
+                 (unsigned)s->x, (unsigned)s->y, (unsigned)s->z);
+        send_text(s, MESSAGE_EVENT_DEFAULT, msg);
+        return 1;
+    }
+    if (strncmp(text, "/tp", 3) == 0 || strncmp(text, "/tele", 5) == 0) {
         int x, y, z;
-        if (sscanf(text, "/tp %d %d %d %c", &x, &y, &z, &extra) == 3) {
+        const char* args = strchr(text, ' ');
+        if (args && sscanf(args, " %d %d %d %c", &x, &y, &z, &extra) == 3) {
             if (!teleport_player(s, x, y, z)) {
                 send_text(s, MESSAGE_EVENT_DEFAULT, "Sorry, not possible.");
             }
         } else {
-            send_text(s, MESSAGE_EVENT_DEFAULT, "Usage: /tp x y z");
+            send_text(s, MESSAGE_EVENT_DEFAULT, "Usage: /tp x y z (or /tele x y z)");
         }
+        return 1;
+    }
+    if (strncmp(text, "/speed", 6) == 0 &&
+        (text[6] == 0 || text[6] == ' ' || text[6] == '\t')) {
+        const char* args = text + 6;
+        while (*args == ' ' || *args == '\t') {
+            args++;
+        }
+        unsigned mult = 1;
+        if (*args != 0) {
+            if (sscanf(args, "%u %c", &mult, &extra) != 1 || mult == 0 || mult > 50) {
+                send_text(s, MESSAGE_EVENT_DEFAULT,
+                          "Usage: /speed [1-50] (e.g. /speed 1 for normal, /speed 10 for 10x)");
+                return 1;
+            }
+        }
+        s->speed = (uint16_t)(PLAYER_SPEED * mult);
+        broadcast_speed(s);
+        char msg[80];
+        snprintf(msg, sizeof(msg), "Speed multiplier set to %ux (%u speed).",
+                 mult, (unsigned)s->speed);
+        msg[sizeof(msg) - 1] = 0;
+        send_text(s, MESSAGE_EVENT_DEFAULT, msg);
         return 1;
     }
     return text[0] == '/';
@@ -2315,6 +2596,13 @@ static int floor_add(GameWorld* world, int x, int y, int z,
     return 1;
 }
 
+static int world_item_resolve(const GameSession* s, int x, int y, int z,
+                              uint8_t stackpos, uint16_t sprite_id,
+                              uint8_t* item_index, WorldMapItem* item);
+static int transform_world_item(GameWorld* world, int x, int y, int z,
+                                uint8_t item_index, uint16_t from_id,
+                                uint16_t to_id, uint32_t now);
+
 /* Resolve one mutable floor-overlay item from the canonical client stack. */
 static int floor_resolve(const GameSession* s, int x, int y, int z,
                          uint8_t stackpos, uint16_t sprite_id)
@@ -2350,6 +2638,59 @@ static void floor_remove(GameSession* s, int index)
 {
     floor_remove_world(s->world, index);
 }
+
+struct GroundItemSource {
+    int floor_index;      /* >= 0 for dynamic floor_items */
+    int world_item_index; /* >= 0 for static world_map items */
+    InventoryItem item;
+};
+
+static int resolve_ground_source(const GameSession* s, int x, int y, int z,
+                                 uint8_t stackpos, uint16_t sprite_id,
+                                 GroundItemSource* out)
+{
+    out->floor_index = floor_resolve(s, x, y, z, stackpos, sprite_id);
+    if (out->floor_index >= 0) {
+        out->world_item_index = -1;
+        out->item = s->world->floor_items[out->floor_index].item;
+        return 1;
+    }
+    uint8_t map_idx = 0;
+    WorldMapItem map_item;
+    if (world_item_resolve(s, x, y, z, stackpos, sprite_id, &map_idx, &map_item)) {
+        out->floor_index = -1;
+        out->world_item_index = (int)map_idx;
+        out->item.type = map_item.id;
+        out->item.subtype = map_item.subtype;
+        out->item.container = INVENTORY_NO_CONTAINER;
+        out->item.expires_at_ms = 0;
+        return 1;
+    }
+    return 0;
+}
+
+static void remove_ground_source(GameSession* s, const GroundItemSource* src,
+                                 int x, int y, int z, uint8_t count, uint32_t now)
+{
+    if (src->floor_index >= 0) {
+        FloorItem* source = &s->world->floor_items[src->floor_index];
+        if (inventory_item_is_stackable(&src->item) && source->item.subtype > count) {
+            source->item.subtype = (uint8_t)(source->item.subtype - count);
+        } else {
+            floor_remove(s, src->floor_index);
+        }
+    } else if (src->world_item_index >= 0) {
+        if (inventory_item_is_stackable(&src->item) && src->item.subtype > count) {
+            world_map_set_subtype(x, y, z, (uint8_t)src->world_item_index,
+                                  (uint8_t)(src->item.subtype - count));
+        } else {
+            world_map_remove_item(x, y, z, (uint8_t)src->world_item_index);
+            transform_world_item(s->world, x, y, z, (uint8_t)src->world_item_index,
+                                 src->item.type, 0, now);
+        }
+    }
+}
+
 
 static void consider_item_decay(uint32_t candidate, uint32_t* earliest)
 {
@@ -2708,12 +3049,14 @@ static void handle_move_thing(GameSession* s, NetMsgReader* r)
         return;
     }
 
+    uint32_t now = net_now_ms();
+
     if (!from_inventory && to_inventory &&
         floor_position_in_reach(s, from_x, from_y, from_z)) {
-        int index = floor_resolve(s, from_x, from_y, from_z,
-                                  from_stackpos, sprite_id);
-        if (index >= 0) {
-            InventoryItem moving = s->world->floor_items[index].item;
+        GroundItemSource src;
+        if (resolve_ground_source(s, from_x, from_y, from_z,
+                                  from_stackpos, sprite_id, &src)) {
+            InventoryItem moving = src.item;
             int destination_owned = inventory_position_is_owned(
                 &s->inventory, to_x, to_y);
             if (destination_owned < 0) {
@@ -2757,14 +3100,7 @@ static void handle_move_thing(GameSession* s, NetMsgReader* r)
             NetMsgWriter w;
             out_begin(&w);
             if (inventory_put(&s->inventory, to_x, to_y, to_z, &moving)) {
-                FloorItem* source = &s->world->floor_items[index];
-                if (inventory_item_is_stackable(&moving) &&
-                    source->item.subtype > moving.subtype) {
-                    source->item.subtype =
-                        (uint8_t)(source->item.subtype - moving.subtype);
-                } else {
-                    floor_remove(s, index);
-                }
+                remove_ground_source(s, &src, from_x, from_y, from_z, moving.subtype, now);
                 /* The floor root is gone before its anchored windows are
                  * validated, so the client never receives a stale OPEN just
                  * before the matching CLOSE. */
@@ -2791,11 +3127,11 @@ static void handle_move_thing(GameSession* s, NetMsgReader* r)
         floor_position_in_reach(s, to_x, to_y, to_z) &&
         (from_x != to_x || from_y != to_y || from_z != to_z)) {
         WorldMapTile destination_tile;
-        int index = floor_resolve(s, from_x, from_y, from_z,
-                                  from_stackpos, sprite_id);
-        if (index >= 0 && get_tile(s->world, to_x, to_y, to_z, &destination_tile)) {
-            FloorItem* source = &s->world->floor_items[index];
-            InventoryItem moving = source->item;
+        GroundItemSource src;
+        if (resolve_ground_source(s, from_x, from_y, from_z,
+                                  from_stackpos, sprite_id, &src) &&
+            get_tile(s->world, to_x, to_y, to_z, &destination_tile)) {
+            InventoryItem moving = src.item;
             int removes_source = 1;
             if (inventory_item_is_stackable(&moving)) {
                 if (count == 0) {
@@ -2815,12 +3151,7 @@ static void handle_move_thing(GameSession* s, NetMsgReader* r)
 
             NetMsgWriter w;
             out_begin(&w);
-            if (removes_source) {
-                floor_remove(s, index);
-            } else {
-                source->item.subtype =
-                    (uint8_t)(source->item.subtype - moving.subtype);
-            }
+            remove_ground_source(s, &src, from_x, from_y, from_z, moving.subtype, now);
             floor_add(s->world, to_x, to_y, to_z, moving);
             add_tile_refresh(&w, s, from_x, from_y, from_z);
             add_tile_refresh(&w, s, to_x, to_y, to_z);
@@ -4465,6 +4796,7 @@ void game_session_init(GameSession* s, GameWorld* world, uint8_t slot)
     s->max_mana = PLAYER_MANA;
     s->mana = PLAYER_MANA;
     s->level = PLAYER_LEVEL;
+    s->speed = PLAYER_SPEED;
     s->fight_mode = COMBAT_FIGHT_BALANCED;
     s->secure_mode = 1;
     for (int i = 0; i < SKILL_COUNT; ++i) {
@@ -4785,20 +5117,7 @@ static void turn_monster_toward(GameWorld* world, int slot,
                                 const GameSession* target)
 {
     Monster* monster = &world->monsters[slot];
-    int dx = (int)target->x - (int)monster->x;
-    int dy = (int)target->y - (int)monster->y;
-    int abs_x = dx < 0 ? -dx : dx;
-    int abs_y = dy < 0 ? -dy : dy;
-    uint8_t dir;
-    if (abs_x > abs_y) {
-        dir = dx > 0 ? DIR_EAST : DIR_WEST;
-    } else if (dy != 0) {
-        dir = dy > 0 ? DIR_SOUTH : DIR_NORTH;
-    } else if (dx != 0) {
-        dir = dx > 0 ? DIR_EAST : DIR_WEST;
-    } else {
-        return;
-    }
+    uint8_t dir = calculate_dir_toward(monster->x, monster->y, target->x, target->y, monster->dir);
     if (monster->dir != dir) {
         monster->dir = dir;
         broadcast_monster_turn(world, slot, dir);
@@ -5220,6 +5539,9 @@ static void move_monster_for_target(GameWorld* world, int slot,
     else monster->dir = DIR_NORTH;
     broadcast_monster_move(world, slot, ox, oy, oz, nx, ny, oz,
                            (uint8_t)old_stack);
+    if (!fleeing && positions_adjacent(nx, ny, oz, target->x, target->y, target->z)) {
+        turn_monster_toward(world, slot, target);
+    }
 }
 
 static void monster_attack_player(GameWorld* world, Monster* monster,
@@ -5233,6 +5555,8 @@ static void monster_attack_player(GameWorld* world, Monster* monster,
         monster->next_attack_ms = now + MONSTER_STEP_MS;
         return;
     }
+    int slot = (int)(monster - world->monsters);
+    turn_monster_toward(world, slot, victim);
     monster->next_attack_ms = now + COMBAT_INTERVAL_MS;
     const MonsterDefinition* type = monster->definition
         ? monster->definition : monster_catalog_fallback();

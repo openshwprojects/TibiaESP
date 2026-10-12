@@ -58,11 +58,49 @@ struct NpcDefinition {
     uint16_t speed;                /* classic GoStrength * 2 + 80 */
 };
 
+enum NpcActionKind {
+    NPC_ACTION_NONE         = 0,
+    NPC_ACTION_DELETE_MONEY = 1 << 0,
+    NPC_ACTION_CREATE_MONEY = 1 << 1,
+    NPC_ACTION_CREATE_ITEM  = 1 << 2,
+    NPC_ACTION_DELETE_ITEM  = 1 << 3
+};
+
+struct NpcReplyResult {
+    uint8_t topic;
+    int set_topic;
+    uint16_t trade_type;
+    int set_type;
+    uint32_t trade_amount;
+    int set_amount;
+    uint32_t trade_price;
+    int set_price;
+    uint16_t action_flags;
+    uint16_t create_type;
+    uint16_t delete_type;
+};
+
 struct NpcReplyContext {
     const char* player_name;
     uint16_t level;
     uint8_t sex;
     uint8_t premium;
+    uint8_t topic;
+    uint16_t trade_type;
+    uint32_t trade_amount;
+    uint32_t trade_price;
+    uint32_t player_money;
+    uint32_t item_count;
+    uint32_t (*count_item_callback)(void* user_data, uint16_t item_type);
+    void* user_data;
+
+    NpcReplyContext()
+        : player_name(0), level(0), sex(0), premium(0),
+          topic(0), trade_type(0), trade_amount(0), trade_price(0),
+          player_money(0), item_count(0),
+          count_item_callback(0), user_data(0)
+    {
+    }
 };
 
 /* map_root is the directory containing npc/, mon/, origmap/, and dat/. */
@@ -72,14 +110,14 @@ unsigned npc_catalog_count(void);
 const NpcDefinition* npc_catalog_at(unsigned index);
 const NpcDefinition* npc_catalog_find_name(const char* name);
 
-/* Evaluate the safe, read-only subset needed for ordinary conversation:
- * situation, ordered text patterns, sex/premium/level conditions, repeat (*)
- * replies, Idle, and %N/%T response formatting.  Stateful trade/quest actions
- * deliberately remain disabled until inventory transactions can be atomic.
+/* Evaluate dialogue rules against the source .npc scripts:
+ * situation, ordered text patterns, number capture (%1), sex/premium/level,
+ * conversation topic, item/money conditions, repeat (*) replies, Idle,
+ * and %N/%T/%P/%A response formatting.
  *
  * Returns 1 when a behaviour matched (response may be empty for NOP/Idle), 0
- * for no match or an I/O error.  idle is set when the selected action contains
- * Idle, allowing the caller to release the interlocutor.
+ * for no match or an I/O error. idle is set when the selected action contains
+ * Idle. result receives trade/topic actions when non-null.
  */
 int npc_catalog_reply(const NpcDefinition* definition,
                       uint8_t situation,
@@ -87,7 +125,8 @@ int npc_catalog_reply(const NpcDefinition* definition,
                       const char* text,
                       char* response,
                       unsigned response_capacity,
-                      int* idle);
+                      int* idle,
+                      NpcReplyResult* result = 0);
 
 const char* npc_catalog_last_error(void);
 

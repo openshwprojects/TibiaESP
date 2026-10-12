@@ -14,3 +14,4 @@ __pycache__/
 
 # locally extracted CipSoft/RealOTS map data (about 180 MB)
 data/realots-map/
+data/rookgaard/

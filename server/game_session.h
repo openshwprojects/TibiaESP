@@ -31,7 +31,7 @@
 #define FLOOR_ITEM_CAPACITY 64
 #define MAX_MONSTERS 32
 #define MAX_NPCS NPC_CATALOG_MAX_NPCS
-#define WORLD_ITEM_CHANGE_CAPACITY 64
+#define WORLD_ITEM_CHANGE_CAPACITY 256
 
 #define MONSTER_HOME_NONE 0xFFFFu
 #define MAX_NATURAL_MONSTERS 12
@@ -78,6 +78,10 @@ struct Npc {
     uint16_t y;
     uint8_t z;
     uint32_t last_talk_ms;
+    uint8_t topic;
+    uint16_t trade_type;
+    uint32_t trade_amount;
+    uint32_t trade_price;
 };
 
 /* Runtime transformations overlay the read-only original map. */
@@ -182,6 +186,7 @@ struct GameSession {
     uint8_t  skills[7];
     uint32_t skill_tries[7];
     uint8_t  skill_percents[7];
+    uint16_t speed;
     uint16_t food_seconds;          /* bounded regeneration condition */
     uint8_t  food_regen_progress;   /* seconds toward the next regen pulse */
     uint32_t next_food_tick_ms;
