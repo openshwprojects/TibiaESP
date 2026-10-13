@@ -18,6 +18,7 @@
 #elif defined(ESP_PLATFORM)
 #  include "lwip/sockets.h"
 #  include "esp_timer.h"
+#  include <sys/time.h>
 #  include <errno.h>
 #  define NET_FD(s)      ((int)(s))
 #  define NET_CLOSE(s)   close(NET_FD(s))
@@ -170,6 +171,11 @@ int net_send_all(net_sock s, const uint8_t* buf, int len, int timeout_ms)
 void net_close(net_sock s)
 {
     if (s != NET_INVALID_SOCK) {
+#if defined(_WIN32)
+        shutdown(NET_FD(s), SD_BOTH);
+#elif defined(ESP_PLATFORM) || defined(__unix__) || defined(__APPLE__)
+        shutdown(NET_FD(s), SHUT_RDWR);
+#endif
         NET_CLOSE(s);
     }
 }

@@ -20,6 +20,8 @@ struct AccountRecord {
 };
 
 const AccountRecord* account_by_number(uint32_t number);
+const AccountRecord* account_by_index(uint8_t index);
+const AccountRecord* account_by_name(const char* character);
 const AccountRecord* account_authenticate(uint32_t number,
                                           const char* password);
 const AccountRecord* account_authenticate_character(uint32_t number,

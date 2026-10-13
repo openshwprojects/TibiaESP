@@ -19,10 +19,12 @@
 #include "spells.h"
 #include "world_map.h"
 #include "player_store.h"
+#include "houses.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <ctype.h>
 
 /* client -> server */
 #define CLIENT_GAME_LOGIN       0x0A
@@ -51,6 +53,7 @@
 #define CLIENT_USE_ITEM_EX      0x83
 #define CLIENT_CLOSE_CONTAINER  0x87
 #define CLIENT_UP_CONTAINER     0x88
+#define CLIENT_EDIT_TEXT        0x89
 #define CLIENT_LOOK             0x8C
 #define CLIENT_SAY              0x96
 #define CLIENT_OPEN_CHANNEL     0x97
@@ -235,6 +238,7 @@ static int is_player_online_by_creature_id(GameWorld* world, uint32_t creature_i
 static GameSession* find_player_at(GameWorld* world, int x, int y, int z);
 static Monster* find_monster_at(GameWorld* world, int x, int y, int z, int* slot_out);
 static void apply_combat_damage_at(GameSession* attacker, int x, int y, int z, uint32_t damage, uint32_t now);
+static void floor_remove_world(GameWorld* world, int index);
 
 /* ---- outgoing packets --------------------------------------------------- */
 
@@ -3439,6 +3443,258 @@ static InventoryItem* find_inventory_item_to_label(InventoryState* state)
     return NULL;
 }
 
+static void send_house_text_window(GameSession* s, House* h, uint8_t list_type, int door_idx)
+{
+    if (!s || !h) return;
+    char buf[MAX_DOOR_TEXT_LEN];
+    buf[0] = '\0';
+    if (list_type == 1) {
+        house_get_guests_string(h, buf, sizeof(buf));
+    } else if (list_type == 2) {
+        house_get_subowners_string(h, buf, sizeof(buf));
+    } else if (list_type == 3) {
+        house_get_door_string(h, door_idx, buf, sizeof(buf));
+    }
+
+    uint32_t wid = ++g_text_window_id;
+    s->active_text_window_id = wid;
+    s->text_window_house_id = h->id;
+    s->text_window_list_type = list_type;
+    s->text_window_door_idx = (uint8_t)door_idx;
+
+    NetMsgWriter w;
+    out_begin(&w);
+    nmw_u8(&w, SERVER_TEXT_WINDOW);
+    nmw_u32(&w, wid);
+    nmw_u16(&w, ITEM_HOUSE_DOOR_CLOSED);
+    nmw_u16(&w, MAX_DOOR_TEXT_LEN - 1);
+    nmw_string(&w, buf);
+    nmw_string(&w, h->name);
+    out_send(s, &w);
+}
+
+static void extract_command_param(const char* text, size_t prefix_len, char* out_buf, size_t out_cap)
+{
+    if (!out_buf || out_cap == 0) return;
+    out_buf[0] = '\0';
+    if (!text || strlen(text) <= prefix_len) return;
+    const char* p = text + prefix_len;
+    while (*p && (*p == ' ' || *p == '\t')) p++;
+    if (*p == '"') {
+        p++;
+        size_t i = 0;
+        while (*p && *p != '"' && i + 1 < out_cap) {
+            out_buf[i++] = *p++;
+        }
+        out_buf[i] = '\0';
+    } else {
+        size_t i = 0;
+        while (*p && !isspace((unsigned char)*p) && i + 1 < out_cap) {
+            out_buf[i++] = *p++;
+        }
+        out_buf[i] = '\0';
+    }
+}
+
+static int handle_house_command(GameSession* s, const char* text)
+{
+    if (!s || !text || !text[0]) return 0;
+
+    /* 1. Buy House: alana res / /house buy */
+    if (strcasecmp(text, "alana res") == 0 || strcasecmp(text, "/house buy") == 0) {
+        House* h = house_find_facing(s->x, s->y, s->z, s->dir);
+        if (!h) {
+            send_text(s, MESSAGE_EVENT_DEFAULT, "You have to be looking at the door of an empty house.");
+            return 1;
+        }
+        if (h->owner[0] != '\0') {
+            send_text(s, MESSAGE_EVENT_DEFAULT, "This house already has an owner.");
+            return 1;
+        }
+        for (int i = 0; i < houses_count(); ++i) {
+            House* other = house_get_by_index(i);
+            if (other && house_is_owner(other, s->name)) {
+                send_text(s, MESSAGE_EVENT_DEFAULT, "You already own a house.");
+                return 1;
+            }
+        }
+        if (inventory_count_money(&s->inventory) < h->price) {
+            send_text(s, MESSAGE_EVENT_DEFAULT, "You do not have enough money.");
+            return 1;
+        }
+        if (!inventory_delete_money(&s->inventory, h->price)) {
+            send_text(s, MESSAGE_EVENT_DEFAULT, "You do not have enough money.");
+            return 1;
+        }
+        house_buy(h, s->name);
+        NetMsgWriter inv_w;
+        out_begin(&inv_w);
+        append_container_window_sync(s, &inv_w, 1);
+        inventory_write_state(&s->inventory, &inv_w);
+        add_stats(&inv_w, s);
+        out_send(s, &inv_w);
+        broadcast_magic_effect(s, s->x, s->y, s->z, EFFECT_MAGIC_ENERGY);
+        char msg[128];
+        snprintf(msg, sizeof(msg), "You have successfully bought %s for %u gold.", h->name, (unsigned)h->price);
+        send_text(s, MESSAGE_EVENT_DEFAULT, msg);
+        return 1;
+    }
+
+    /* 2. Transfer / Sell House: alana sio "target" / /house sell target */
+    if (strncasecmp(text, "alana sio", 9) == 0 || strncasecmp(text, "/house sell", 11) == 0) {
+        House* h = house_find_facing(s->x, s->y, s->z, s->dir);
+        if (!h) h = house_find_by_tile(s->x, s->y, s->z);
+        if (!h || !house_is_owner(h, s->name)) {
+            send_text(s, MESSAGE_EVENT_DEFAULT, "You are not the owner of this house.");
+            return 1;
+        }
+        char target_name[MAX_HOUSE_OWNER_LEN];
+        size_t prefix_len = (strncasecmp(text, "alana sio", 9) == 0) ? 9 : 11;
+        extract_command_param(text, prefix_len, target_name, sizeof(target_name));
+        if (!target_name[0]) {
+            send_text(s, MESSAGE_EVENT_DEFAULT, "Invalid player name.");
+            return 1;
+        }
+        house_transfer(h, s->name, target_name);
+        broadcast_magic_effect(s, s->x, s->y, s->z, EFFECT_MAGIC_ENERGY);
+        char msg[128];
+        snprintf(msg, sizeof(msg), "You have transferred %s to %s.", h->name, target_name);
+        send_text(s, MESSAGE_EVENT_DEFAULT, msg);
+        return 1;
+    }
+
+    /* 3. Kick from House: alana grav [target] / /house kick [target] */
+    if (strncasecmp(text, "alana grav", 10) == 0 || strncasecmp(text, "/house kick", 11) == 0) {
+        House* h = house_find_by_tile(s->x, s->y, s->z);
+        if (!h) h = house_find_facing(s->x, s->y, s->z, s->dir);
+        if (!h || (!house_is_owner(h, s->name) && !house_is_subowner(h, s->name))) {
+            send_text(s, MESSAGE_EVENT_DEFAULT, "You are not the owner or subowner of this house.");
+            return 1;
+        }
+        char target_name[MAX_HOUSE_OWNER_LEN];
+        size_t prefix_len = (strncasecmp(text, "alana grav", 10) == 0) ? 10 : 11;
+        extract_command_param(text, prefix_len, target_name, sizeof(target_name));
+        if (!target_name[0] || strcasecmp(target_name, s->name) == 0) {
+            uint16_t old_x = s->x; uint16_t old_y = s->y; uint8_t old_z = s->z;
+            s->x = h->exit_x;
+            s->y = h->exit_y;
+            s->z = h->exit_z;
+            broadcast_magic_effect(s, s->x, s->y, s->z, EFFECT_TELEPORT);
+            broadcast_tile_refresh(s->world, old_x, old_y, old_z, 0);
+            broadcast_tile_refresh(s->world, s->x, s->y, s->z, 0);
+            send_text(s, MESSAGE_EVENT_DEFAULT, "You left the house.");
+            return 1;
+        }
+        GameSession* target_sess = 0;
+        for (int i = 0; i < s->world->session_count; ++i) {
+            GameSession* p = &s->world->sessions[i];
+            if (p->active && p->logged_in && !p->dead &&
+                strcasecmp(p->name, target_name) == 0 &&
+                house_find_by_tile(p->x, p->y, p->z) == h) {
+                target_sess = p;
+                break;
+            }
+        }
+        if (!target_sess) {
+            send_text(s, MESSAGE_EVENT_DEFAULT, "Player not found inside the house.");
+            return 1;
+        }
+        uint16_t old_x = target_sess->x; uint16_t old_y = target_sess->y; uint8_t old_z = target_sess->z;
+        target_sess->x = h->exit_x;
+        target_sess->y = h->exit_y;
+        target_sess->z = h->exit_z;
+        broadcast_magic_effect(target_sess, target_sess->x, target_sess->y, target_sess->z, EFFECT_TELEPORT);
+        broadcast_tile_refresh(s->world, old_x, old_y, old_z, 0);
+        broadcast_tile_refresh(s->world, target_sess->x, target_sess->y, target_sess->z, 0);
+        send_text(target_sess, MESSAGE_EVENT_DEFAULT, "You have been kicked out of the house.");
+        char msg[128];
+        snprintf(msg, sizeof(msg), "%s has been kicked out of the house.", target_sess->name);
+        send_text(s, MESSAGE_EVENT_DEFAULT, msg);
+        return 1;
+    }
+
+    /* 4. Guest List: aleta sio / /house guests */
+    if (strcasecmp(text, "aleta sio") == 0 || strcasecmp(text, "/house guests") == 0) {
+        House* h = house_find_facing(s->x, s->y, s->z, s->dir);
+        if (!h) h = house_find_by_tile(s->x, s->y, s->z);
+        if (!h || (!house_is_owner(h, s->name) && !house_is_subowner(h, s->name))) {
+            send_text(s, MESSAGE_EVENT_DEFAULT, "You are not the owner or subowner of this house.");
+            return 1;
+        }
+        send_house_text_window(s, h, 1, 0);
+        return 1;
+    }
+
+    /* 5. Subowner List: aleta som / /house subowners */
+    if (strcasecmp(text, "aleta som") == 0 || strcasecmp(text, "/house subowners") == 0) {
+        House* h = house_find_facing(s->x, s->y, s->z, s->dir);
+        if (!h) h = house_find_by_tile(s->x, s->y, s->z);
+        if (!h || !house_is_owner(h, s->name)) {
+            send_text(s, MESSAGE_EVENT_DEFAULT, "You are not the owner of this house.");
+            return 1;
+        }
+        send_house_text_window(s, h, 2, 0);
+        return 1;
+    }
+
+    /* 6. Door Permissions: aleta grav / /house door */
+    if (strcasecmp(text, "aleta grav") == 0 || strcasecmp(text, "/house door") == 0) {
+        int dx = 0, dy = 0;
+        if (s->dir == 0) dy = -1;
+        else if (s->dir == 1) dx = 1;
+        else if (s->dir == 2) dy = 1;
+        else if (s->dir == 3) dx = -1;
+        int door_idx = -1;
+        House* h = house_find_by_door(s->x + dx, s->y + dy, s->z, &door_idx);
+        if (!h) {
+            h = house_find_by_door(s->x, s->y, s->z, &door_idx);
+        }
+        if (!h || door_idx < 0) {
+            send_text(s, MESSAGE_EVENT_DEFAULT, "You must be facing a house door.");
+            return 1;
+        }
+        if (!house_is_owner(h, s->name) && !house_is_subowner(h, s->name)) {
+            send_text(s, MESSAGE_EVENT_DEFAULT, "You cannot edit door permissions for this house.");
+            return 1;
+        }
+        send_house_text_window(s, h, 3, door_idx);
+        return 1;
+    }
+
+    /* 7. Leave House: /house leave */
+    if (strcasecmp(text, "/house leave") == 0) {
+        House* h = house_find_facing(s->x, s->y, s->z, s->dir);
+        if (!h) h = house_find_by_tile(s->x, s->y, s->z);
+        if (!h || !house_is_owner(h, s->name)) {
+            send_text(s, MESSAGE_EVENT_DEFAULT, "You do not own this house.");
+            return 1;
+        }
+        house_leave(h, s->name);
+        send_text(s, MESSAGE_EVENT_DEFAULT, "You have left the house.");
+        return 1;
+    }
+
+    /* 8. House List: /house list */
+    if (strcasecmp(text, "/house list") == 0) {
+        char buf[128];
+        for (int i = 0; i < houses_count(); ++i) {
+            House* cur = house_get_by_index(i);
+            if (cur) {
+                snprintf(buf, sizeof(buf), "#%u: '%s' (%s)", (unsigned)cur->id, cur->name, cur->owner[0] ? cur->owner : "Nobody");
+                send_text(s, MESSAGE_EVENT_DEFAULT, buf);
+            }
+        }
+        return 1;
+    }
+
+    if (strcasecmp(text, "/house") == 0 || strcasecmp(text, "/house help") == 0) {
+        send_text(s, MESSAGE_EVENT_DEFAULT, "House commands: buy, sell <name>, kick [name], leave, guests, subowners, door, list");
+        return 1;
+    }
+
+    return 0;
+}
+
 static int handle_slash_command(GameSession* s, const char* text)
 {
     char extra;
@@ -3886,7 +4142,16 @@ static int handle_slash_command(GameSession* s, const char* text)
                 remove_dead_monster(s->world, i, 0, net_now_ms());
             }
         }
-        send_text(s, MESSAGE_EVENT_DEFAULT, "Cleaned monsters.");
+        int fi = 0;
+        while (fi < s->world->floor_count) {
+            FloorItem* fl = &s->world->floor_items[fi];
+            if (!house_is_tile_inside(fl->x, fl->y, fl->z)) {
+                floor_remove_world(s->world, fi);
+            } else {
+                fi++;
+            }
+        }
+        send_text(s, MESSAGE_EVENT_DEFAULT, "Cleaned monsters and non-house floor items.");
         return 1;
     }
     if (strncmp(text, "/mhp", 4) == 0 && (text[4] == 0 || text[4] == ' ' || text[4] == '\t')) {
@@ -4310,7 +4575,8 @@ static void handle_say(GameSession* s, NetMsgReader* r)
     }
 
     if (type == TALKTYPE_SAY) {
-        if (handle_slash_command(s, text) ||
+        if (handle_house_command(s, text) ||
+            handle_slash_command(s, text) ||
             handle_effect_command(s, text) || handle_debug_command(s, text) ||
             handle_spell(s, text, net_now_ms())) {
             return;
@@ -4813,6 +5079,10 @@ static void process_item_decay(GameWorld* world, uint32_t now)
         int x = floor->x;
         int y = floor->y;
         int z = floor->z;
+        if (house_is_tile_inside(x, y, z)) {
+            ++index;
+            continue;
+        }
         int result = inventory_decay_item(&world->inventory_store,
                                           &floor->item, now);
         if (result == INVENTORY_DECAY_REMOVED) {
@@ -6020,6 +6290,35 @@ static int use_world_item(GameSession* s, int x, int y, int z,
             broadcast_tile_refresh(s->world, x, y, z, 0);
             return 1;
         }
+        return 1;
+    }
+
+    /* House Doors */
+    int house_door_idx = -1;
+    House* house = house_find_by_door(x, y, z, &house_door_idx);
+    if (house) {
+        int is_closed = (item.id == house->doors[house_door_idx].closed_id || (item.flags & WORLD_MAP_ITEM_BLOCKS));
+        if (is_closed) {
+            if (!house_can_open_door(house, house_door_idx, s->name)) {
+                send_text(s, MESSAGE_EVENT_DEFAULT, "The door seems to be sealed against unwanted intruders.");
+                return 1;
+            }
+            uint16_t open_id = house->doors[house_door_idx].open_id ? house->doors[house_door_idx].open_id : (item.id + 1);
+            if (transform_world_item(s->world, x, y, z, item_index, item.id, open_id, now)) {
+                broadcast_tile_refresh(s->world, x, y, z, 0);
+                return 1;
+            }
+        } else {
+            if (tile_has_creature_at(s->world, x, y, z)) {
+                send_text(s, MESSAGE_EVENT_DEFAULT, "An obstacle is in the way.");
+                return 1;
+            }
+            uint16_t closed_id = house->doors[house_door_idx].closed_id ? house->doors[house_door_idx].closed_id : (item.id - 1);
+            if (transform_world_item(s->world, x, y, z, item_index, item.id, closed_id, now)) {
+                broadcast_tile_refresh(s->world, x, y, z, 0);
+                return 1;
+            }
+        }
     }
 
     uint16_t keydoor = world_map_keydoor_target(item.id);
@@ -6094,6 +6393,37 @@ static void handle_use_item(GameSession* s, NetMsgReader* r, uint32_t now)
             if (use_world_item(s, x, y, z, sprite_id, stackpos, now)) {
                 return;
             }
+            int house_door_idx = -1;
+            House* house = house_find_by_door(x, y, z, &house_door_idx);
+            if (house && (sprite_id == house->doors[house_door_idx].closed_id ||
+                          sprite_id == house->doors[house_door_idx].open_id)) {
+                for (int fi = 0; fi < s->world->floor_count; ++fi) {
+                    FloorItem* fl = &s->world->floor_items[fi];
+                    if (fl->x == x && fl->y == y && fl->z == z &&
+                        (fl->item.type == house->doors[house_door_idx].closed_id ||
+                         fl->item.type == house->doors[house_door_idx].open_id)) {
+                        int is_closed = (fl->item.type == house->doors[house_door_idx].closed_id);
+                        if (is_closed) {
+                            if (!house_can_open_door(house, house_door_idx, s->name)) {
+                                send_text(s, MESSAGE_EVENT_DEFAULT, "The door seems to be sealed against unwanted intruders.");
+                                return;
+                            }
+                            fl->item.type = house->doors[house_door_idx].open_id;
+                            broadcast_tile_refresh(s->world, x, y, z, 0);
+                            return;
+                        } else {
+                            if (tile_has_creature_at(s->world, x, y, z)) {
+                                send_text(s, MESSAGE_EVENT_DEFAULT, "An obstacle is in the way.");
+                                return;
+                            }
+                            fl->item.type = house->doors[house_door_idx].closed_id;
+                            broadcast_tile_refresh(s->world, x, y, z, 0);
+                            return;
+                        }
+                    }
+                }
+            }
+
             int index = floor_resolve(s, x, y, z, stackpos, sprite_id);
             if (index >= 0) {
                 if (s->world->floor_items[index].item.type == 3481) {
@@ -7262,9 +7592,53 @@ static void handle_look(GameSession* s, NetMsgReader* r)
             snprintf(text, sizeof(text),
                      "You see grass. It goes on forever.");
         }
+        int door_idx = -1;
+        House* h = house_find_by_door(x, y, z, &door_idx);
+        if (h) {
+            size_t used = strlen(text);
+            if (h->owner[0]) {
+                snprintf(text + used, sizeof(text) - used, "\nIt belongs to house '%s'. %s owns this house.", h->name, h->owner);
+            } else {
+                snprintf(text + used, sizeof(text) - used, "\nIt belongs to house '%s'. Nobody owns this house. It costs %u gold.", h->name, (unsigned)h->price);
+            }
+        }
         text[sizeof(text) - 1] = 0;
         send_text(s, MESSAGE_INFO_DESCR, text);
     }
+}
+
+static void handle_edit_text(GameSession* s, NetMsgReader* r)
+{
+    uint32_t window_id = nmr_u32(r);
+    char text[MAX_DOOR_TEXT_LEN * 2];
+    nmr_string(r, text, sizeof(text));
+    if (r->error || !s || !s->active || !s->logged_in) return;
+
+    if (s->active_text_window_id == 0 || s->active_text_window_id != window_id) {
+        return;
+    }
+
+    House* h = house_find_by_id(s->text_window_house_id);
+    if (h) {
+        if (s->text_window_list_type == 1) {
+            if (house_is_owner(h, s->name) || house_is_subowner(h, s->name)) {
+                house_set_guests_string(h, text);
+                send_text(s, MESSAGE_EVENT_DEFAULT, "House guest list updated.");
+            }
+        } else if (s->text_window_list_type == 2) {
+            if (house_is_owner(h, s->name)) {
+                house_set_subowners_string(h, text);
+                send_text(s, MESSAGE_EVENT_DEFAULT, "House subowner list updated.");
+            }
+        } else if (s->text_window_list_type == 3) {
+            if (house_is_owner(h, s->name) || house_is_subowner(h, s->name)) {
+                house_set_door_string(h, s->text_window_door_idx, text);
+                send_text(s, MESSAGE_EVENT_DEFAULT, "House door permissions updated.");
+            }
+        }
+    }
+
+    s->active_text_window_id = 0;
 }
 
 /* ---- player-to-player trade ----------------------------------------------- */
@@ -8988,6 +9362,10 @@ static void handle_packet(GameSession* s, const uint8_t* in, int inlen, uint32_t
         handle_up_container(s, &r);
         break;
 
+    case CLIENT_EDIT_TEXT:
+        handle_edit_text(s, &r);
+        break;
+
     case CLIENT_LOOK:
         handle_look(s, &r);
         break;
@@ -9187,6 +9565,32 @@ int game_world_init(GameWorld* world, GameSession* sessions,
     }
     for (uint8_t i = 0; i < world->session_count; ++i) {
         game_session_init(&sessions[i], world, i);
+    }
+    for (int h = 0; h < houses_count(); ++h) {
+        House* house = house_get_by_index(h);
+        if (!house) continue;
+        for (int d = 0; d < house->door_count; ++d) {
+            WorldMapTile tile;
+            int found_door = 0;
+            if (get_tile(world, house->doors[d].x, house->doors[d].y, house->doors[d].z, &tile)) {
+                for (int it = 0; it < tile.count; ++it) {
+                    if (tile.items[it].id == house->doors[d].closed_id ||
+                        tile.items[it].id == house->doors[d].open_id) {
+                        found_door = 1;
+                        break;
+                    }
+                }
+            }
+            if (!found_door && world->floor_count < FLOOR_ITEM_CAPACITY) {
+                FloorItem* fl = &world->floor_items[world->floor_count++];
+                memset(fl, 0, sizeof(*fl));
+                fl->x = house->doors[d].x;
+                fl->y = house->doors[d].y;
+                fl->z = house->doors[d].z;
+                fl->item.type = house->doors[d].closed_id;
+                fl->item.container = INVENTORY_NO_CONTAINER;
+            }
+        }
     }
     return 1;
 }

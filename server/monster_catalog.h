@@ -67,6 +67,32 @@ struct MonsterLootDefinition {
     uint16_t probability;          /* original 0..1000 scale */
 };
 
+#define MONSTER_CATALOG_MAX_SPELLS 8
+#define MONSTER_CATALOG_MAX_TALK   8
+#define MONSTER_CATALOG_TALK_CAPACITY 32
+
+enum MonsterSpellTarget {
+    MONSTER_SPELL_TARGET_NONE,
+    MONSTER_SPELL_TARGET_VICTIM,
+    MONSTER_SPELL_TARGET_DESTINATION,
+    MONSTER_SPELL_TARGET_ANGLE,
+    MONSTER_SPELL_TARGET_ACTOR,
+    MONSTER_SPELL_TARGET_ORIGIN
+};
+
+struct MonsterSpellDefinition {
+    uint8_t target_type;   /* MONSTER_SPELL_TARGET_* */
+    uint8_t range;
+    uint8_t missile;
+    uint8_t effect;
+    uint8_t radius;
+    uint16_t damage_type;
+    uint16_t min_value;
+    uint16_t max_value;
+    uint8_t chance;
+    uint8_t is_healing;
+};
+
 struct MonsterDefinition {
     uint16_t race_number;
     char name[MONSTER_CATALOG_NAME_CAPACITY];
@@ -95,6 +121,14 @@ struct MonsterDefinition {
 
     uint8_t loot_count;
     MonsterLootDefinition loot[MONSTER_CATALOG_MAX_LOOT];
+
+    uint8_t distance_fighting;
+    uint8_t spell_count;
+    MonsterSpellDefinition spells[MONSTER_CATALOG_MAX_SPELLS];
+
+    uint8_t talk_count;
+    char talk_words[MONSTER_CATALOG_MAX_TALK][MONSTER_CATALOG_TALK_CAPACITY];
+    uint8_t talk_is_yell[MONSTER_CATALOG_MAX_TALK];
 };
 
 /* The embedded build only keeps the Rookgaard subset of monster.db.  The

@@ -508,6 +508,7 @@ class CorpseDecayTests(unittest.TestCase):
                 SERVER_ROOT / "world_map.cpp",
                 SERVER_ROOT / "netmsg.cpp",
                 SERVER_ROOT / "fluids.cpp",
+                SERVER_ROOT / "miniz.c",
             )
             command = [
                 str(compiler), "-std=c++98", "-O2", "-Wall", "-Wextra",

@@ -386,7 +386,8 @@ class InventoryCatalogTests(unittest.TestCase):
             str(SERVER_ROOT / "monster_catalog.cpp"),
             str(SERVER_ROOT / "world_map.cpp"),
             str(SERVER_ROOT / "netmsg.cpp"),
-            str(SERVER_ROOT / "fluids.cpp"), "-o", str(executable),
+            str(SERVER_ROOT / "fluids.cpp"),
+            str(SERVER_ROOT / "miniz.c"), "-o", str(executable),
         ]
         subprocess.run(command, check=True, env=environment,
                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)

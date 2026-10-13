@@ -183,6 +183,7 @@ class ProtocolClient(object):
         self.private_logs = []
         self.icons = 0
         self.icon_events = []
+        self.text_windows = []
 
     def connect(self):
         self.sock = socket.create_connection((self.host, GAME_PORT), timeout=8)
@@ -553,6 +554,12 @@ class ProtocolClient(object):
                 self.shield_updates.append((creature_id, shield))
                 if creature_id in self.creatures:
                     self.creatures[creature_id]["shield"] = shield
+            elif opcode == 0x96:
+                window_id, item_id, max_len = struct.unpack_from("<IHH", body, pos)
+                pos += 8
+                text, pos = read_string(body, pos)
+                author, pos = read_string(body, pos)
+                self.text_windows.append((window_id, item_id, max_len, text, author))
             elif opcode == 0xA0:
                 values = struct.unpack_from("<HHHIHBHHBBB", body, pos)
                 pos += 20

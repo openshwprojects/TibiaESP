@@ -36,4 +36,7 @@ int login_handle_packet(const uint8_t* in, int inlen,
                         uint8_t* out, int outcap,
                         const char* peer_ip);
 
+void login_set_game_ip(const char* ip);
+const char* login_get_game_ip(void);
+
 #endif /* TIBIAESP_LOGIN_PROTOCOL_H */

@@ -19,6 +19,8 @@
 #include "rsa.h"
 #include "spells.h"
 #include "world_map.h"
+#include "player_store.h"
+#include "houses.h"
 #include "xtea.h"
 
 #include <stdio.h>
@@ -253,6 +255,7 @@ int main(int argc, char** argv)
     } else {
         printf("Original map unavailable; using endless grass fallback\n");
     }
+    player_store_init(loaded_map_root);
     if (!world_map_catalog_ready()) {
         fprintf(stderr,
                 "Required original item catalogue is unavailable at "
@@ -281,6 +284,8 @@ int main(int argc, char** argv)
     }
     printf("NPC catalogue indexed %u Rookgaard definitions from %s/npc\n",
            npc_catalog_count(), loaded_map_root);
+    houses_init(loaded_map_root);
+    printf("House system indexed %d houses\n", houses_count());
     if (!game_world_init(&g_world, g_sessions, MAX_GAME_SESSIONS)) {
         fprintf(stderr,
                 "Required original human or Rookgaard NPC world metadata is "
@@ -450,6 +455,7 @@ int main(int argc, char** argv)
     for (int i = 0; i < MAX_PENDING_LOGINS; ++i) {
         pending_login_close(&g_pending_logins[i]);
     }
+    player_store_save_all(&g_world);
     net_close(login_listener);
     net_close(game_listener);
     net_shutdown();

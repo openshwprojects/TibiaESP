@@ -23,6 +23,31 @@ const AccountRecord* account_by_number(uint32_t number)
     return 0;
 }
 
+const AccountRecord* account_by_index(uint8_t index)
+{
+    if (index < ACCOUNT_COUNT) {
+        return &g_accounts[index];
+    }
+    return 0;
+}
+
+#ifdef _WIN32
+#define strcasecmp _stricmp
+#endif
+
+const AccountRecord* account_by_name(const char* character)
+{
+    if (!character || !character[0]) {
+        return 0;
+    }
+    for (int i = 0; i < ACCOUNT_COUNT; ++i) {
+        if (strcasecmp(g_accounts[i].character, character) == 0) {
+            return &g_accounts[i];
+        }
+    }
+    return 0;
+}
+
 const AccountRecord* account_authenticate(uint32_t number,
                                           const char* password)
 {

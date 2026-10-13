@@ -113,6 +113,7 @@ int world_map_item_name(uint16_t item_id, char* out, int outcap);
  * of first trying an empty body slot. */
 int world_map_item_prefers_loot_bag(uint16_t item_id);
 uint16_t world_map_change_target(uint16_t item_id);
+uint16_t world_map_keydoor_target(uint16_t item_id);
 uint16_t world_map_expire_target(uint16_t item_id);
 uint32_t world_map_total_expire_time(uint16_t item_id);
 
@@ -129,5 +130,23 @@ void world_map_look_text(uint16_t item_id, char* out, int outcap);
 /* In-memory sector tile item manipulation for runtime pickups. */
 int world_map_remove_item(int x, int y, int z, uint8_t item_index);
 int world_map_set_subtype(int x, int y, int z, uint8_t item_index, uint8_t subtype);
+
+/* Returns the liquid type produced by a LiquidSource item, or 0 if none. */
+uint8_t world_map_source_liquid_type(uint16_t item_id);
+
+/* Add an item to an in-memory sector tile stack (marks sector dirty). */
+int world_map_add_item(int x, int y, int z, uint16_t item_id, uint8_t subtype, uint8_t flags);
+
+/* Check if a cached sector is currently marked dirty. */
+int world_map_sector_is_dirty(int sector_x, int sector_y, int sector_z);
+
+/* Save per-sector delta (map/XXXX-YYYY-ZZ.delta). Returns 1 on success. */
+int world_map_save_sector_delta(int sector_x, int sector_y, int sector_z);
+
+/* Save all active sectors marked dirty in cache. Returns count of saved sectors. */
+int world_map_save_all_dirty(void);
+
+/* Check if world.pak archive is active. */
+int world_map_pak_enabled(void);
 
 #endif /* TIBIAESP_WORLD_MAP_H */

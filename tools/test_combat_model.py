@@ -23,6 +23,7 @@ MONSTER_SOURCE = SERVER_ROOT / "monster_catalog.cpp"
 WORLD_MAP_SOURCE = SERVER_ROOT / "world_map.cpp"
 NETMSG_SOURCE = SERVER_ROOT / "netmsg.cpp"
 FLUIDS_SOURCE = SERVER_ROOT / "fluids.cpp"
+MINIZ_SOURCE = SERVER_ROOT / "miniz.c"
 
 
 HARNESS_SOURCE = r"""
@@ -295,6 +296,7 @@ class CombatModelTests(unittest.TestCase):
                 str(MODEL_SOURCE), str(INVENTORY_SOURCE),
                 str(MONSTER_SOURCE),
                 str(WORLD_MAP_SOURCE), str(NETMSG_SOURCE), str(FLUIDS_SOURCE),
+                str(MINIZ_SOURCE),
                 "-o", str(executable),
             ]
             compiled = subprocess.run(

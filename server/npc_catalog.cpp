@@ -25,6 +25,8 @@ struct NpcRuleAction {
     uint8_t idle;
     uint8_t topic;
     uint8_t set_topic;
+    uint8_t data;
+    uint8_t set_data;
     uint16_t trade_type;
     uint8_t set_type;
     uint32_t trade_amount;
@@ -34,6 +36,14 @@ struct NpcRuleAction {
     uint16_t action_flags;
     uint16_t create_type;
     uint16_t delete_type;
+    uint16_t profession;
+    uint16_t start_x;
+    uint16_t start_y;
+    uint8_t  start_z;
+    uint16_t teleport_x;
+    uint16_t teleport_y;
+    uint8_t  teleport_z;
+    uint8_t  effect_opp;
 };
 
 static NpcDefinition g_definitions[NPC_CATALOG_MAX_NPCS];
@@ -401,11 +411,12 @@ static int add_definition(const char* file_name)
     if (!read_definition_header(file_name, &definition, &in_rookgaard)) {
         return 0;
     }
-    if (!in_rookgaard) {
+    int is_captain = ascii_starts_with(definition.name, "Captain ");
+    if (!in_rookgaard && !is_captain) {
         return 1;
     }
     if (g_count >= NPC_CATALOG_MAX_NPCS) {
-        set_error("too many Rookgaard NPC definitions (maximum %d)",
+        set_error("too many NPC definitions (maximum %d)",
                   NPC_CATALOG_MAX_NPCS);
         return 0;
     }
@@ -752,10 +763,24 @@ static int match_rule(char* lhs, uint8_t situation,
             if (!context->premium) return 0;
         } else if (ascii_starts_with(condition, "level")) {
             if (!compare_level(condition, context->level)) return 0;
+        } else if (ascii_equal(clean, "PZBlock")) {
+            if (!context->pz_block) return 0;
         } else if (ascii_starts_with(clean, "Topic=")) {
             char* end = 0;
             unsigned long t = strtoul(clean + 6, &end, 10);
             if (end == clean + 6 || (uint8_t)t != context->topic) return 0;
+        } else if (ascii_starts_with(clean, "Topic>")) {
+            char* end = 0;
+            unsigned long t = strtoul(clean + 6, &end, 10);
+            if (end == clean + 6 || context->topic <= (uint8_t)t) return 0;
+        } else if (ascii_starts_with(clean, "Topic<")) {
+            char* end = 0;
+            unsigned long t = strtoul(clean + 6, &end, 10);
+            if (end == clean + 6 || context->topic >= (uint8_t)t) return 0;
+        } else if (ascii_starts_with(clean, "Data=")) {
+            char* end = 0;
+            unsigned long d = strtoul(clean + 5, &end, 10);
+            if (end == clean + 5 || (uint8_t)d != context->data) return 0;
         } else if (ascii_equal(clean, "CountMoney>=Price")) {
             if (context->player_money < context->trade_price) return 0;
         } else if (ascii_equal(clean, "Count(Type)>=Amount")) {
@@ -862,7 +887,10 @@ static int parse_rule_action(const char* rhs,
 
         char token[128];
         unsigned tlen = 0;
-        while (*p && *p != ',') {
+        int paren_depth = 0;
+        while (*p && (*p != ',' || paren_depth > 0)) {
+            if (*p == '(') ++paren_depth;
+            else if (*p == ')' && paren_depth > 0) --paren_depth;
             if (!ascii_is_space(*p) && tlen + 1 < sizeof(token)) {
                 token[tlen++] = *p;
             }
@@ -923,6 +951,36 @@ static int parse_rule_action(const char* rhs,
             } else {
                 action->delete_type = (uint16_t)strtoul(token + 7, 0, 10);
             }
+        } else if (ascii_starts_with(token, "Data=")) {
+            action->set_data = 1;
+            action->data = (uint8_t)strtoul(token + 5, 0, 10);
+        } else if (ascii_starts_with(token, "Profession(")) {
+            action->action_flags |= NPC_ACTION_PROFESSION;
+            if (ascii_equal(token, "Profession(Type)")) {
+                action->profession = action->set_type ? action->trade_type
+                    : (context ? context->trade_type : 0);
+            } else {
+                action->profession = (uint16_t)strtoul(token + 11, 0, 10);
+            }
+        } else if (ascii_starts_with(token, "StartPosition(")) {
+            action->action_flags |= NPC_ACTION_START_POS;
+            unsigned int sx = 0, sy = 0, sz = 0;
+            if (sscanf(token + 14, "%u,%u,%u", &sx, &sy, &sz) >= 3) {
+                action->start_x = (uint16_t)sx;
+                action->start_y = (uint16_t)sy;
+                action->start_z = (uint8_t)sz;
+            }
+        } else if (ascii_starts_with(token, "Teleport(")) {
+            action->action_flags |= NPC_ACTION_TELEPORT;
+            unsigned int tx = 0, ty = 0, tz = 0;
+            if (sscanf(token + 9, "%u,%u,%u", &tx, &ty, &tz) >= 3) {
+                action->teleport_x = (uint16_t)tx;
+                action->teleport_y = (uint16_t)ty;
+                action->teleport_z = (uint8_t)tz;
+            }
+        } else if (ascii_starts_with(token, "EffectOpp(")) {
+            action->action_flags |= NPC_ACTION_EFFECT_OPP;
+            action->effect_opp = (uint8_t)strtoul(token + 10, 0, 10);
         }
     }
     return 1;
@@ -1071,6 +1129,8 @@ int npc_catalog_reply(const NpcDefinition* definition,
     if (result) {
         result->topic = best.topic;
         result->set_topic = best.set_topic;
+        result->data = best.data;
+        result->set_data = best.set_data;
         result->trade_type = best.trade_type;
         result->set_type = best.set_type;
         result->trade_amount = best.trade_amount;
@@ -1080,6 +1140,14 @@ int npc_catalog_reply(const NpcDefinition* definition,
         result->action_flags = best.action_flags;
         result->create_type = best.create_type;
         result->delete_type = best.delete_type;
+        result->profession = best.profession;
+        result->start_x = best.start_x;
+        result->start_y = best.start_y;
+        result->start_z = best.start_z;
+        result->teleport_x = best.teleport_x;
+        result->teleport_y = best.teleport_y;
+        result->teleport_z = best.teleport_z;
+        result->effect_opp = best.effect_opp;
     }
     return 1;
 }

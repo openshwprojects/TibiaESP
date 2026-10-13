@@ -13,7 +13,7 @@
 
 #include "config.h"
 
-#define NPC_CATALOG_MAX_NPCS       24
+#define NPC_CATALOG_MAX_NPCS       32
 #define NPC_CATALOG_NAME_CAPACITY  32
 #define NPC_CATALOG_FILE_CAPACITY  64
 
@@ -63,12 +63,18 @@ enum NpcActionKind {
     NPC_ACTION_DELETE_MONEY = 1 << 0,
     NPC_ACTION_CREATE_MONEY = 1 << 1,
     NPC_ACTION_CREATE_ITEM  = 1 << 2,
-    NPC_ACTION_DELETE_ITEM  = 1 << 3
+    NPC_ACTION_DELETE_ITEM  = 1 << 3,
+    NPC_ACTION_PROFESSION   = 1 << 4,
+    NPC_ACTION_START_POS    = 1 << 5,
+    NPC_ACTION_TELEPORT     = 1 << 6,
+    NPC_ACTION_EFFECT_OPP   = 1 << 7
 };
 
 struct NpcReplyResult {
     uint8_t topic;
     int set_topic;
+    uint8_t data;
+    int set_data;
     uint16_t trade_type;
     int set_type;
     uint32_t trade_amount;
@@ -78,6 +84,14 @@ struct NpcReplyResult {
     uint16_t action_flags;
     uint16_t create_type;
     uint16_t delete_type;
+    uint16_t profession;
+    uint16_t start_x;
+    uint16_t start_y;
+    uint8_t  start_z;
+    uint16_t teleport_x;
+    uint16_t teleport_y;
+    uint8_t  teleport_z;
+    uint8_t  effect_opp;
 };
 
 struct NpcReplyContext {
@@ -85,7 +99,9 @@ struct NpcReplyContext {
     uint16_t level;
     uint8_t sex;
     uint8_t premium;
+    uint8_t pz_block;
     uint8_t topic;
+    uint8_t data;
     uint16_t trade_type;
     uint32_t trade_amount;
     uint32_t trade_price;
@@ -95,8 +111,8 @@ struct NpcReplyContext {
     void* user_data;
 
     NpcReplyContext()
-        : player_name(0), level(0), sex(0), premium(0),
-          topic(0), trade_type(0), trade_amount(0), trade_price(0),
+        : player_name(0), level(0), sex(0), premium(0), pz_block(0),
+          topic(0), data(0), trade_type(0), trade_amount(0), trade_price(0),
           player_money(0), item_count(0),
           count_item_callback(0), user_data(0)
     {

@@ -15,9 +15,10 @@ Tests native CipSoft .npc trade mechanics with Al Dee:
 """
 import os
 import sys
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from test_multiplayer import ProtocolClient, pump_until, require, send_words, open_backpack
+from test_multiplayer import ProtocolClient, pump_until, require, send_words, open_backpack, drain
 from test_game import use_item
 
 ALDEE_HOME = (32063, 32180, 7)
@@ -57,10 +58,18 @@ def main():
         pump_until(
             [client],
             lambda: (client.player_id is not None and client.pos is not None and
-                     client.stats is not None and len(client.inventory) == 10),
+                     client.stats is not None),
             "Test login",
         )
         print("Logged in at:", client.pos)
+
+        if client.inventory.get(3) is None:
+            send_words(client, "/give backpack 1")
+            time.sleep(0.1)
+            drain([client], max_time=0.2)
+        send_words(client, "/give gold 100")
+        time.sleep(0.1)
+        drain([client], max_time=0.2)
 
         # Open backpack (slot 3) to view contents
         client.send(use_item((0xFFFF, 3, 0), 2854, 0, 0))

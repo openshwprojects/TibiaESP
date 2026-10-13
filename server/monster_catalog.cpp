@@ -61,9 +61,16 @@ struct MonsterIndexEntry {
     uint8_t loaded;
 };
 
+#if defined(ESP_PLATFORM)
+#include <esp_heap_caps.h>
+static MonsterIndexEntry* g_index = NULL;
+static MonsterDefinition* g_definitions = NULL;
+static MonsterHomeDefinition* g_homes = NULL;
+#else
 static MonsterIndexEntry g_index[MONSTER_CATALOG_MAX_MONSTERS];
 static MonsterDefinition g_definitions[MONSTER_CATALOG_MAX_MONSTERS];
 static MonsterHomeDefinition g_homes[MONSTER_HOME_CATALOG_MAX_HOMES];
+#endif
 static MonsterDefinition g_fallback;
 static char g_monster_dir[MONSTER_PATH_CAPACITY];
 static char g_file_buffer[MONSTER_FILE_CAPACITY];
@@ -352,8 +359,38 @@ static void sort_index(void)
 
 static void invalidate_catalog(void)
 {
-    memset(g_index, 0, sizeof(g_index));
-    memset(g_definitions, 0, sizeof(g_definitions));
+#if defined(ESP_PLATFORM)
+    if (!g_index) {
+        g_index = (MonsterIndexEntry*)heap_caps_calloc(
+            MONSTER_CATALOG_MAX_MONSTERS, sizeof(MonsterIndexEntry),
+            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!g_index) {
+            g_index = (MonsterIndexEntry*)calloc(
+                MONSTER_CATALOG_MAX_MONSTERS, sizeof(MonsterIndexEntry));
+        }
+    }
+    if (!g_definitions) {
+        g_definitions = (MonsterDefinition*)heap_caps_calloc(
+            MONSTER_CATALOG_MAX_MONSTERS, sizeof(MonsterDefinition),
+            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!g_definitions) {
+            g_definitions = (MonsterDefinition*)calloc(
+                MONSTER_CATALOG_MAX_MONSTERS, sizeof(MonsterDefinition));
+        }
+    }
+#endif
+#if defined(ESP_PLATFORM)
+    if (g_index)
+#endif
+    {
+        memset(g_index, 0, sizeof(MonsterIndexEntry) * MONSTER_CATALOG_MAX_MONSTERS);
+    }
+#if defined(ESP_PLATFORM)
+    if (g_definitions)
+#endif
+    {
+        memset(g_definitions, 0, sizeof(MonsterDefinition) * MONSTER_CATALOG_MAX_MONSTERS);
+    }
     g_monster_dir[0] = 0;
     g_index_count = 0;
     g_loaded_count = 0;
@@ -362,7 +399,21 @@ static void invalidate_catalog(void)
 
 static void invalidate_home_catalog(void)
 {
-    memset(g_homes, 0, sizeof(g_homes));
+#if defined(ESP_PLATFORM)
+    if (!g_homes) {
+        g_homes = (MonsterHomeDefinition*)heap_caps_calloc(
+            MONSTER_HOME_CATALOG_MAX_HOMES, sizeof(MonsterHomeDefinition),
+            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!g_homes) {
+            g_homes = (MonsterHomeDefinition*)calloc(
+                MONSTER_HOME_CATALOG_MAX_HOMES, sizeof(MonsterHomeDefinition));
+        }
+    }
+    if (g_homes)
+#endif
+    {
+        memset(g_homes, 0, sizeof(MonsterHomeDefinition) * MONSTER_HOME_CATALOG_MAX_HOMES);
+    }
     g_home_count = 0;
     g_home_ready = 0;
 }
@@ -981,6 +1032,218 @@ static int parse_blood(MonsterParser* parser, uint8_t* blood)
     return parser_advance(parser);
 }
 
+static int parse_flags(MonsterParser* parser, MonsterDefinition* definition)
+{
+    if (!parser_expect_symbol(parser, '{')) {
+        return 0;
+    }
+    if (parser->token.type == MONSTER_TOKEN_SYMBOL && parser->token.symbol == '}') {
+        return parser_advance(parser);
+    }
+    for (;;) {
+        if (parser->token.type != MONSTER_TOKEN_IDENTIFIER) {
+            return parser_fail(parser, "flag identifier expected");
+        }
+        if (strcmp(parser->token.text, "distancefighting") == 0) {
+            definition->distance_fighting = 1;
+        }
+        if (!parser_advance(parser)) {
+            return 0;
+        }
+        if (parser->token.type == MONSTER_TOKEN_SYMBOL && parser->token.symbol == '}') {
+            return parser_advance(parser);
+        }
+        if (!parser_expect_symbol(parser, ',')) {
+            return 0;
+        }
+        if (parser->token.type == MONSTER_TOKEN_SYMBOL && parser->token.symbol == '}') {
+            return parser_advance(parser);
+        }
+    }
+}
+
+static int parse_talk(MonsterParser* parser, MonsterDefinition* definition)
+{
+    if (!parser_expect_symbol(parser, '{')) {
+        return 0;
+    }
+    if (parser->token.type == MONSTER_TOKEN_SYMBOL && parser->token.symbol == '}') {
+        return parser_advance(parser);
+    }
+    for (;;) {
+        char phrase[MONSTER_TOKEN_CAPACITY];
+        if (!parser_read_string(parser, phrase, sizeof(phrase))) {
+            return 0;
+        }
+        if (definition->talk_count < MONSTER_CATALOG_MAX_TALK) {
+            uint8_t idx = definition->talk_count;
+            const char* text = phrase;
+            int is_yell = 0;
+            if (phrase[0] == '#' && (phrase[1] == 'Y' || phrase[1] == 'y') && phrase[2] == ' ') {
+                is_yell = 1;
+                text = phrase + 3;
+            }
+            copy_text(definition->talk_words[idx], sizeof(definition->talk_words[idx]), text);
+            definition->talk_is_yell[idx] = (uint8_t)is_yell;
+            definition->talk_count++;
+        }
+        if (parser->token.type == MONSTER_TOKEN_SYMBOL && parser->token.symbol == '}') {
+            return parser_advance(parser);
+        }
+        if (!parser_expect_symbol(parser, ',')) {
+            return 0;
+        }
+        if (parser->token.type == MONSTER_TOKEN_SYMBOL && parser->token.symbol == '}') {
+            return parser_advance(parser);
+        }
+    }
+}
+
+static int parse_parenthesized_args(MonsterParser* parser, int32_t* out_args, int max_args, int* out_count)
+{
+    int count = 0;
+    int depth = 1;
+    if (!parser_expect_symbol(parser, '(')) {
+        return 0;
+    }
+    while (depth > 0) {
+        if (parser->token.type == MONSTER_TOKEN_END) {
+            return parser_fail(parser, "unterminated parenthesized expression");
+        }
+        if (parser->token.type == MONSTER_TOKEN_SYMBOL && parser->token.symbol == '(') {
+            depth++;
+            if (!parser_advance(parser)) return 0;
+            continue;
+        }
+        if (parser->token.type == MONSTER_TOKEN_SYMBOL && parser->token.symbol == ')') {
+            depth--;
+            if (!parser_advance(parser)) return 0;
+            continue;
+        }
+        if (depth == 1 && (parser->token.type == MONSTER_TOKEN_NUMBER ||
+            (parser->token.type == MONSTER_TOKEN_SYMBOL && parser->token.symbol == '-'))) {
+            int32_t val = 0;
+            if (!parser_read_int32(parser, &val)) {
+                return 0;
+            }
+            if (count < max_args) {
+                out_args[count++] = val;
+            }
+            if (parser->token.type == MONSTER_TOKEN_SYMBOL && parser->token.symbol == ',') {
+                if (!parser_advance(parser)) return 0;
+            }
+            continue;
+        }
+        if (!parser_advance(parser)) {
+            return 0;
+        }
+    }
+    if (out_count) {
+        *out_count = count;
+    }
+    return 1;
+}
+
+static int parse_spells(MonsterParser* parser, MonsterDefinition* definition)
+{
+    if (!parser_expect_symbol(parser, '{')) {
+        return 0;
+    }
+    if (parser->token.type == MONSTER_TOKEN_SYMBOL && parser->token.symbol == '}') {
+        return parser_advance(parser);
+    }
+    for (;;) {
+        char target_name[MONSTER_TOKEN_CAPACITY];
+        char action_name[MONSTER_TOKEN_CAPACITY];
+        int32_t target_args[4];
+        int32_t action_args[4];
+        int target_arg_count = 0;
+        int action_arg_count = 0;
+        uint32_t chance = 0;
+        memset(target_args, 0, sizeof(target_args));
+        memset(action_args, 0, sizeof(action_args));
+
+        if (parser->token.type != MONSTER_TOKEN_IDENTIFIER ||
+            !copy_text(target_name, sizeof(target_name), parser->token.text) ||
+            !parser_advance(parser)) {
+            return parser_fail(parser, "spell target expected");
+        }
+        if (!parse_parenthesized_args(parser, target_args, 4, &target_arg_count)) {
+            return 0;
+        }
+        if (!parser_expect_symbol(parser, '-') || !parser_expect_symbol(parser, '>')) {
+            return 0;
+        }
+        if (parser->token.type != MONSTER_TOKEN_IDENTIFIER ||
+            !copy_text(action_name, sizeof(action_name), parser->token.text) ||
+            !parser_advance(parser)) {
+            return parser_fail(parser, "spell action expected");
+        }
+        if (!parse_parenthesized_args(parser, action_args, 4, &action_arg_count)) {
+            return 0;
+        }
+        if (!parser_expect_symbol(parser, ':')) {
+            return 0;
+        }
+        if (!parser_read_nonnegative(parser, &chance)) {
+            return 0;
+        }
+
+        if (definition->spell_count < MONSTER_CATALOG_MAX_SPELLS) {
+            MonsterSpellDefinition spell;
+            memset(&spell, 0, sizeof(spell));
+            spell.chance = (uint8_t)(chance > 100u ? 100u : chance);
+            if (strcmp(target_name, "victim") == 0) {
+                spell.target_type = MONSTER_SPELL_TARGET_VICTIM;
+                spell.range = (uint8_t)(target_args[0] > 0 ? target_args[0] : 1);
+                spell.missile = (uint8_t)target_args[1];
+                spell.effect = (uint8_t)target_args[2];
+            } else if (strcmp(target_name, "destination") == 0) {
+                spell.target_type = MONSTER_SPELL_TARGET_DESTINATION;
+                spell.range = (uint8_t)(target_args[0] > 0 ? target_args[0] : 1);
+                spell.missile = (uint8_t)target_args[1];
+                spell.effect = (uint8_t)target_args[2];
+                spell.radius = (uint8_t)target_args[3];
+            } else if (strcmp(target_name, "angle") == 0) {
+                spell.target_type = MONSTER_SPELL_TARGET_ANGLE;
+                spell.range = (uint8_t)(target_args[1] > 0 ? target_args[1] : 4);
+                spell.effect = (uint8_t)target_args[2];
+            } else if (strcmp(target_name, "actor") == 0) {
+                spell.target_type = MONSTER_SPELL_TARGET_ACTOR;
+                spell.effect = (uint8_t)target_args[0];
+            } else if (strcmp(target_name, "origin") == 0) {
+                spell.target_type = MONSTER_SPELL_TARGET_ORIGIN;
+                spell.range = (uint8_t)target_args[0];
+                spell.effect = (uint8_t)target_args[1];
+            }
+
+            if (strcmp(action_name, "damage") == 0) {
+                spell.damage_type = (uint16_t)action_args[0];
+                spell.max_value = (uint16_t)action_args[1];
+                spell.min_value = (uint16_t)action_args[2];
+            } else if (strcmp(action_name, "healing") == 0) {
+                spell.is_healing = 1;
+                spell.max_value = (uint16_t)action_args[0];
+                spell.min_value = (uint16_t)action_args[1];
+            }
+
+            if (spell.target_type != MONSTER_SPELL_TARGET_NONE) {
+                definition->spells[definition->spell_count++] = spell;
+            }
+        }
+
+        if (parser->token.type == MONSTER_TOKEN_SYMBOL && parser->token.symbol == '}') {
+            return parser_advance(parser);
+        }
+        if (!parser_expect_symbol(parser, ',')) {
+            return 0;
+        }
+        if (parser->token.type == MONSTER_TOKEN_SYMBOL && parser->token.symbol == '}') {
+            return parser_advance(parser);
+        }
+    }
+}
+
 static int parse_definition(const char* file_name, const char* data,
                             unsigned length, MonsterDefinition* definition)
 {
@@ -1094,6 +1357,18 @@ static int parse_definition(const char* file_name, const char* data,
             got_skills = 1;
         } else if (strcmp(property, "inventory") == 0) {
             if (!parse_inventory(&parser, definition)) {
+                return 0;
+            }
+        } else if (strcmp(property, "flags") == 0) {
+            if (!parse_flags(&parser, definition)) {
+                return 0;
+            }
+        } else if (strcmp(property, "talk") == 0) {
+            if (!parse_talk(&parser, definition)) {
+                return 0;
+            }
+        } else if (strcmp(property, "spells") == 0) {
+            if (!parse_spells(&parser, definition)) {
                 return 0;
             }
         } else if (!parser_skip_value(&parser)) {

@@ -25,6 +25,8 @@ print("Received /coord:", client.text_messages[-1][1])
 send_words(client, "/tele 32130 32070 10")
 pump_until([client], lambda: client.pos == (32130, 32070, 10), "teleport to (32130, 32070, 10)")
 print("Teleported to:", client.pos)
+send_words(client, "/level 50")
+drain([client], max_time=0.2)
 
 # Test 3: /pos command
 send_words(client, "/pos")

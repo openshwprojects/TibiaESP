@@ -39,6 +39,20 @@ static void write_login_error(NetMsgWriter* w, const char* message)
     nmw_string(w, message);
 }
 
+static char g_custom_game_ip[64] = {0};
+
+void login_set_game_ip(const char* ip)
+{
+    if (ip && ip[0]) {
+        snprintf(g_custom_game_ip, sizeof(g_custom_game_ip), "%s", ip);
+    }
+}
+
+const char* login_get_game_ip(void)
+{
+    return g_custom_game_ip[0] ? g_custom_game_ip : GAME_IP;
+}
+
 static void write_character_list(NetMsgWriter* w, const AccountRecord* account)
 {
     char motd[256];
@@ -47,7 +61,7 @@ static void write_character_list(NetMsgWriter* w, const AccountRecord* account)
     nmw_string(w, motd);
 
     uint8_t ip[4];
-    if (!parse_ipv4(GAME_IP, ip)) {
+    if (!parse_ipv4(login_get_game_ip(), ip)) {
         memset(ip, 0, sizeof(ip));
     }
 
@@ -120,7 +134,7 @@ int login_handle_packet(const uint8_t* in, int inlen,
         write_login_error(&w, "Please enter a valid account number and password.");
     } else {
         printf("[%s] -> accepted, sending character list (%s @ %s, game server %s:%d)\n",
-               peer_ip, record->character, GAME_WORLD_NAME, GAME_IP, GAME_PORT);
+               peer_ip, record->character, GAME_WORLD_NAME, login_get_game_ip(), GAME_PORT);
         write_character_list(&w, record);
     }
 

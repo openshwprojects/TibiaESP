@@ -324,6 +324,12 @@ struct GameSession {
     /* VIP */
     uint8_t  vip_count;
     VipEntry vip_entries[MAX_VIP_ENTRIES];
+
+    /* House Text Window Context */
+    uint32_t active_text_window_id;
+    uint32_t text_window_house_id;
+    uint8_t  text_window_list_type;
+    uint8_t  text_window_door_idx;
 };
 
 struct GameWorld {
