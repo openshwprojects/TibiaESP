@@ -11347,3 +11347,16 @@ int game_session_timeout_ms(const GameSession* s, uint32_t now)
     }
     return (int)wait;
 }
+
+void broadcast_server_message(GameWorld* world, uint8_t type, const char* text)
+{
+    if (!world || !world->sessions || !text) {
+        return;
+    }
+    for (int i = 0; i < world->session_count; ++i) {
+        GameSession* s = &world->sessions[i];
+        if (s->active && s->logged_in && !s->dead) {
+            send_text(s, type, text);
+        }
+    }
+}

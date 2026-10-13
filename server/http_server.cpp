@@ -1,0 +1,719 @@
+/*
+ * http_server.cpp - Embedded HTTP web dashboard and monitoring server.
+ *
+ * Lightweight, non-blocking, zero-allocation HTTP server for ESP32 and PC.
+ */
+#include "http_server.h"
+#include "player_store.h"
+#include "houses.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdarg.h>
+
+#if defined(ARDUINO) || defined(ESP32)
+#include <Arduino.h>
+#include <WiFi.h>
+#include <esp_system.h>
+#endif
+
+/* Embedded HTML/CSS Dashboard */
+static const char s_dashboard_html[] =
+"<!DOCTYPE html>\n"
+"<html lang=\"en\">\n"
+"<head>\n"
+"<meta charset=\"UTF-8\">\n"
+"<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n"
+"<title>TibiaESP Dashboard</title>\n"
+"<style>\n"
+"* { box-sizing: border-box; margin: 0; padding: 0; }\n"
+"body { background: #12151a; color: #d0d7de; font-family: -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, monospace; padding: 20px; }\n"
+".container { max-width: 960px; margin: 0 auto; }\n"
+"header { display: flex; align-items: center; justify-content: space-between; border-bottom: 2px solid #28303d; padding-bottom: 15px; margin-bottom: 25px; }\n"
+"h1 { color: #f0c040; font-size: 24px; letter-spacing: 1px; }\n"
+".badge { display: inline-flex; align-items: center; background: #1b382b; color: #4ade80; padding: 5px 12px; border-radius: 12px; font-size: 13px; font-weight: bold; border: 1px solid #235d3d; }\n"
+".badge::before { content: \"\"; width: 8px; height: 8px; background: #4ade80; border-radius: 50%; display: inline-block; margin-right: 8px; box-shadow: 0 0 8px #4ade80; }\n"
+".grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 15px; margin-bottom: 25px; }\n"
+".card { background: #1a202c; border: 1px solid #2d3748; border-radius: 8px; padding: 15px; }\n"
+".card-title { font-size: 12px; color: #8b949e; text-transform: uppercase; margin-bottom: 6px; }\n"
+".card-val { font-size: 20px; font-weight: bold; color: #ffffff; }\n"
+".section { background: #1a202c; border: 1px solid #2d3748; border-radius: 8px; padding: 20px; margin-bottom: 25px; }\n"
+"h2 { font-size: 18px; color: #e2e8f0; margin-bottom: 15px; border-bottom: 1px solid #2d3748; padding-bottom: 8px; }\n"
+"table { width: 100%; border-collapse: collapse; margin-top: 10px; }\n"
+"th, td { text-align: left; padding: 10px; border-bottom: 1px solid #2d3748; font-size: 14px; }\n"
+"th { color: #8b949e; font-weight: 600; }\n"
+"tr:hover { background: #222938; }\n"
+".bar-wrap { background: #2d3748; border-radius: 4px; height: 8px; width: 80px; overflow: hidden; display: inline-block; vertical-align: middle; margin-right: 6px; }\n"
+".bar-hp { background: #22c55e; height: 100%; }\n"
+".bar-mana { background: #3b82f6; height: 100%; }\n"
+".form-row { display: flex; gap: 10px; margin-top: 10px; }\n"
+"input[type=\"text\"] { flex: 1; background: #0f1319; border: 1px solid #2d3748; color: #fff; padding: 10px 14px; border-radius: 6px; font-size: 14px; }\n"
+"input[type=\"text\"]:focus { outline: none; border-color: #f0c040; }\n"
+"button { background: #f0c040; color: #000; font-weight: bold; border: none; padding: 10px 18px; border-radius: 6px; cursor: pointer; transition: background 0.2s; }\n"
+"button:hover { background: #ffd768; }\n"
+".btn-save { background: #3b82f6; color: #fff; }\n"
+".btn-save:hover { background: #60a5fa; }\n"
+".toast { margin-top: 10px; font-size: 14px; display: none; padding: 8px 12px; border-radius: 6px; }\n"
+".toast-success { background: #1b382b; color: #4ade80; border: 1px solid #235d3d; }\n"
+".voc-badge { padding: 2px 8px; border-radius: 4px; font-size: 12px; font-weight: 600; background: #2d3748; color: #f0c040; }\n"
+"</style>\n"
+"</head>\n"
+"<body>\n"
+"<div class=\"container\">\n"
+"  <header>\n"
+"    <div>\n"
+"      <h1>TibiaESP Server Dashboard</h1>\n"
+"      <small style=\"color:#8b949e\">Tibia 7.72 Classic MMORPG Engine</small>\n"
+"    </div>\n"
+"    <div class=\"badge\">ONLINE</div>\n"
+"  </header>\n"
+"  <div class=\"grid\">\n"
+"    <div class=\"card\"><div class=\"card-title\">Platform</div><div class=\"card-val\" id=\"val-platform\">Loading...</div></div>\n"
+"    <div class=\"card\"><div class=\"card-title\">Uptime</div><div class=\"card-val\" id=\"val-uptime\">0s</div></div>\n"
+"    <div class=\"card\"><div class=\"card-title\">Players Online</div><div class=\"card-val\" id=\"val-players\">0 / 8</div></div>\n"
+"    <div class=\"card\"><div class=\"card-title\">Active Monsters</div><div class=\"card-val\" id=\"val-monsters\">0 / 200</div></div>\n"
+"    <div class=\"card\"><div class=\"card-title\">Houses</div><div class=\"card-val\" id=\"val-houses\">0 / 0</div></div>\n"
+"    <div class=\"card\"><div class=\"card-title\">Memory</div><div class=\"card-val\" id=\"val-memory\">N/A</div></div>\n"
+"  </div>\n"
+"  <div class=\"section\">\n"
+"    <h2>Online Players</h2>\n"
+"    <div style=\"overflow-x:auto\">\n"
+"      <table>\n"
+"        <thead>\n"
+"          <tr><th>Name</th><th>Level</th><th>Vocation</th><th>Health</th><th>Mana</th><th>Position (X, Y, Z)</th></tr>\n"
+"        </thead>\n"
+"        <tbody id=\"player-table\">\n"
+"          <tr><td colspan=\"6\" style=\"text-align:center;color:#8b949e\">No players online</td></tr>\n"
+"        </tbody>\n"
+"      </table>\n"
+"    </div>\n"
+"  </div>\n"
+"  <div class=\"section\">\n"
+"    <h2>Admin Announcement</h2>\n"
+"    <p style=\"color:#8b949e;font-size:13px;margin-bottom:8px\">Broadcast a server-wide red warning text to all online players.</p>\n"
+"    <form id=\"broadcast-form\" method=\"POST\" action=\"/api/broadcast\">\n"
+"      <div class=\"form-row\">\n"
+"        <input type=\"text\" name=\"message\" id=\"broadcast-msg\" placeholder=\"Enter broadcast message...\" required maxlength=\"128\">\n"
+"        <button type=\"submit\">Broadcast</button>\n"
+"      </div>\n"
+"      <div class=\"toast toast-success\" id=\"broadcast-toast\"></div>\n"
+"    </form>\n"
+"  </div>\n"
+"  <div class=\"section\">\n"
+"    <h2>World Management</h2>\n"
+"    <p style=\"color:#8b949e;font-size:13px;margin-bottom:8px\">Save all active and offline player character files and house ownership data.</p>\n"
+"    <form id=\"save-form\" method=\"POST\" action=\"/api/save\">\n"
+"      <button type=\"submit\" class=\"btn-save\">Save All Characters &amp; Houses</button>\n"
+"      <div class=\"toast toast-success\" id=\"save-toast\"></div>\n"
+"    </form>\n"
+"  </div>\n"
+"</div>\n"
+"<script>\n"
+"function fmtUptime(s) {\n"
+"  var d=Math.floor(s/86400), h=Math.floor((s%86400)/3600), m=Math.floor((s%3600)/60), sec=s%60;\n"
+"  var res=\"\"; if (d>0) res+=d+\"d \"; if (h>0||d>0) res+=h+\"h \"; if (m>0||h>0||d>0) res+=m+\"m \"; res+=sec+\"s\";\n"
+"  return res;\n"
+"}\n"
+"function updateStatus() {\n"
+"  fetch('/api/status').then(function(r){return r.json();}).then(function(d){\n"
+"    document.getElementById('val-platform').textContent = d.platform || 'TibiaESP';\n"
+"    document.getElementById('val-uptime').textContent = fmtUptime(d.uptime_seconds || 0);\n"
+"    document.getElementById('val-players').textContent = (d.player_count || 0) + ' / ' + (d.max_players || 8);\n"
+"    document.getElementById('val-monsters').textContent = (d.monsters_active || 0) + ' / ' + (d.monsters_total || 200);\n"
+"    document.getElementById('val-houses').textContent = (d.houses_owned || 0) + ' owned / ' + (d.houses_total || 0);\n"
+"    if (d.free_heap > 0) {\n"
+"      document.getElementById('val-memory').textContent = Math.round(d.free_heap/1024) + ' KB Free';\n"
+"    } else {\n"
+"      document.getElementById('val-memory').textContent = 'Static / Bounded';\n"
+"    }\n"
+"    var tb = document.getElementById('player-table');\n"
+"    if (!d.players || d.players.length === 0) {\n"
+"      tb.innerHTML = '<tr><td colspan=\"6\" style=\"text-align:center;color:#8b949e\">No players online</td></tr>';\n"
+"    } else {\n"
+"      var h = '';\n"
+"      for (var i=0; i<d.players.length; i++) {\n"
+"        var p = d.players[i];\n"
+"        var hpPct = Math.round(p.health * 100 / Math.max(1, p.max_health));\n"
+"        var manaPct = Math.round(p.mana * 100 / Math.max(1, p.max_mana));\n"
+"        h += '<tr>';\n"
+"        h += '<td><strong>' + p.name + '</strong></td>';\n"
+"        h += '<td>' + p.level + '</td>';\n"
+"        h += '<td><span class=\"voc-badge\">' + p.vocation + '</span></td>';\n"
+"        h += '<td><div class=\"bar-wrap\"><div class=\"bar-hp\" style=\"width:'+hpPct+'%\"></div></div> ' + p.health + '/' + p.max_health + '</td>';\n"
+"        h += '<td><div class=\"bar-wrap\"><div class=\"bar-mana\" style=\"width:'+manaPct+'%\"></div></div> ' + p.mana + '/' + p.max_mana + '</td>';\n"
+"        h += '<td>(' + p.x + ', ' + p.y + ', ' + p.z + ')</td>';\n"
+"        h += '</tr>';\n"
+"      }\n"
+"      tb.innerHTML = h;\n"
+"    }\n"
+"  }).catch(function(e){ console.error(e); });\n"
+"}\n"
+"document.getElementById('broadcast-form').addEventListener('submit', function(e){\n"
+"  e.preventDefault();\n"
+"  var input = document.getElementById('broadcast-msg');\n"
+"  var msg = input.value.trim();\n"
+"  if (!msg) return;\n"
+"  fetch('/api/broadcast', {\n"
+"    method: 'POST',\n"
+"    headers: { 'Content-Type': 'application/json' },\n"
+"    body: JSON.stringify({ message: msg })\n"
+"  }).then(function(r){ return r.json(); }).then(function(d){\n"
+"    var t = document.getElementById('broadcast-toast');\n"
+"    t.textContent = 'Broadcast sent: \"' + msg + '\"';\n"
+"    t.style.display = 'block';\n"
+"    input.value = '';\n"
+"    setTimeout(function(){ t.style.display = 'none'; }, 4000);\n"
+"  });\n"
+"});\n"
+"document.getElementById('save-form').addEventListener('submit', function(e){\n"
+"  e.preventDefault();\n"
+"  fetch('/api/save', { method: 'POST' }).then(function(r){ return r.json(); }).then(function(d){\n"
+"    var t = document.getElementById('save-toast');\n"
+"    t.textContent = 'World and player characters saved successfully!';\n"
+"    t.style.display = 'block';\n"
+"    setTimeout(function(){ t.style.display = 'none'; }, 4000);\n"
+"  });\n"
+"});\n"
+"updateStatus();\n"
+"setInterval(updateStatus, 3000);\n"
+"</script>\n"
+"</body>\n"
+"</html>\n";
+
+struct StrBuf {
+    char* buf;
+    size_t cap;
+    size_t len;
+};
+
+static void strbuf_init(StrBuf* sb, char* buf, size_t cap)
+{
+    sb->buf = buf;
+    sb->cap = cap;
+    sb->len = 0;
+    if (cap > 0) {
+        sb->buf[0] = '\0';
+    }
+}
+
+static void strbuf_append(StrBuf* sb, const char* str)
+{
+    if (!sb || !str) return;
+    size_t slen = strlen(str);
+    if (sb->len + slen < sb->cap) {
+        memcpy(sb->buf + sb->len, str, slen);
+        sb->len += slen;
+        sb->buf[sb->len] = '\0';
+    }
+}
+
+static void strbuf_printf(StrBuf* sb, const char* fmt, ...)
+{
+    if (!sb) return;
+    if (sb->len >= sb->cap - 1) return;
+    va_list args;
+    va_start(args, fmt);
+    int written = vsnprintf(sb->buf + sb->len, sb->cap - sb->len, fmt, args);
+    va_end(args);
+    if (written > 0) {
+        sb->len += (size_t)written;
+        if (sb->len >= sb->cap) {
+            sb->len = sb->cap - 1;
+            sb->buf[sb->len] = '\0';
+        }
+    }
+}
+
+static const char* get_vocation_name(uint8_t voc)
+{
+    switch (voc) {
+        case 1: return "Knight";
+        case 2: return "Paladin";
+        case 3: return "Sorcerer";
+        case 4: return "Druid";
+        case 5: return "Elite Knight";
+        case 6: return "Royal Paladin";
+        case 7: return "Master Sorcerer";
+        case 8: return "Elder Druid";
+        default: return "None";
+    }
+}
+
+static void url_decode(char* dst, size_t dst_cap, const char* src, size_t src_len)
+{
+    size_t di = 0;
+    for (size_t si = 0; si < src_len && di + 1 < dst_cap; ++si) {
+        if (src[si] == '+') {
+            dst[di++] = ' ';
+        } else if (src[si] == '%' && si + 2 < src_len) {
+            char hex[3];
+            hex[0] = src[si + 1];
+            hex[1] = src[si + 2];
+            hex[2] = '\0';
+            char* endp = 0;
+            long val = strtol(hex, &endp, 16);
+            if (endp && *endp == '\0') {
+                dst[di++] = (char)val;
+                si += 2;
+            } else {
+                dst[di++] = src[si];
+            }
+        } else {
+            dst[di++] = src[si];
+        }
+    }
+    dst[di] = '\0';
+}
+
+static int extract_json_string(const char* body, const char* key, char* out_buf, size_t out_cap)
+{
+    if (!body || !key || !out_buf || out_cap == 0) return 0;
+    char pattern[64];
+    snprintf(pattern, sizeof(pattern), "\"%s\"", key);
+    const char* p = strstr(body, pattern);
+    if (!p) return 0;
+    p += strlen(pattern);
+    while (*p == ' ' || *p == '\t' || *p == ':') p++;
+    if (*p != '\"') return 0;
+    p++;
+    size_t i = 0;
+    while (*p && *p != '\"' && i + 1 < out_cap) {
+        if (*p == '\\' && *(p + 1)) {
+            p++;
+        }
+        out_buf[i++] = *p++;
+    }
+    out_buf[i] = '\0';
+    return 1;
+}
+
+static int extract_form_string(const char* body, const char* key, char* out_buf, size_t out_cap)
+{
+    if (!body || !key || !out_buf || out_cap == 0) return 0;
+    size_t klen = strlen(key);
+    const char* p = body;
+    while (p) {
+        if (strncmp(p, key, klen) == 0 && p[klen] == '=') {
+            p += klen + 1;
+            const char* end = strchr(p, '&');
+            size_t len = end ? (size_t)(end - p) : strlen(p);
+            url_decode(out_buf, out_cap, p, len);
+            return 1;
+        }
+        p = strchr(p, '&');
+        if (p) p++;
+    }
+    return 0;
+}
+
+static void http_client_close(HttpClient* client)
+{
+    if (!client->active) return;
+    net_close(client->sock);
+    client->sock = NET_INVALID_SOCK;
+    client->active = 0;
+    client->used = 0;
+}
+
+int http_server_init(HttpServer* srv, GameWorld* world, GameSession* sessions, int max_sessions, uint16_t port)
+{
+    memset(srv, 0, sizeof(*srv));
+    srv->world = world;
+    srv->sessions = sessions;
+    srv->max_sessions = max_sessions;
+    srv->start_time_ms = net_now_ms();
+    srv->port = port;
+
+    for (int i = 0; i < HTTP_SERVER_MAX_CLIENTS; ++i) {
+        srv->clients[i].sock = NET_INVALID_SOCK;
+        srv->clients[i].active = 0;
+    }
+
+    srv->listener = net_listen(port);
+    if (srv->listener == NET_INVALID_SOCK && port == 80) {
+        /* Fall back to port 8080 if 80 is occupied */
+        port = 8080;
+        srv->port = port;
+        srv->listener = net_listen(port);
+    }
+
+    if (srv->listener == NET_INVALID_SOCK) {
+        printf("[HTTP] Failed to bind HTTP server listener on port %u\n", (unsigned)port);
+        return 0;
+    }
+
+    printf("[HTTP] Web dashboard listening on http://0.0.0.0:%u/\n", (unsigned)srv->port);
+    return 1;
+}
+
+void http_server_shutdown(HttpServer* srv)
+{
+    for (int i = 0; i < HTTP_SERVER_MAX_CLIENTS; ++i) {
+        if (srv->clients[i].active) {
+            http_client_close(&srv->clients[i]);
+        }
+    }
+    if (srv->listener != NET_INVALID_SOCK) {
+        net_close(srv->listener);
+        srv->listener = NET_INVALID_SOCK;
+    }
+}
+
+net_sock http_server_listener(const HttpServer* srv)
+{
+    return srv ? srv->listener : NET_INVALID_SOCK;
+}
+
+void http_server_accept(HttpServer* srv)
+{
+    char peer_ip[32];
+    net_sock client_sock = net_accept(srv->listener, peer_ip, (int)sizeof(peer_ip));
+    if (client_sock == NET_INVALID_SOCK) {
+        return;
+    }
+
+    HttpClient* free_client = 0;
+    for (int i = 0; i < HTTP_SERVER_MAX_CLIENTS; ++i) {
+        if (!srv->clients[i].active) {
+            free_client = &srv->clients[i];
+            break;
+        }
+    }
+
+    if (!free_client) {
+        net_close(client_sock);
+        return;
+    }
+
+    free_client->sock = client_sock;
+    free_client->active = 1;
+    free_client->used = 0;
+    free_client->deadline_ms = net_now_ms() + 3000;
+    snprintf(free_client->peer_ip, sizeof(free_client->peer_ip), "%s", peer_ip);
+    free_client->buffer[0] = '\0';
+}
+
+static void handle_get_root(HttpClient* client)
+{
+    char header[256];
+    size_t html_len = sizeof(s_dashboard_html) - 1;
+    int hlen = snprintf(header, sizeof(header),
+                        "HTTP/1.1 200 OK\r\n"
+                        "Content-Type: text/html; charset=utf-8\r\n"
+                        "Content-Length: %u\r\n"
+                        "Connection: close\r\n\r\n",
+                        (unsigned)html_len);
+    if (hlen > 0) {
+        net_send_all(client->sock, (const uint8_t*)header, hlen, CLIENT_SEND_TIMEOUT_MS);
+    }
+    net_send_all(client->sock, (const uint8_t*)s_dashboard_html, (int)html_len, CLIENT_SEND_TIMEOUT_MS);
+}
+
+static void handle_get_status(HttpServer* srv, HttpClient* client)
+{
+    static char json_body[2048];
+
+    uint32_t now = net_now_ms();
+    uint32_t uptime_sec = (now - srv->start_time_ms) / 1000u;
+
+    int online_count = 0;
+    for (int i = 0; i < srv->max_sessions; ++i) {
+        GameSession* s = &srv->sessions[i];
+        if (s->active && s->logged_in && !s->dead) {
+            online_count++;
+        }
+    }
+
+    int monsters_active = 0;
+    if (srv->world) {
+        for (int i = 0; i < MAX_MONSTERS; ++i) {
+            if (srv->world->monsters[i].active) {
+                monsters_active++;
+            }
+        }
+    }
+
+    int houses_total = houses_count();
+    int houses_owned = 0;
+    for (int i = 0; i < houses_total; ++i) {
+        House* h = house_get_by_index(i);
+        if (h && h->owner[0] != '\0') {
+            houses_owned++;
+        }
+    }
+
+    uint32_t free_heap = 0;
+    uint32_t free_psram = 0;
+    const char* platform_name = "PC";
+#if defined(ARDUINO) || defined(ESP32)
+    free_heap = (uint32_t)ESP.getFreeHeap();
+    free_psram = (uint32_t)ESP.getFreePsram();
+    platform_name = "ESP32-S3";
+#endif
+
+    StrBuf jb;
+    strbuf_init(&jb, json_body, sizeof(json_body));
+    strbuf_printf(&jb,
+                  "{"
+                  "\"server\":\"TibiaESP\","
+                  "\"version\":\"7.72\","
+                  "\"platform\":\"%s\","
+                  "\"uptime_seconds\":%u,"
+                  "\"player_count\":%d,"
+                  "\"max_players\":%d,"
+                  "\"monsters_active\":%d,"
+                  "\"monsters_total\":%d,"
+                  "\"houses_total\":%d,"
+                  "\"houses_owned\":%d,"
+                  "\"free_heap\":%u,"
+                  "\"free_psram\":%u,"
+                  "\"players\":[",
+                  platform_name,
+                  uptime_sec,
+                  online_count,
+                  srv->max_sessions,
+                  monsters_active,
+                  MAX_MONSTERS,
+                  houses_total,
+                  houses_owned,
+                  free_heap,
+                  free_psram);
+
+    int added = 0;
+    for (int i = 0; i < srv->max_sessions; ++i) {
+        GameSession* s = &srv->sessions[i];
+        if (s->active && s->logged_in && !s->dead) {
+            if (added > 0) {
+                strbuf_append(&jb, ",");
+            }
+            strbuf_printf(&jb,
+                          "{\"name\":\"%s\","
+                          "\"level\":%u,"
+                          "\"vocation\":\"%s\","
+                          "\"health\":%u,"
+                          "\"max_health\":%u,"
+                          "\"mana\":%u,"
+                          "\"max_mana\":%u,"
+                          "\"x\":%u,"
+                          "\"y\":%u,"
+                          "\"z\":%u}",
+                          s->name,
+                          (unsigned)s->level,
+                          get_vocation_name(s->vocation),
+                          (unsigned)s->health,
+                          (unsigned)s->max_health,
+                          (unsigned)s->mana,
+                          (unsigned)s->max_mana,
+                          (unsigned)s->x,
+                          (unsigned)s->y,
+                          (unsigned)s->z);
+            added++;
+        }
+    }
+    strbuf_append(&jb, "]}");
+
+    char header[256];
+    int hlen = snprintf(header, sizeof(header),
+                        "HTTP/1.1 200 OK\r\n"
+                        "Content-Type: application/json; charset=utf-8\r\n"
+                        "Access-Control-Allow-Origin: *\r\n"
+                        "Content-Length: %u\r\n"
+                        "Connection: close\r\n\r\n",
+                        (unsigned)jb.len);
+    if (hlen > 0) {
+        net_send_all(client->sock, (const uint8_t*)header, hlen, CLIENT_SEND_TIMEOUT_MS);
+    }
+    net_send_all(client->sock, (const uint8_t*)jb.buf, (int)jb.len, CLIENT_SEND_TIMEOUT_MS);
+}
+
+static void handle_post_broadcast(HttpServer* srv, HttpClient* client, const char* body, int is_json_accept)
+{
+    char msg[160];
+    msg[0] = '\0';
+
+    if (!extract_json_string(body, "message", msg, sizeof(msg))) {
+        extract_form_string(body, "message", msg, sizeof(msg));
+    }
+
+    if (msg[0] != '\0') {
+        printf("[HTTP] Broadcast message: '%s'\n", msg);
+        /* Red center warning (0x12) and white console event (0x14) */
+        broadcast_server_message(srv->world, 0x12, msg);
+        broadcast_server_message(srv->world, 0x14, msg);
+    }
+
+    char resp[384];
+    StrBuf sb;
+    strbuf_init(&sb, resp, sizeof(resp));
+
+    if (is_json_accept) {
+        char jb[192];
+        snprintf(jb, sizeof(jb), "{\"status\":\"ok\",\"broadcast\":\"%s\"}", msg);
+        strbuf_printf(&sb,
+                      "HTTP/1.1 200 OK\r\n"
+                      "Content-Type: application/json; charset=utf-8\r\n"
+                      "Access-Control-Allow-Origin: *\r\n"
+                      "Content-Length: %u\r\n"
+                      "Connection: close\r\n\r\n%s",
+                      (unsigned)strlen(jb), jb);
+    } else {
+        strbuf_append(&sb,
+                      "HTTP/1.1 303 See Other\r\n"
+                      "Location: /\r\n"
+                      "Content-Length: 0\r\n"
+                      "Connection: close\r\n\r\n");
+    }
+
+    net_send_all(client->sock, (const uint8_t*)sb.buf, (int)sb.len, CLIENT_SEND_TIMEOUT_MS);
+}
+
+static void handle_post_save(HttpServer* srv, HttpClient* client, int is_json_accept)
+{
+    int saved_count = 0;
+    if (srv->world) {
+        saved_count = player_store_save_all(srv->world);
+    }
+    houses_save();
+    printf("[HTTP] Saved all players (%d saved) and houses to disk\n", saved_count);
+
+    char resp[256];
+    StrBuf sb;
+    strbuf_init(&sb, resp, sizeof(resp));
+
+    if (is_json_accept) {
+        char jb[128];
+        snprintf(jb, sizeof(jb), "{\"status\":\"ok\",\"saved_players\":%d,\"saved_houses\":true}", saved_count);
+        strbuf_printf(&sb,
+                      "HTTP/1.1 200 OK\r\n"
+                      "Content-Type: application/json; charset=utf-8\r\n"
+                      "Access-Control-Allow-Origin: *\r\n"
+                      "Content-Length: %u\r\n"
+                      "Connection: close\r\n\r\n%s",
+                      (unsigned)strlen(jb), jb);
+    } else {
+        strbuf_append(&sb,
+                      "HTTP/1.1 303 See Other\r\n"
+                      "Location: /\r\n"
+                      "Content-Length: 0\r\n"
+                      "Connection: close\r\n\r\n");
+    }
+
+    net_send_all(client->sock, (const uint8_t*)sb.buf, (int)sb.len, CLIENT_SEND_TIMEOUT_MS);
+}
+
+static void handle_not_found(HttpClient* client)
+{
+    const char* resp =
+        "HTTP/1.1 404 Not Found\r\n"
+        "Content-Type: text/plain\r\n"
+        "Content-Length: 13\r\n"
+        "Connection: close\r\n\r\n"
+        "404 Not Found";
+    net_send_all(client->sock, (const uint8_t*)resp, (int)strlen(resp), CLIENT_SEND_TIMEOUT_MS);
+}
+
+static void handle_no_content(HttpClient* client)
+{
+    const char* resp =
+        "HTTP/1.1 204 No Content\r\n"
+        "Content-Length: 0\r\n"
+        "Connection: close\r\n\r\n";
+    net_send_all(client->sock, (const uint8_t*)resp, (int)strlen(resp), CLIENT_SEND_TIMEOUT_MS);
+}
+
+void http_server_client_readable(HttpServer* srv, int client_idx)
+{
+    if (client_idx < 0 || client_idx >= HTTP_SERVER_MAX_CLIENTS) return;
+    HttpClient* client = &srv->clients[client_idx];
+    if (!client->active) return;
+
+    int capacity = (int)sizeof(client->buffer) - 1 - client->used;
+    if (capacity <= 0) {
+        http_client_close(client);
+        return;
+    }
+
+    int received = net_recv_some(client->sock, (uint8_t*)client->buffer + client->used, capacity);
+    if (received <= 0) {
+        http_client_close(client);
+        return;
+    }
+    client->used += received;
+    client->buffer[client->used] = '\0';
+
+    /* Check if header section is completely received */
+    const char* body = strstr(client->buffer, "\r\n\r\n");
+    if (!body) {
+        body = strstr(client->buffer, "\n\n");
+        if (body) {
+            body += 2;
+        }
+    } else {
+        body += 4;
+    }
+
+    if (!body) {
+        /* Incomplete request headers; wait for next read or timeout */
+        return;
+    }
+
+    /* Parse request method and path */
+    char method[16];
+    char path[128];
+    method[0] = '\0';
+    path[0] = '\0';
+    sscanf(client->buffer, "%15s %127s", method, path);
+
+    int is_json_accept = (strstr(client->buffer, "application/json") != 0);
+
+    if (strcmp(method, "GET") == 0) {
+        if (strcmp(path, "/") == 0 || strcmp(path, "/index.html") == 0) {
+            handle_get_root(client);
+        } else if (strcmp(path, "/api/status") == 0 || strcmp(path, "/status") == 0) {
+            handle_get_status(srv, client);
+        } else if (strcmp(path, "/favicon.ico") == 0) {
+            handle_no_content(client);
+        } else {
+            handle_not_found(client);
+        }
+    } else if (strcmp(method, "POST") == 0) {
+        if (strcmp(path, "/api/broadcast") == 0) {
+            handle_post_broadcast(srv, client, body, is_json_accept);
+        } else if (strcmp(path, "/api/save") == 0) {
+            handle_post_save(srv, client, is_json_accept);
+        } else {
+            handle_not_found(client);
+        }
+    } else {
+        handle_not_found(client);
+    }
+
+    http_client_close(client);
+}
+
+void http_server_tick(HttpServer* srv, uint32_t now_ms)
+{
+    for (int i = 0; i < HTTP_SERVER_MAX_CLIENTS; ++i) {
+        HttpClient* c = &srv->clients[i];
+        if (c->active && (int32_t)(now_ms - c->deadline_ms) >= 0) {
+            http_client_close(c);
+        }
+    }
+}
+
+int http_server_get_socks(const HttpServer* srv, net_sock* out_socks, int* out_client_indices, int max_socks)
+{
+    if (!srv) return 0;
+    int count = 0;
+    for (int i = 0; i < HTTP_SERVER_MAX_CLIENTS && count < max_socks; ++i) {
+        if (srv->clients[i].active && srv->clients[i].sock != NET_INVALID_SOCK) {
+            out_socks[count] = srv->clients[i].sock;
+            if (out_client_indices) {
+                out_client_indices[count] = i;
+            }
+            count++;
+        }
+    }
+    return count;
+}

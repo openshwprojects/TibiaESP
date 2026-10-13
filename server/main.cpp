@@ -21,6 +21,7 @@
 #include "world_map.h"
 #include "player_store.h"
 #include "houses.h"
+#include "http_server.h"
 #include "xtea.h"
 
 #include <stdio.h>
@@ -31,6 +32,7 @@
 static uint8_t g_login_out[MAX_LOGIN_PACKET_OUT];
 static GameSession g_sessions[MAX_GAME_SESSIONS];
 static GameWorld g_world;
+static HttpServer g_http_server;
 
 #define MAX_PENDING_LOGINS 4
 
@@ -310,6 +312,7 @@ int main(int argc, char** argv)
     printf("Login server on port %d, game server on port %d (all interfaces)\n", LOGIN_PORT, GAME_PORT);
     printf("Test accounts 1234-1237 use matching passwords (Test, Test2, Test3, Test4)\n");
     printf("Clients are sent to %s:%d for the game world\n", GAME_IP, GAME_PORT);
+    http_server_init(&g_http_server, &g_world, g_sessions, MAX_GAME_SESSIONS, HTTP_PORT);
     printf("Press Ctrl+C to stop.\n\n");
 
     for (int i = 0; i < MAX_PENDING_LOGINS; ++i) {
@@ -317,16 +320,28 @@ int main(int argc, char** argv)
     }
 
     for (;;) {
-        net_sock socks[2 + MAX_PENDING_LOGINS + MAX_GAME_SESSIONS];
-        PendingLogin* selected_logins[2 + MAX_PENDING_LOGINS + MAX_GAME_SESSIONS];
-        GameSession* selected_games[2 + MAX_PENDING_LOGINS + MAX_GAME_SESSIONS];
-        uint16_t generations[2 + MAX_PENDING_LOGINS + MAX_GAME_SESSIONS];
+        net_sock socks[3 + MAX_PENDING_LOGINS + MAX_GAME_SESSIONS + HTTP_SERVER_MAX_CLIENTS];
+        PendingLogin* selected_logins[3 + MAX_PENDING_LOGINS + MAX_GAME_SESSIONS + HTTP_SERVER_MAX_CLIENTS];
+        GameSession* selected_games[3 + MAX_PENDING_LOGINS + MAX_GAME_SESSIONS + HTTP_SERVER_MAX_CLIENTS];
+        int selected_http[3 + MAX_PENDING_LOGINS + MAX_GAME_SESSIONS + HTTP_SERVER_MAX_CLIENTS];
+        uint16_t generations[3 + MAX_PENDING_LOGINS + MAX_GAME_SESSIONS + HTTP_SERVER_MAX_CLIENTS];
         int count = 0;
-        socks[count++] = login_listener;
-        socks[count++] = game_listener;
-        selected_logins[0] = selected_logins[1] = 0;
-        selected_games[0] = selected_games[1] = 0;
-        generations[0] = generations[1] = 0;
+        socks[count] = login_listener;
+        selected_logins[count] = 0; selected_games[count] = 0; selected_http[count] = -1; generations[count] = 0;
+        count++;
+
+        socks[count] = game_listener;
+        selected_logins[count] = 0; selected_games[count] = 0; selected_http[count] = -1; generations[count] = 0;
+        count++;
+
+        net_sock http_l = http_server_listener(&g_http_server);
+        int http_l_idx = -1;
+        if (http_l != NET_INVALID_SOCK) {
+            http_l_idx = count;
+            socks[count] = http_l;
+            selected_logins[count] = 0; selected_games[count] = 0; selected_http[count] = -1; generations[count] = 0;
+            count++;
+        }
 
         int timeout_ms = 1000;
         uint32_t before_select = net_now_ms();
@@ -342,6 +357,7 @@ int main(int argc, char** argv)
             socks[count] = login->sock;
             selected_logins[count] = login;
             selected_games[count] = 0;
+            selected_http[count] = -1;
             generations[count] = 0;
             ++count;
             int login_timeout = (int32_t)(login->deadline_ms - before_select);
@@ -360,12 +376,28 @@ int main(int argc, char** argv)
             socks[count] = session->sock;
             selected_logins[count] = 0;
             selected_games[count] = session;
+            selected_http[count] = -1;
             generations[count] = session->generation;
             ++count;
             int session_timeout = game_session_timeout_ms(session, before_select);
             if (session_timeout < timeout_ms) {
                 timeout_ms = session_timeout;
             }
+        }
+        for (int i = 0; i < HTTP_SERVER_MAX_CLIENTS; ++i) {
+            HttpClient* hc = &g_http_server.clients[i];
+            if (!hc->active || hc->sock == NET_INVALID_SOCK) {
+                continue;
+            }
+            socks[count] = hc->sock;
+            selected_logins[count] = 0;
+            selected_games[count] = 0;
+            selected_http[count] = i;
+            generations[count] = 0;
+            ++count;
+            int hc_timeout = (int32_t)(hc->deadline_ms - before_select);
+            if (hc_timeout < 0) hc_timeout = 0;
+            if (hc_timeout < timeout_ms) timeout_ms = hc_timeout;
         }
 
         int ready = net_select(socks, count, timeout_ms);
@@ -416,13 +448,22 @@ int main(int argc, char** argv)
             }
         }
 
+        if (http_l_idx >= 0 && (ready & (1 << http_l_idx))) {
+            http_server_accept(&g_http_server);
+        }
+
         /* Use the pre-select socket/generation snapshot: handlers may close
          * another session while broadcasting. */
         for (int i = 2; i < count; ++i) {
+            if (i == http_l_idx) {
+                continue;
+            }
             if (!(ready & (1 << i))) {
                 continue;
             }
-            if (selected_logins[i] && selected_logins[i]->active &&
+            if (selected_http[i] >= 0) {
+                http_server_client_readable(&g_http_server, selected_http[i]);
+            } else if (selected_logins[i] && selected_logins[i]->active &&
                 selected_logins[i]->sock == socks[i]) {
                 pending_login_on_readable(selected_logins[i]);
             } else if (selected_games[i]) {
@@ -447,6 +488,7 @@ int main(int argc, char** argv)
         for (int i = 0; i < MAX_GAME_SESSIONS; ++i) {
             game_session_tick(&g_sessions[i], now);
         }
+        http_server_tick(&g_http_server, now);
     }
 
     for (int i = 0; i < MAX_GAME_SESSIONS; ++i) {
@@ -458,6 +500,7 @@ int main(int argc, char** argv)
     player_store_save_all(&g_world);
     net_close(login_listener);
     net_close(game_listener);
+    http_server_shutdown(&g_http_server);
     net_shutdown();
     return 1;
 }

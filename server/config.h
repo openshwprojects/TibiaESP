@@ -13,6 +13,7 @@
  * whatever the character list says; 7172 is the usual choice. */
 #define LOGIN_PORT              7171
 #define GAME_PORT               7172
+#define HTTP_PORT               80
 
 /* Address handed to the client in the character list. It must be reachable
  * from the machine running Tibia.exe. */

@@ -388,5 +388,6 @@ int  player_is_invisible(const GameSession* s);
 int  player_has_magic_shield(const GameSession* s);
 int  player_is_paralyzed(const GameSession* s);
 int  player_is_drunk(const GameSession* s);
+void broadcast_server_message(GameWorld* world, uint8_t type, const char* text);
 
 #endif /* TIBIAESP_GAME_SESSION_H */
