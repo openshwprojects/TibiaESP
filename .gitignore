@@ -15,3 +15,8 @@ __pycache__/
 # locally extracted CipSoft/RealOTS map data (about 180 MB)
 data/realots-map/
 data/rookgaard/
+
+# PlatformIO build directories
+.pio/
+esp32/.pio/
+esp32/data/origmap/
