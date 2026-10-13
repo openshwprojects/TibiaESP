@@ -226,6 +226,8 @@ static void apply_player_damage_from(GameSession* victim, GameSession* attacker,
                                      uint32_t damage, uint32_t now);
 static void broadcast_magic_effect(GameSession* source, int x, int y, int z,
                                    uint8_t effect);
+static void broadcast_magic_effect_world(GameWorld* world, int x, int y, int z,
+                                         uint8_t effect);
 static int transform_world_item(GameWorld* world, int x, int y, int z,
                                 uint8_t item_index, uint16_t from_id,
                                 uint16_t to_id, uint32_t now);
@@ -2678,6 +2680,7 @@ static void add_magic_effect(NetMsgWriter* w, int x, int y, int z, uint8_t effec
 static void broadcast_magic_effect(GameSession* source, int x, int y, int z,
                                    uint8_t effect)
 {
+    if (!source || !source->world) return;
     for (int pass = 0; pass < 2; ++pass) {
         for (int i = 0; i < source->world->session_count; ++i) {
             GameSession* viewer = &source->world->sessions[i];
@@ -2685,6 +2688,22 @@ static void broadcast_magic_effect(GameSession* source, int x, int y, int z,
                 !position_visible(viewer, x, y, z)) {
                 continue;
             }
+            NetMsgWriter w;
+            out_begin(&w);
+            add_magic_effect(&w, x, y, z, effect);
+            out_send(viewer, &w);
+        }
+    }
+}
+
+static void broadcast_magic_effect_world(GameWorld* world, int x, int y, int z,
+                                         uint8_t effect)
+{
+    if (!world) return;
+    for (int i = 0; i < world->session_count; ++i) {
+        GameSession* viewer = &world->sessions[i];
+        if (!viewer->active || !viewer->logged_in) continue;
+        if (position_visible(viewer, x, y, z)) {
             NetMsgWriter w;
             out_begin(&w);
             add_magic_effect(&w, x, y, z, effect);
@@ -3019,6 +3038,7 @@ static void initialize_monster_at(GameWorld* world, uint8_t slot,
     monster->dir = DIR_SOUTH;
     monster->target_slot = 0xFF;
     monster->master_slot = 0xFF;
+    monster->master_monster_slot = 0xFF;
     monster->summon_target_id = 0;
     monster->home_index = home_index;
     monster->id = world->next_monster_id++;
@@ -3318,14 +3338,14 @@ static int teleport_monster(GameWorld* world, int slot, int nx, int ny, int nz)
             }
         }
     }
-    broadcast_magic_effect(0, ox, oy, oz, EFFECT_PUFF);
+    broadcast_magic_effect_world(world, ox, oy, oz, EFFECT_PUFF);
     broadcast_tile_refresh(world, ox, oy, oz, 0);
 
     monster->x = (uint16_t)nx;
     monster->y = (uint16_t)ny;
     monster->z = (uint8_t)nz;
 
-    broadcast_magic_effect(0, nx, ny, nz, EFFECT_PUFF);
+    broadcast_magic_effect_world(world, nx, ny, nz, EFFECT_PUFF);
     broadcast_tile_refresh(world, nx, ny, nz, 0);
     return 1;
 }
@@ -3358,14 +3378,14 @@ static int teleport_npc(GameWorld* world, int slot, int nx, int ny, int nz)
             }
         }
     }
-    broadcast_magic_effect(0, ox, oy, oz, EFFECT_PUFF);
+    broadcast_magic_effect_world(world, ox, oy, oz, EFFECT_PUFF);
     broadcast_tile_refresh(world, ox, oy, oz, 0);
 
     npc->x = (uint16_t)nx;
     npc->y = (uint16_t)ny;
     npc->z = (uint8_t)nz;
 
-    broadcast_magic_effect(0, nx, ny, nz, EFFECT_PUFF);
+    broadcast_magic_effect_world(world, nx, ny, nz, EFFECT_PUFF);
     broadcast_tile_refresh(world, nx, ny, nz, 0);
     return 1;
 }
@@ -4156,11 +4176,32 @@ static int handle_slash_command(GameSession* s, const char* text)
     }
     if (strncmp(text, "/mhp", 4) == 0 && (text[4] == 0 || text[4] == ' ' || text[4] == '\t')) {
         unsigned h = 10;
-        if (sscanf(text + 4, "%u", &h) == 1) {
-            for (int i = 0; i < MAX_MONSTERS; ++i) {
-                if (s->world->monsters[i].active && s->world->monsters[i].z == s->z) {
-                    s->world->monsters[i].health = h;
-                    broadcast_monster_health(s->world, &s->world->monsters[i]);
+        unsigned target_id = 0;
+        int parsed = sscanf(text + 4, "%u %u", &h, &target_id);
+        if (parsed >= 1) {
+            uint32_t now = net_now_ms();
+            if (target_id == 0 && s->attack_target_id != 0) {
+                target_id = s->attack_target_id;
+            }
+            if (target_id != 0) {
+                int slot = -1;
+                Monster* m = monster_by_id(s->world, target_id, &slot);
+                if (m && m->active) {
+                    m->health = h;
+                    broadcast_monster_health(s->world, m);
+                    if (h == 0) {
+                        remove_dead_monster(s->world, slot, s, now);
+                    }
+                }
+            } else {
+                for (int i = 0; i < MAX_MONSTERS; ++i) {
+                    if (s->world->monsters[i].active && s->world->monsters[i].z == s->z) {
+                        s->world->monsters[i].health = h;
+                        broadcast_monster_health(s->world, &s->world->monsters[i]);
+                        if (h == 0) {
+                            remove_dead_monster(s->world, i, s, now);
+                        }
+                    }
                 }
             }
             send_text(s, MESSAGE_EVENT_DEFAULT, "Set monster health.");
@@ -6634,6 +6675,15 @@ static void apply_combat_damage_at(GameSession* attacker, int x, int y, int z,
         victim_m->damage_by_slot[attacker->slot] =
             dealt > 0xFFFFFFFFu - recorded ? 0xFFFFFFFFu : recorded + dealt;
         victim_m->next_ai_ms = now;
+        if (victim_m->target_slot == 0xFF) {
+            victim_m->target_slot = attacker->slot;
+        } else if (victim_m->target_slot != attacker->slot) {
+            const MonsterDefinition* vm_def = victim_m->definition ? victim_m->definition : monster_catalog_fallback();
+            if (vm_def && vm_def->strategy[2] > 0 &&
+                victim_m->damage_by_slot[attacker->slot] > victim_m->damage_by_slot[victim_m->target_slot]) {
+                victim_m->target_slot = attacker->slot;
+            }
+        }
         victim_m->health -= dealt;
         broadcast_monster_health(attacker->world, victim_m);
         broadcast_animated_damage(attacker->world, victim_m->x, victim_m->y, victim_m->z, dealt);
@@ -6836,7 +6886,10 @@ static void handle_use_item_ex(GameSession* s, NetMsgReader* r, uint32_t now)
                 send_icons(target_player);
                 register_pvp_combat(s, target_player, now);
             } else if (target_monster) {
-                target_monster->paralyze_until_ms = now + 20000u;
+                const MonsterDefinition* tm_type = target_monster->definition ? target_monster->definition : monster_catalog_fallback();
+                if (!tm_type || !tm_type->immune_paralyze) {
+                    target_monster->paralyze_until_ms = now + 20000u;
+                }
             }
         }
         /* 8. Intense Healing (IH - 3152) */
@@ -9051,6 +9104,9 @@ static void remove_dead_monster(GameWorld* world, int slot,
         }
     }
     memset(monster, 0, sizeof(*monster));
+    monster->master_slot = 0xFF;
+    monster->master_monster_slot = 0xFF;
+    monster->target_slot = 0xFF;
     if (home_index < world->monster_home_count) {
         MonsterHomeRuntime* runtime = &world->monster_homes[home_index];
         if (runtime->active_monsters > 0) {
@@ -9079,6 +9135,10 @@ static void remove_dead_monster(GameWorld* world, int slot,
         Monster* other = &world->monsters[i];
         if (other->active && other->summon_target_id == id) {
             other->summon_target_id = 0;
+        }
+        if (other->active && other->master_monster_slot == (uint8_t)slot) {
+            broadcast_magic_effect_world(world, other->x, other->y, other->z, EFFECT_PUFF);
+            remove_dead_monster(world, i, 0, now);
         }
     }
     if (killer && killer->active && killer->logged_in) {
@@ -9242,6 +9302,13 @@ static void player_attack_target(GameSession* attacker, uint32_t now)
                 damage > 0xFFFFFFFFu - recorded
                 ? 0xFFFFFFFFu : recorded + damage;
             monster->next_ai_ms = now;
+            if (monster->target_slot == 0xFF) {
+                monster->target_slot = attacker->slot;
+            } else if (monster->target_slot != attacker->slot && type->strategy[2] > 0) {
+                if (monster->damage_by_slot[attacker->slot] > monster->damage_by_slot[monster->target_slot]) {
+                    monster->target_slot = attacker->slot;
+                }
+            }
             monster->health -= damage;
             broadcast_monster_health(attacker->world, monster);
             broadcast_animated_damage(attacker->world, monster->x, monster->y,
@@ -9856,7 +9923,7 @@ static void process_monster_conditions(GameWorld* world, int slot, uint32_t now)
     if (m->burn_ticks > 0 && (int32_t)(now - m->next_burn_ms) >= 0) {
         m->burn_ticks--;
         m->next_burn_ms = now + 3000;
-        broadcast_magic_effect(0, m->x, m->y, m->z, EFFECT_FIRE_AREA);
+        broadcast_magic_effect_world(world, m->x, m->y, m->z, EFFECT_FIRE_AREA);
         uint32_t dmg = m->burn_damage < m->health ? m->burn_damage : m->health;
         m->health -= dmg;
         broadcast_monster_health(world, m);
@@ -9870,7 +9937,7 @@ static void process_monster_conditions(GameWorld* world, int slot, uint32_t now)
     if (m->poison_ticks > 0 && (int32_t)(now - m->next_poison_ms) >= 0) {
         m->poison_ticks--;
         m->next_poison_ms = now + 4000;
-        broadcast_magic_effect(0, m->x, m->y, m->z, 14);
+        broadcast_magic_effect_world(world, m->x, m->y, m->z, 14);
         uint32_t dmg = m->poison_damage < m->health ? m->poison_damage : m->health;
         m->health -= dmg;
         if (m->poison_ticks % 2 == 0 && m->poison_damage > 1) {
@@ -9887,7 +9954,7 @@ static void process_monster_conditions(GameWorld* world, int slot, uint32_t now)
     if (m->energy_ticks > 0 && (int32_t)(now - m->next_energy_ms) >= 0) {
         m->energy_ticks--;
         m->next_energy_ms = now + 2500;
-        broadcast_magic_effect(0, m->x, m->y, m->z, 11);
+        broadcast_magic_effect_world(world, m->x, m->y, m->z, 11);
         uint32_t dmg = m->energy_damage < m->health ? m->energy_damage : m->health;
         m->health -= dmg;
         broadcast_monster_health(world, m);
@@ -10231,8 +10298,12 @@ static int monster_can_target_player(const Monster* monster,
         player->dead || monster->z != player->z) {
         return 0;
     }
+    const MonsterDefinition* type = monster && monster->definition
+        ? monster->definition : monster_catalog_fallback();
     if (player_is_invisible(player)) {
-        return 0;
+        if (!type || !type->see_invisible) {
+            return 0;
+        }
     }
     int dx = monster->x > player->x
         ? monster->x - player->x : player->x - monster->x;
@@ -10300,6 +10371,12 @@ static uint8_t acquire_monster_target(GameWorld* world,
             value = player->health;
         } else if (strategy == 2) {
             value = monster->damage_by_slot[i];
+            if (value == 0 && best_value == 0) {
+                if (best == 0xFF || (uint32_t)(dx + dy) < (uint32_t)(abs((int)monster->x - (int)world->sessions[best].x) + abs((int)monster->y - (int)world->sessions[best].y))) {
+                    best = (uint8_t)i;
+                }
+                continue;
+            }
         } else if (strategy == 3) {
             ++candidates;
             if (world_random(world) % candidates == 0) {
@@ -10358,7 +10435,8 @@ static void move_monster_towards(GameWorld* world, int slot,
     }
     int keep_away = fleeing || (is_distance_fighter && current_distance <= 1);
     int selected = -1;
-    int selected_distance = keep_away ? current_distance : 0x7FFFFFFF;
+    int current_metric = current_x * current_x + current_y * current_y;
+    int selected_metric = keep_away ? current_metric : 0x7FFFFFFF;
     for (int i = 0; i < 4; ++i) {
         int nx = monster->x + candidates[i][0];
         int ny = monster->y + candidates[i][1];
@@ -10382,15 +10460,15 @@ static void move_monster_towards(GameWorld* world, int slot,
         }
         int distance_x = nx > target_x ? nx - target_x : target_x - nx;
         int distance_y = ny > target_y ? ny - target_y : target_y - ny;
-        int distance = distance_x > distance_y ? distance_x : distance_y;
-        if ((!keep_away && distance < selected_distance) ||
-            (keep_away && distance > selected_distance)) {
+        int metric = distance_x * distance_x + distance_y * distance_y;
+        if ((!keep_away && metric < selected_metric) ||
+            (keep_away && metric > selected_metric)) {
             selected = i;
-            selected_distance = distance;
+            selected_metric = metric;
         }
     }
     if (selected < 0 ||
-        (!keep_away && selected_distance >= current_distance)) {
+        (!keep_away && selected_metric >= current_metric)) {
         return;
     }
 
@@ -10430,24 +10508,31 @@ static void move_monster_towards(GameWorld* world, int slot,
             }
             uint16_t tid = m_dest.items[i].id;
             if ((tid >= 2118 && tid <= 2120) || (tid >= 1487 && tid <= 1495)) {
-                monster->burn_ticks = 5;
-                monster->burn_damage = 10;
-                monster->next_burn_ms = now + 3000;
+                if (!type->immune_fire) {
+                    monster->burn_ticks = 5;
+                    monster->burn_damage = 10;
+                    monster->next_burn_ms = now + 3000;
+                }
             } else if ((tid >= 2123 && tid <= 2125) || (tid >= 1496 && tid <= 1504)) {
-                monster->poison_ticks = 8;
-                monster->poison_damage = 5;
-                monster->next_poison_ms = now + 4000;
+                if (!type->immune_poison) {
+                    monster->poison_ticks = 8;
+                    monster->poison_damage = 5;
+                    monster->next_poison_ms = now + 4000;
+                }
             } else if (tid == 2127 || (tid >= 1505 && tid <= 1510)) {
-                monster->energy_ticks = 4;
-                monster->energy_damage = 25;
-                monster->next_energy_ms = now + 2500;
+                if (!type->immune_energy) {
+                    monster->energy_ticks = 4;
+                    monster->energy_damage = 25;
+                    monster->next_energy_ms = now + 2500;
+                }
             }
         }
     }
 
     for (int fi = 0; fi < world->floor_count; ++fi) {
         if (floor_item_at(&world->floor_items[fi], nx, ny, oz)) {
-            if (world->floor_items[fi].item.type == 3482) {
+            uint16_t fid = world->floor_items[fi].item.type;
+            if (fid == 3482) {
                 world->floor_items[fi].item.type = 3481;
                 broadcast_tile_refresh(world, nx, ny, oz, 0);
                 broadcast_animated_damage(world, nx, ny, oz, 30);
@@ -10457,6 +10542,24 @@ static void move_monster_towards(GameWorld* world, int slot,
                 }
                 monster->health = (uint16_t)(monster->health - 30);
                 break;
+            } else if ((fid >= 2118 && fid <= 2120) || (fid >= 1487 && fid <= 1495)) {
+                if (!type->immune_fire) {
+                    monster->burn_ticks = 5;
+                    monster->burn_damage = 10;
+                    monster->next_burn_ms = now + 3000;
+                }
+            } else if ((fid >= 2123 && fid <= 2125) || (fid >= 1496 && fid <= 1504)) {
+                if (!type->immune_poison) {
+                    monster->poison_ticks = 8;
+                    monster->poison_damage = 5;
+                    monster->next_poison_ms = now + 4000;
+                }
+            } else if (fid == 2127 || (fid >= 1505 && fid <= 1510)) {
+                if (!type->immune_energy) {
+                    monster->energy_ticks = 4;
+                    monster->energy_damage = 25;
+                    monster->next_energy_ms = now + 2500;
+                }
             }
         }
     }
@@ -10512,7 +10615,7 @@ static void monster_attack_monster(GameWorld* world, int attacker_slot,
         if (attacker->master_slot < world->session_count) {
             victim->damage_by_slot[attacker->master_slot] += result.damage;
         }
-        broadcast_magic_effect(0, victim->x, victim->y, victim->z, EFFECT_BLOOD);
+        broadcast_magic_effect_world(world, victim->x, victim->y, victim->z, EFFECT_BLOOD);
         broadcast_animated_damage(world, victim->x, victim->y, victim->z, result.damage);
         if (result.damage >= victim->health) {
             GameSession* killer = (attacker->master_slot < world->session_count)
@@ -10524,12 +10627,114 @@ static void monster_attack_monster(GameWorld* world, int attacker_slot,
             broadcast_monster_health(world, victim);
         }
     } else {
-        broadcast_magic_effect(0, victim->x, victim->y, victim->z, EFFECT_PUFF);
+        broadcast_magic_effect_world(world, victim->x, victim->y, victim->z, EFFECT_PUFF);
     }
 }
 
-static void monster_attack_player(GameWorld* world, Monster* monster,
-                                  GameSession* victim, uint32_t now)
+static int has_clear_line_of_sight(const GameWorld* world, int x0, int y0, int x1, int y1, int z)
+{
+    if (x0 == x1 && y0 == y1) return 1;
+    int dx = abs(x1 - x0);
+    int dy = abs(y1 - y0);
+    int sx = (x0 < x1) ? 1 : -1;
+    int sy = (y0 < y1) ? 1 : -1;
+    int err = dx - dy;
+
+    int cur_x = x0;
+    int cur_y = y0;
+
+    while (cur_x != x1 || cur_y != y1) {
+        int e2 = 2 * err;
+        if (e2 > -dy) {
+            err -= dy;
+            cur_x += sx;
+        }
+        if (e2 < dx) {
+            err += dx;
+            cur_y += sy;
+        }
+        if (cur_x == x1 && cur_y == y1) {
+            break;
+        }
+        if (!tile_is_walkable(world, cur_x, cur_y, z)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static void apply_monster_spell_damage_at(GameWorld* world, Monster* caster,
+                                         int x, int y, int z,
+                                         uint32_t damage, uint16_t damage_type,
+                                         uint32_t now)
+{
+    if (!world || damage == 0) return;
+    if (tile_is_protection_zone(world, x, y, z)) return;
+
+    GameSession* victim_p = find_player_at(world, x, y, z);
+    if (victim_p && victim_p->active && victim_p->logged_in && !victim_p->dead) {
+        uint32_t final_dmg = damage;
+        if (damage_type == 1) {
+            InventoryCombatStats def_stats = inventory_combat_stats(&victim_p->inventory);
+            if (def_stats.armor > 0 && final_dmg > 0) {
+                uint32_t arm_red = (def_stats.armor / 2u) + (world_random(world) % (def_stats.armor / 2u + 1u));
+                final_dmg = (final_dmg > arm_red) ? (final_dmg - arm_red) : 0u;
+            }
+        }
+        if (final_dmg > 0) {
+            apply_player_damage(victim_p, final_dmg, now);
+        } else {
+            broadcast_magic_effect(victim_p, victim_p->x, victim_p->y, victim_p->z, EFFECT_PUFF);
+        }
+        return;
+    }
+    int mslot = -1;
+    Monster* victim_m = find_monster_at(world, x, y, z, &mslot);
+    if (victim_m && victim_m != caster && victim_m->active) {
+        if (victim_m->master_slot < world->session_count) {
+            uint32_t dealt = damage < victim_m->health ? damage : victim_m->health;
+            victim_m->health -= dealt;
+            broadcast_monster_health(world, victim_m);
+            broadcast_animated_damage(world, victim_m->x, victim_m->y, victim_m->z, dealt);
+            if (victim_m->health == 0) {
+                remove_dead_monster(world, mslot, 0, now);
+            }
+        }
+    }
+}
+
+static void spawn_magic_field(GameWorld* world, int x, int y, int z, uint16_t field_id)
+{
+    if (tile_is_protection_zone(world, x, y, z) || !tile_is_walkable(world, x, y, z)) {
+        return;
+    }
+    for (int fi = 0; fi < world->floor_count; ++fi) {
+        if (floor_item_at(&world->floor_items[fi], x, y, z)) {
+            uint16_t tid = world->floor_items[fi].item.type;
+            if ((tid >= 1487 && tid <= 1510) || (tid >= 2118 && tid <= 2127)) {
+                world->floor_items[fi].item.type = field_id;
+                world->floor_items[fi].item.subtype = 0;
+                broadcast_tile_refresh(world, x, y, z, 0);
+                return;
+            }
+        }
+    }
+    if (world->floor_count < FLOOR_ITEM_CAPACITY) {
+        FloorItem* fi = &world->floor_items[world->floor_count++];
+        fi->x = (uint16_t)x;
+        fi->y = (uint16_t)y;
+        fi->z = (uint8_t)z;
+        fi->item.type = field_id;
+        fi->item.subtype = 0;
+        fi->item.container = INVENTORY_NO_CONTAINER;
+        fi->item.expires_at_ms = 0;
+        fi->item.action_id = 0;
+        broadcast_tile_refresh(world, x, y, z, 0);
+    }
+}
+
+static void monster_act(GameWorld* world, Monster* monster,
+                        GameSession* victim, uint32_t now, int fleeing)
 {
     if ((int32_t)(now - monster->next_attack_ms) < 0) {
         return;
@@ -10538,18 +10743,12 @@ static void monster_attack_player(GameWorld* world, Monster* monster,
         ? monster->definition : monster_catalog_fallback();
     int slot = (int)(monster - world->monsters);
 
-    int cur_dx = monster->x > victim->x ? monster->x - victim->x : victim->x - monster->x;
-    int cur_dy = monster->y > victim->y ? monster->y - victim->y : victim->y - monster->y;
-    int dist = cur_dx > cur_dy ? cur_dx : cur_dy;
-    int adjacent = positions_adjacent(monster->x, monster->y, monster->z,
-                                      victim->x, victim->y, victim->z);
-
-    /* 1. Self-healing (Actor spells) if monster is injured */
+    /* 1. Self-healing (Actor spells) if monster is injured - works even while fleeing */
     if (monster->health < (uint32_t)type->hit_points) {
         for (int s = 0; s < type->spell_count; ++s) {
             const MonsterSpellDefinition* spell = &type->spells[s];
             if (spell->target_type == MONSTER_SPELL_TARGET_ACTOR && spell->is_healing) {
-                if (world_random(world) % 100u < spell->chance) {
+                if ((world_random(world) % (spell->chance > 0 ? spell->chance : 1u)) == 0) {
                     uint32_t heal = spell->min_value;
                     if (spell->max_value > spell->min_value) {
                         heal += world_random(world) % (spell->max_value - spell->min_value + 1u);
@@ -10559,7 +10758,7 @@ static void monster_attack_player(GameWorld* world, Monster* monster,
                         monster->health = (uint32_t)type->hit_points;
                     }
                     if (spell->effect != 0) {
-                        broadcast_magic_effect(0, monster->x, monster->y, monster->z, spell->effect);
+                        broadcast_magic_effect_world(world, monster->x, monster->y, monster->z, spell->effect);
                     }
                     broadcast_monster_health(world, monster);
                     monster->next_attack_ms = now + COMBAT_INTERVAL_MS;
@@ -10569,91 +10768,188 @@ static void monster_attack_player(GameWorld* world, Monster* monster,
         }
     }
 
-    /* 2. Offensive spells and ranged attacks (Victim, Destination, Angle) */
+    /* 2. Monster Summons (Origin -> Summon) */
+    if (!fleeing && victim) {
+        for (int s = 0; s < type->spell_count; ++s) {
+            const MonsterSpellDefinition* spell = &type->spells[s];
+            if (spell->target_type == MONSTER_SPELL_TARGET_ORIGIN && spell->is_summon) {
+                uint8_t current_count = 0;
+                for (int sm = 0; sm < MAX_MONSTERS; ++sm) {
+                    if (world->monsters[sm].active &&
+                        world->monsters[sm].master_monster_slot == (uint8_t)slot &&
+                        world->monsters[sm].definition &&
+                        world->monsters[sm].definition->race_number == spell->summon_race) {
+                        current_count++;
+                    }
+                }
+                if (current_count < spell->summon_max && ((world_random(world) % (spell->chance > 0 ? spell->chance : 1u)) == 0)) {
+                    int free_slot = -1;
+                    for (int sm = 0; sm < MAX_MONSTERS; ++sm) {
+                        if (!world->monsters[sm].active) {
+                            free_slot = sm;
+                            break;
+                        }
+                    }
+                    if (free_slot >= 0) {
+                        uint16_t sx = monster->x;
+                        uint16_t sy = monster->y;
+                        if (find_adjacent_walkable(world, monster->x, monster->y, monster->z, &sx, &sy)) {
+                            const MonsterDefinition* sdef = monster_catalog_find_race(spell->summon_race);
+                            if (!sdef) sdef = monster_catalog_fallback();
+                            initialize_monster_at(world, (uint8_t)free_slot, sdef, sx, sy, monster->z, MONSTER_HOME_NONE, now);
+                            world->monsters[free_slot].master_slot = 0xFF;
+                            world->monsters[free_slot].master_monster_slot = (uint8_t)slot;
+                            world->monsters[free_slot].target_slot = monster->target_slot;
+                            broadcast_magic_effect_world(world, sx, sy, monster->z, spell->effect ? spell->effect : 13);
+                            monster->next_attack_ms = now + COMBAT_INTERVAL_MS;
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /* Fleeing creatures do not perform offensive attacks */
+    if (fleeing || !victim) {
+        return;
+    }
+
+    int cur_dx = monster->x > victim->x ? monster->x - victim->x : victim->x - monster->x;
+    int cur_dy = monster->y > victim->y ? monster->y - victim->y : victim->y - monster->y;
+    int dist = cur_dx > cur_dy ? cur_dx : cur_dy;
+    int adjacent = positions_adjacent(monster->x, monster->y, monster->z,
+                                      victim->x, victim->y, victim->z);
+
+    /* 3. Offensive spells and ranged attacks (Victim, Destination, Angle, Origin) */
     for (int s = 0; s < type->spell_count; ++s) {
         const MonsterSpellDefinition* spell = &type->spells[s];
         if (spell->target_type == MONSTER_SPELL_TARGET_VICTIM) {
-            if (dist <= spell->range && dist > 0) {
-                int should_shoot = (type->distance_fighting && dist > 1) || (world_random(world) % 100u < spell->chance);
+            if (dist <= spell->range && dist > 0 &&
+                has_clear_line_of_sight(world, monster->x, monster->y, victim->x, victim->y, monster->z)) {
+                int should_shoot = (type->distance_fighting && dist > 1) || ((world_random(world) % (spell->chance > 0 ? spell->chance : 1u)) == 0);
                 if (should_shoot) {
                     turn_monster_toward(world, slot, victim);
                     monster->next_attack_ms = now + COMBAT_INTERVAL_MS;
                     if (spell->missile != 0) {
                         broadcast_distance_shoot_world(world, monster->x, monster->y, monster->z,
-                                                       victim->x, victim->y, victim->z, spell->missile);
+                                                        victim->x, victim->y, victim->z, spell->missile);
                     }
                     if (spell->effect != 0) {
-                        broadcast_magic_effect(0, victim->x, victim->y, victim->z, spell->effect);
+                        broadcast_magic_effect_world(world, victim->x, victim->y, victim->z, spell->effect);
                     }
                     uint32_t dmg = spell->min_value;
                     if (spell->max_value > spell->min_value) {
                         dmg += world_random(world) % (spell->max_value - spell->min_value + 1u);
                     }
-                    if (spell->damage_type == 1) {
-                        InventoryCombatStats def_stats = inventory_combat_stats(&victim->inventory);
-                        if (def_stats.armor > 0 && dmg > 0) {
-                            uint32_t arm_red = (def_stats.armor / 2u) + (world_random(world) % (def_stats.armor / 2u + 1u));
-                            dmg = (dmg > arm_red) ? (dmg - arm_red) : 0u;
-                        }
-                    }
-                    if (dmg > 0) {
-                        apply_player_damage(victim, dmg, now);
-                    } else {
-                        broadcast_magic_effect(victim, victim->x, victim->y, victim->z, EFFECT_PUFF);
-                    }
+                    apply_monster_spell_damage_at(world, monster, victim->x, victim->y, victim->z, dmg, spell->damage_type, now);
                     return;
                 }
             }
         } else if (spell->target_type == MONSTER_SPELL_TARGET_DESTINATION) {
-            if (dist <= spell->range && dist > 0) {
-                if (world_random(world) % 100u < spell->chance) {
+            if (dist <= spell->range && dist > 0 &&
+                has_clear_line_of_sight(world, monster->x, monster->y, victim->x, victim->y, monster->z)) {
+                if ((world_random(world) % (spell->chance > 0 ? spell->chance : 1u)) == 0) {
                     turn_monster_toward(world, slot, victim);
                     monster->next_attack_ms = now + COMBAT_INTERVAL_MS;
                     if (spell->missile != 0) {
                         broadcast_distance_shoot_world(world, monster->x, monster->y, monster->z,
-                                                       victim->x, victim->y, victim->z, spell->missile);
+                                                        victim->x, victim->y, victim->z, spell->missile);
                     }
                     if (spell->effect != 0) {
-                        broadcast_magic_effect(0, victim->x, victim->y, victim->z, spell->effect);
+                        broadcast_magic_effect_world(world, victim->x, victim->y, victim->z, spell->effect);
                     }
-                    uint32_t dmg = spell->min_value;
-                    if (spell->max_value > spell->min_value) {
-                        dmg += world_random(world) % (spell->max_value - spell->min_value + 1u);
+                    if (spell->is_field) {
+                        uint16_t fid = (spell->field_type == 1) ? 1487 : ((spell->field_type == 2) ? 1496 : 1505);
+                        spawn_magic_field(world, victim->x, victim->y, victim->z, fid);
                     }
-                    if (dmg > 0) {
-                        apply_player_damage(victim, dmg, now);
+                    if (spell->max_value > 0) {
+                        uint32_t dmg = spell->min_value;
+                        if (spell->max_value > spell->min_value) {
+                            dmg += world_random(world) % (spell->max_value - spell->min_value + 1u);
+                        }
+                        if (spell->radius > 0) {
+                            for (int dy = -1; dy <= 1; ++dy) {
+                                for (int dx = -1; dx <= 1; ++dx) {
+                                    int tx = victim->x + dx;
+                                    int ty = victim->y + dy;
+                                    if (tile_is_walkable(world, tx, ty, monster->z)) {
+                                        apply_monster_spell_damage_at(world, monster, tx, ty, monster->z, dmg, spell->damage_type, now);
+                                    }
+                                }
+                            }
+                        } else {
+                            apply_monster_spell_damage_at(world, monster, victim->x, victim->y, victim->z, dmg, spell->damage_type, now);
+                        }
                     }
                     return;
                 }
             }
         } else if (spell->target_type == MONSTER_SPELL_TARGET_ANGLE) {
             if (dist <= spell->range && dist > 0) {
-                if (world_random(world) % 100u < spell->chance) {
+                if ((world_random(world) % (spell->chance > 0 ? spell->chance : 1u)) == 0) {
                     turn_monster_toward(world, slot, victim);
                     monster->next_attack_ms = now + COMBAT_INTERVAL_MS;
                     int dir = monster->dir;
                     int fwd_x = (dir == DIR_EAST) ? 1 : ((dir == DIR_WEST) ? -1 : 0);
                     int fwd_y = (dir == DIR_SOUTH) ? 1 : ((dir == DIR_NORTH) ? -1 : 0);
-                    for (int step = 1; step <= 3; ++step) {
-                        int wx = monster->x + fwd_x * step;
-                        int wy = monster->y + fwd_y * step;
-                        if (spell->effect != 0) {
-                            broadcast_magic_effect(0, wx, wy, monster->z, spell->effect);
+                    int side_x = (dir == DIR_NORTH || dir == DIR_SOUTH) ? 1 : 0;
+                    int side_y = (dir == DIR_EAST || dir == DIR_WEST) ? 1 : 0;
+                    int max_range = spell->range > 0 ? (spell->range > 6 ? 6 : spell->range) : 4;
+                    for (int step = 1; step <= max_range; ++step) {
+                        int cx = monster->x + fwd_x * step;
+                        int cy = monster->y + fwd_y * step;
+                        if (!tile_is_walkable(world, cx, cy, monster->z)) {
+                            break;
                         }
-                    }
-                    int in_cone = 0;
-                    if (fwd_x != 0 && (victim->x - monster->x) * fwd_x > 0 && abs((int)victim->y - (int)monster->y) <= 1) {
-                        in_cone = 1;
-                    } else if (fwd_y != 0 && (victim->y - monster->y) * fwd_y > 0 && abs((int)victim->x - (int)monster->x) <= 1) {
-                        in_cone = 1;
-                    }
-                    if (in_cone) {
+                        if (spell->effect != 0) {
+                            broadcast_magic_effect_world(world, cx, cy, monster->z, spell->effect);
+                        }
                         uint32_t dmg = spell->min_value;
                         if (spell->max_value > spell->min_value) {
                             dmg += world_random(world) % (spell->max_value - spell->min_value + 1u);
                         }
-                        if (dmg > 0) {
-                            apply_player_damage(victim, dmg, now);
+                        apply_monster_spell_damage_at(world, monster, cx, cy, monster->z, dmg, spell->damage_type, now);
+
+                        if (step >= 2) {
+                            for (int sign = -1; sign <= 1; sign += 2) {
+                                int sx = cx + side_x * sign;
+                                int sy = cy + side_y * sign;
+                                if (tile_is_walkable(world, sx, sy, monster->z)) {
+                                    if (spell->effect != 0) {
+                                        broadcast_magic_effect_world(world, sx, sy, monster->z, spell->effect);
+                                    }
+                                    apply_monster_spell_damage_at(world, monster, sx, sy, monster->z, dmg, spell->damage_type, now);
+                                }
+                            }
+                        }
+                    }
+                    return;
+                }
+            }
+        } else if (spell->target_type == MONSTER_SPELL_TARGET_ORIGIN && !spell->is_summon) {
+            if (dist <= spell->range) {
+                if ((world_random(world) % (spell->chance > 0 ? spell->chance : 1u)) == 0) {
+                    monster->next_attack_ms = now + COMBAT_INTERVAL_MS;
+                    int rad = spell->range > 0 ? (spell->range > 4 ? 4 : spell->range) : 1;
+                    if (spell->effect != 0) {
+                        broadcast_magic_effect_world(world, monster->x, monster->y, monster->z, spell->effect);
+                    }
+                    uint32_t dmg = spell->min_value;
+                    if (spell->max_value > spell->min_value) {
+                        dmg += world_random(world) % (spell->max_value - spell->min_value + 1u);
+                    }
+                    for (int dy = -rad; dy <= rad; ++dy) {
+                        for (int dx = -rad; dx <= rad; ++dx) {
+                            if (dx == 0 && dy == 0) continue;
+                            int tx = monster->x + dx;
+                            int ty = monster->y + dy;
+                            if (tile_is_walkable(world, tx, ty, monster->z)) {
+                                if (spell->effect != 0 && (dx * dx + dy * dy <= rad * rad)) {
+                                    broadcast_magic_effect_world(world, tx, ty, monster->z, spell->effect);
+                                    apply_monster_spell_damage_at(world, monster, tx, ty, monster->z, dmg, spell->damage_type, now);
+                                }
+                            }
                         }
                     }
                     return;
@@ -10662,7 +10958,7 @@ static void monster_attack_player(GameWorld* world, Monster* monster,
         }
     }
 
-    /* 3. Melee combat if adjacent */
+    /* 4. Melee combat if adjacent */
     if (!adjacent) {
         monster->next_attack_ms = now + MONSTER_STEP_MS;
         return;
@@ -10806,6 +11102,44 @@ void game_world_tick(GameWorld* world, uint32_t now)
             continue;
         }
 
+        if (monster->master_monster_slot != 0xFF) {
+            /* Monster minion AI: follow master monster and attack master's target */
+            if (monster->master_monster_slot >= MAX_MONSTERS ||
+                !world->monsters[monster->master_monster_slot].active) {
+                broadcast_magic_effect_world(world, monster->x, monster->y, monster->z, EFFECT_PUFF);
+                remove_dead_monster(world, i, 0, now);
+                continue;
+            }
+            Monster* master_m = &world->monsters[monster->master_monster_slot];
+            if (master_m->target_slot < world->session_count) {
+                monster->target_slot = master_m->target_slot;
+            } else {
+                monster->target_slot = 0xFF;
+            }
+            if (monster->target_slot < world->session_count &&
+                monster_can_target_player(monster, &world->sessions[monster->target_slot])) {
+                GameSession* target = &world->sessions[monster->target_slot];
+                int fleeing = monster_is_fleeing(monster);
+                move_monster_for_target(world, i, target, now, fleeing);
+                if (monster->active) {
+                    monster_act(world, monster, target, now, fleeing);
+                }
+            } else {
+                int mm_dist_x = monster->x > master_m->x ? monster->x - master_m->x : master_m->x - monster->x;
+                int mm_dist_y = monster->y > master_m->y ? monster->y - master_m->y : master_m->y - monster->y;
+                if (monster->z != master_m->z || mm_dist_x > 15 || mm_dist_y > 15) {
+                    uint16_t adj_x = master_m->x, adj_y = master_m->y;
+                    find_adjacent_walkable(world, master_m->x, master_m->y, master_m->z, &adj_x, &adj_y);
+                    teleport_monster(world, i, adj_x, adj_y, master_m->z);
+                } else if (!positions_adjacent(monster->x, monster->y, monster->z, master_m->x, master_m->y, master_m->z)) {
+                    move_monster_towards(world, i, master_m->x, master_m->y, master_m->z, now, 0);
+                } else {
+                    turn_monster_toward_pos(world, i, master_m->x, master_m->y);
+                }
+            }
+            continue;
+        }
+
         /* Wild monster AI */
         if (monster->target_slot >= world->session_count ||
             !monster_can_target_player(
@@ -10824,16 +11158,14 @@ void game_world_tick(GameWorld* world, uint32_t now)
                 monster->target_slot = acquire_monster_target(world, monster);
             }
         }
-        if (monster->target_slot == 0xFF) {
-            continue;
-        }
-        GameSession* target = &world->sessions[monster->target_slot];
+        GameSession* target = (monster->target_slot < world->session_count)
+            ? &world->sessions[monster->target_slot] : 0;
         int fleeing = monster_is_fleeing(monster);
-        move_monster_for_target(world, i, target, now, fleeing);
-        const MonsterDefinition* type = monster->definition
-            ? monster->definition : monster_catalog_fallback();
-        if (monster->active && !fleeing && (type->fist_fighting > 0 || type->spell_count > 0)) {
-            monster_attack_player(world, monster, target, now);
+        if (target) {
+            move_monster_for_target(world, i, target, now, fleeing);
+        }
+        if (monster->active && (fleeing || target != 0)) {
+            monster_act(world, monster, target, now, fleeing);
         }
     }
 }

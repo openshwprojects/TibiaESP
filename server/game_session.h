@@ -57,6 +57,7 @@ struct Monster {
     uint32_t next_step_ms;
     uint32_t next_yell_ms;
     uint8_t master_slot;           /* 0xFF if wild, or player session slot for summons */
+    uint8_t master_monster_slot;   /* 0xFF if wild or player summon, or monster slot for minion */
     uint32_t summon_target_id;     /* creature ID targeted by summon (0 if idle/following) */
     uint8_t  burn_ticks;
     uint16_t burn_damage;

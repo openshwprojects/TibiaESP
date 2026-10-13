@@ -1046,6 +1046,16 @@ static int parse_flags(MonsterParser* parser, MonsterDefinition* definition)
         }
         if (strcmp(parser->token.text, "distancefighting") == 0) {
             definition->distance_fighting = 1;
+        } else if (strcmp(parser->token.text, "seeinvisible") == 0) {
+            definition->see_invisible = 1;
+        } else if (strcmp(parser->token.text, "nopoison") == 0) {
+            definition->immune_poison = 1;
+        } else if (strcmp(parser->token.text, "noburning") == 0) {
+            definition->immune_fire = 1;
+        } else if (strcmp(parser->token.text, "noenergy") == 0) {
+            definition->immune_energy = 1;
+        } else if (strcmp(parser->token.text, "noparalyze") == 0) {
+            definition->immune_paralyze = 1;
         }
         if (!parser_advance(parser)) {
             return 0;
@@ -1225,6 +1235,13 @@ static int parse_spells(MonsterParser* parser, MonsterDefinition* definition)
                 spell.is_healing = 1;
                 spell.max_value = (uint16_t)action_args[0];
                 spell.min_value = (uint16_t)action_args[1];
+            } else if (strcmp(action_name, "summon") == 0) {
+                spell.is_summon = 1;
+                spell.summon_race = (uint16_t)action_args[0];
+                spell.summon_max = (uint8_t)(action_args[1] > 0 ? action_args[1] : 1);
+            } else if (strcmp(action_name, "field") == 0) {
+                spell.is_field = 1;
+                spell.field_type = (uint8_t)action_args[0];
             }
 
             if (spell.target_type != MONSTER_SPELL_TARGET_NONE) {

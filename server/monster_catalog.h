@@ -91,6 +91,11 @@ struct MonsterSpellDefinition {
     uint16_t max_value;
     uint8_t chance;
     uint8_t is_healing;
+    uint8_t is_summon;
+    uint16_t summon_race;
+    uint8_t summon_max;
+    uint8_t is_field;
+    uint8_t field_type;
 };
 
 struct MonsterDefinition {
@@ -123,6 +128,12 @@ struct MonsterDefinition {
     MonsterLootDefinition loot[MONSTER_CATALOG_MAX_LOOT];
 
     uint8_t distance_fighting;
+    uint8_t see_invisible;
+    uint8_t immune_poison;
+    uint8_t immune_fire;
+    uint8_t immune_energy;
+    uint8_t immune_paralyze;
+
     uint8_t spell_count;
     MonsterSpellDefinition spells[MONSTER_CATALOG_MAX_SPELLS];
 
