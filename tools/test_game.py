@@ -409,6 +409,10 @@ class Client:
             elif op == 0xA1:
                 pos += 14
                 self.events.append("skills")
+            elif op == 0xA2:
+                (icons,) = struct.unpack_from("<H", body, pos)
+                pos += 2
+                self.events.append("icons 0x%04X" % icons)
             elif op == 0xAA:
                 (statement_id,) = struct.unpack_from("<I", body, pos)
                 pos += 4
@@ -815,11 +819,9 @@ def main(argv):
         print("%s:" % label)
         before = len(client.speech)
         sock.sendall(frame(b"\x96" + bytes([kind]) + pack_string(sent_text), key))
-        client.parse(read_frame(sock, key))
+        while len(client.speech) < before + 1:
+            client.parse(read_frame(sock, key))
         client.flush()
-        if len(client.speech) != before + 1:
-            print("    missing speech response")
-            return 1
         statement_id, speaker, received_kind, received_text = client.speech[-1]
         if statement_id == 0 or speaker != character or received_kind != kind or received_text != expected_text:
             print("    bad speech response: %r" % (client.speech[-1],))

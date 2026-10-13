@@ -9,7 +9,12 @@
 enum SpellKind {
     SPELL_LIGHT,
     SPELL_HEAL,
-    SPELL_DIRECTION_EFFECT
+    SPELL_DIRECTION_EFFECT,
+    SPELL_RUNE_CONJURE,
+    SPELL_INVISIBILITY,
+    SPELL_MAGIC_SHIELD,
+    SPELL_ANTIDOTE,
+    SPELL_HASTE
 };
 
 struct SpellDefinition {
@@ -21,6 +26,9 @@ struct SpellDefinition {
     uint8_t light_level;
     uint8_t light_color;
     uint32_t duration_ms;
+    uint16_t min_level;
+    uint16_t rune_item_id;
+    uint8_t  charges;
 };
 
 const SpellDefinition* spell_find(const char* words);

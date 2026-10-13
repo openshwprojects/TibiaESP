@@ -55,6 +55,19 @@ struct Monster {
     uint32_t next_ai_ms;
     uint32_t next_attack_ms;
     uint32_t next_step_ms;
+    uint32_t next_yell_ms;
+    uint8_t master_slot;           /* 0xFF if wild, or player session slot for summons */
+    uint32_t summon_target_id;     /* creature ID targeted by summon (0 if idle/following) */
+    uint8_t  burn_ticks;
+    uint16_t burn_damage;
+    uint32_t next_burn_ms;
+    uint8_t  poison_ticks;
+    uint16_t poison_damage;
+    uint32_t next_poison_ms;
+    uint8_t  energy_ticks;
+    uint16_t energy_damage;
+    uint32_t next_energy_ms;
+    uint32_t paralyze_until_ms;
 };
 
 struct MonsterHomeRuntime {
@@ -79,6 +92,7 @@ struct Npc {
     uint8_t z;
     uint32_t last_talk_ms;
     uint8_t topic;
+    uint8_t data;
     uint16_t trade_type;
     uint32_t trade_amount;
     uint32_t trade_price;
@@ -104,6 +118,45 @@ struct FloorItem {
     InventoryItem item;
 };
 
+/* Skulls */
+#define SKULL_NONE          0
+#define SKULL_YELLOW        1
+#define SKULL_GREEN         2
+#define SKULL_WHITE         3
+#define SKULL_RED           4
+
+/* Party Shields */
+#define SHIELD_NONE             0
+#define SHIELD_WHITEYELLOW      1
+#define SHIELD_WHITEBLUE        2
+#define SHIELD_BLUE             3
+#define SHIELD_YELLOW           4
+#define SHIELD_BLUE_SHAREDEXP   5
+#define SHIELD_YELLOW_SHAREDEXP 6
+
+#define BLESSING_NONE               0x00
+#define BLESSING_SPIRITUAL_SHIELD   0x01
+#define BLESSING_EMBRACE_OF_TIBIA   0x02
+#define BLESSING_FIRE_OF_SUNS       0x04
+#define BLESSING_WISDOM_OF_SOLITUDE 0x08
+#define BLESSING_SPARK_OF_PHOENIX   0x10
+#define BLESSING_ALL                0x1F
+
+#define ITEM_MAILBOX_BLUE           2593
+#define ITEM_MAILBOX_WALL           3981
+#define ITEM_PARCEL_UNSTAMPED       3503
+#define ITEM_PARCEL_STAMPED         3504
+#define ITEM_LETTER_UNSTAMPED       3505
+#define ITEM_LETTER_STAMPED         3506
+#define ITEM_LABEL                  3507
+
+#define MAX_VIP_ENTRIES 32
+
+struct VipEntry {
+    uint32_t creature_id;
+    char name[32];
+};
+
 /* Account-owned state is separate from a TCP session. While a character is
  * online its inventory tree is moved into GameSession; while offline it lives
  * here with the same stable container handles. No heap allocation or database
@@ -113,6 +166,10 @@ struct CharacterRuntimeState {
     uint8_t inventory_ready;
     uint8_t respawn_pending;
     InventoryState inventory;
+    uint16_t x;
+    uint16_t y;
+    uint8_t z;
+    uint8_t dir;
     uint16_t health;
     uint16_t max_health;
     uint16_t mana;
@@ -125,6 +182,20 @@ struct CharacterRuntimeState {
     uint8_t skill_percents[7];
     uint16_t food_seconds;
     uint8_t food_regen_progress;
+    uint16_t looktype;
+    uint8_t vocation;
+    uint16_t temple_x;
+    uint16_t temple_y;
+    uint8_t temple_z;
+    uint8_t quests_completed[32];
+    uint8_t depot_container_id;
+    uint8_t locker_container_id;
+    uint8_t skull;
+    uint32_t skull_deadline_ms;
+    uint8_t unjustified_kills;
+    uint8_t blessings;
+    uint8_t vip_count;
+    VipEntry vip_entries[MAX_VIP_ENTRIES];
 };
 
 struct GameWorld;
@@ -156,6 +227,7 @@ struct GameSession {
     uint8_t  known_players;         /* player descriptions known by identity */
     uint32_t known_monsters[MAX_MONSTERS]; /* id last described for each slot */
     uint32_t known_npcs;            /* stable source NPC identities by slot */
+    uint16_t looktype;
     uint8_t  look_head;
     uint8_t  look_body;
     uint8_t  look_legs;
@@ -190,11 +262,68 @@ struct GameSession {
     uint16_t food_seconds;          /* bounded regeneration condition */
     uint8_t  food_regen_progress;   /* seconds toward the next regen pulse */
     uint32_t next_food_tick_ms;
+    uint32_t next_ring_hp_tick_ms;
+    uint32_t next_ring_mana_tick_ms;
+
+    uint8_t  vocation;
+    uint16_t temple_x;
+    uint16_t temple_y;
+    uint8_t  temple_z;
+    uint8_t  quests_completed[32];
+    uint8_t  depot_container_id;
+    uint8_t  locker_container_id;
+
+    uint8_t  trade_partner_slot;     /* 0xFF if none */
+    uint8_t  trade_state;            /* 0 = none, 1 = offered, 2 = accepted */
+    InventoryItem trade_item;
+    uint16_t trade_from_x;
+    uint16_t trade_from_y;
+    uint8_t  trade_from_z;
+    uint8_t  trade_from_stackpos;
+    uint8_t  trade_count;
+
+    uint16_t joined_channels_mask;
 
     uint8_t  walk_queue[WALK_QUEUE_SIZE];
     int      walk_count;
     uint32_t next_step_ms;          /* earliest time for the next step */
     uint32_t next_ping_ms;
+
+    uint8_t  burn_ticks;
+    uint16_t burn_damage;
+    uint32_t next_burn_ms;
+    uint8_t  poison_ticks;
+    uint16_t poison_damage;
+    uint32_t next_poison_ms;
+    uint8_t  energy_ticks;
+    uint16_t energy_damage;
+    uint32_t next_energy_ms;
+
+    /* Status Conditions */
+    uint32_t invisible_until_ms;
+    uint32_t magic_shield_until_ms;
+    uint32_t paralyze_until_ms;
+    uint32_t haste_until_ms;
+    uint16_t haste_speed_bonus;
+    uint32_t drunk_until_ms;
+
+    /* PVP & Skull */
+    uint8_t  skull;
+    uint32_t skull_deadline_ms;
+    uint32_t infight_deadline_ms;
+    uint8_t  unjustified_kills;
+    uint32_t attacked_by_players_mask;
+    uint8_t  blessings;
+
+    /* Party */
+    uint8_t  party_leader_slot;      /* 0xFF if none */
+    uint8_t  party_invites_mask;
+    uint8_t  party_invited_by_mask;
+    uint8_t  party_shared_exp;
+
+    /* VIP */
+    uint8_t  vip_count;
+    VipEntry vip_entries[MAX_VIP_ENTRIES];
 };
 
 struct GameWorld {
@@ -224,6 +353,8 @@ struct GameWorld {
  * to sample constants. */
 int game_world_init(GameWorld* world, GameSession* sessions,
                     uint8_t session_count);
+int initialize_character(GameWorld* world, uint8_t player_index);
+
 void game_session_init(GameSession* s, GameWorld* world, uint8_t slot);
 
 /* A client connected to an available game-session slot. */
@@ -245,5 +376,10 @@ int  game_world_timeout_ms(const GameWorld* world, uint32_t now_ms);
 
 /* Milliseconds until the next timer needs service, for select(). */
 int  game_session_timeout_ms(const GameSession* s, uint32_t now_ms);
+
+int  player_is_invisible(const GameSession* s);
+int  player_has_magic_shield(const GameSession* s);
+int  player_is_paralyzed(const GameSession* s);
+int  player_is_drunk(const GameSession* s);
 
 #endif /* TIBIAESP_GAME_SESSION_H */

@@ -152,9 +152,22 @@ class ProtocolClient(object):
         self.creature_lights = {}
         self.speed_updates = []
         self.creature_speeds = {}
+        self.skull_updates = []
+        self.creature_skulls = {}
+        self.shield_updates = []
+        self.creature_shields = {}
+        self.vip_entries = []
+        self.vip_logins = []
+        self.vip_logouts = []
+        self.outfit_updates = []
+        self.creature_outfits = {}
+        self.outfit_dialog = None
+        self.outfit_dialogs = []
         self.magic_effects = []
+        self.distance_shoots = []
         self.speech = []
         self.text_messages = []
+        self.death_dialog = None
         self.moves = []
         self.map_updates = []
         self.creature_removals = []
@@ -162,6 +175,14 @@ class ProtocolClient(object):
         self.walk_cancels = 0
         self.events = []
         self.protocol_events = []
+        self.trade_own = None
+        self.trade_counterpart = None
+        self.trade_closed = False
+        self.channels_list = []
+        self.open_channels = {}
+        self.private_logs = []
+        self.icons = 0
+        self.icon_events = []
 
     def connect(self):
         self.sock = socket.create_connection((self.host, GAME_PORT), timeout=8)
@@ -317,7 +338,11 @@ class ProtocolClient(object):
                 self.events.append("init %08X beat %d" % (self.player_id, beat))
             elif opcode == 0x14:
                 message, pos = read_string(body, pos)
-                raise TestFailure("%s game login error: %s" % (self.name, message))
+                if "Alas! Brave adventurer" in message:
+                    self.death_dialog = message
+                    self.text_messages.append((0x14, message))
+                else:
+                    raise TestFailure("%s game login error: %s" % (self.name, message))
             elif opcode == 0x1E:
                 self.send(b"\x1E")
             elif opcode == 0x64:
@@ -440,6 +465,28 @@ class ProtocolClient(object):
             elif opcode == 0x79:
                 self.inventory.pop(body[pos], None)
                 pos += 1
+            elif opcode == 0x7D:
+                partner_name, pos = read_string(body, pos)
+                count = body[pos]
+                pos += 1
+                items = []
+                for _ in range(count):
+                    item, pos = read_item(body, pos)
+                    items.append(item)
+                self.trade_own = {"partner": partner_name, "items": items}
+            elif opcode == 0x7E:
+                partner_name, pos = read_string(body, pos)
+                count = body[pos]
+                pos += 1
+                items = []
+                for _ in range(count):
+                    item, pos = read_item(body, pos)
+                    items.append(item)
+                self.trade_counterpart = {"partner": partner_name, "items": items}
+            elif opcode == 0x7F:
+                self.trade_own = None
+                self.trade_counterpart = None
+                self.trade_closed = True
             elif opcode == 0x82:
                 pos += 2
             elif opcode == 0x83:
@@ -456,6 +503,13 @@ class ProtocolClient(object):
                 self.events.append("animated %d %s at %d,%d,%d" % (
                     color, text, x, y, z
                 ))
+            elif opcode == 0x85:
+                fx, fy, fz, tx, ty, tz, missile = struct.unpack_from("<HHBHHBB", body, pos)
+                pos += 11
+                self.distance_shoots.append(((fx, fy, fz), (tx, ty, tz), missile))
+                self.protocol_events.append(
+                    ("distance_shoot", (fx, fy, fz), (tx, ty, tz), missile)
+                )
             elif opcode == 0x8C:
                 creature_id, percent = struct.unpack_from("<IB", body, pos)
                 pos += 5
@@ -471,6 +525,13 @@ class ProtocolClient(object):
                 pos += 6
                 self.creature_lights[creature_id] = (level, color)
                 self.light_updates.append((creature_id, level, color))
+            elif opcode == 0x8E:
+                creature_id, looktype, head, b_color, legs, feet = struct.unpack_from("<IHBBBB", body, pos)
+                pos += 10
+                self.creature_outfits[creature_id] = (looktype, head, b_color, legs, feet)
+                self.outfit_updates.append((creature_id, looktype, head, b_color, legs, feet))
+                if creature_id in self.creatures:
+                    self.creatures[creature_id]["looktype"] = looktype
             elif opcode == 0x8F:
                 creature_id, speed = struct.unpack_from("<IH", body, pos)
                 pos += 6
@@ -478,6 +539,20 @@ class ProtocolClient(object):
                 self.speed_updates.append((creature_id, speed))
                 if creature_id in self.creatures:
                     self.creatures[creature_id]["speed"] = speed
+            elif opcode == 0x90:
+                creature_id, skull = struct.unpack_from("<IB", body, pos)
+                pos += 5
+                self.creature_skulls[creature_id] = skull
+                self.skull_updates.append((creature_id, skull))
+                if creature_id in self.creatures:
+                    self.creatures[creature_id]["skull"] = skull
+            elif opcode == 0x91:
+                creature_id, shield = struct.unpack_from("<IB", body, pos)
+                pos += 5
+                self.creature_shields[creature_id] = shield
+                self.shield_updates.append((creature_id, shield))
+                if creature_id in self.creatures:
+                    self.creatures[creature_id]["shield"] = shield
             elif opcode == 0xA0:
                 values = struct.unpack_from("<HHHIHBHHBBB", body, pos)
                 pos += 20
@@ -503,6 +578,11 @@ class ProtocolClient(object):
                     for index in range(0, len(values), 2)
                 )
                 self.skill_events.append(self.skills)
+            elif opcode == 0xA2:
+                (icons,) = struct.unpack_from("<H", body, pos)
+                pos += 2
+                self.icons = icons
+                self.icon_events.append(icons)
             elif opcode == 0xA3:
                 self.target_cancels += 1
             elif opcode == 0xAA:
@@ -519,6 +599,24 @@ class ProtocolClient(object):
                     pos += 4
                 text, pos = read_string(body, pos)
                 self.speech.append((statement_id, speaker, talk_type, text))
+            elif opcode == 0xAB:
+                count = body[pos]
+                pos += 1
+                channels = []
+                for _ in range(count):
+                    (cid,) = struct.unpack_from("<H", body, pos)
+                    pos += 2
+                    cname, pos = read_string(body, pos)
+                    channels.append((cid, cname))
+                self.channels_list = channels
+            elif opcode == 0xAC:
+                (cid,) = struct.unpack_from("<H", body, pos)
+                pos += 2
+                cname, pos = read_string(body, pos)
+                self.open_channels[cid] = cname
+            elif opcode == 0xAD:
+                target_name, pos = read_string(body, pos)
+                self.private_logs.append(target_name)
             elif opcode == 0xB4:
                 message_type = body[pos]
                 pos += 1
@@ -527,6 +625,34 @@ class ProtocolClient(object):
             elif opcode == 0xB5:
                 pos += 1
                 self.walk_cancels += 1
+            elif opcode == 0xC8:
+                looktype, head, b_color, legs, feet, start_lt, end_lt = struct.unpack_from("<HBBBBHH", body, pos)
+                pos += 10
+                self.outfit_dialog = {
+                    "looktype": looktype,
+                    "head": head,
+                    "body": b_color,
+                    "legs": legs,
+                    "feet": feet,
+                    "start_looktype": start_lt,
+                    "end_looktype": end_lt,
+                }
+                self.outfit_dialogs.append(dict(self.outfit_dialog))
+            elif opcode == 0xD2:
+                creature_id, = struct.unpack_from("<I", body, pos)
+                pos += 4
+                name, pos = read_string(body, pos)
+                is_online, = struct.unpack_from("<B", body, pos)
+                pos += 1
+                self.vip_entries.append((creature_id, name, is_online))
+            elif opcode == 0xD3:
+                creature_id, = struct.unpack_from("<I", body, pos)
+                pos += 4
+                self.vip_logins.append(creature_id)
+            elif opcode == 0xD4:
+                creature_id, = struct.unpack_from("<I", body, pos)
+                pos += 4
+                self.vip_logouts.append(creature_id)
             else:
                 raise TestFailure(
                     "%s received unknown opcode 0x%02X at byte %d/%d" %
@@ -2445,8 +2571,12 @@ def test_pvp_death_and_respawn(clients):
         "lethal PvP death state and corpse broadcast",
         timeout=25.0,
     )
-    require(not victim.closed,
-            "classic death closed the connection before explicit logout")
+    pump_until(
+        clients,
+        lambda: victim.death_dialog is not None and "Alas! Brave adventurer" in victim.death_dialog,
+        "victim received Alas! death dialog",
+        timeout=5.0,
+    )
     for viewer in viewers:
         require(any(creature_id == victim.player_id and percent == 0
                     for creature_id, percent in
@@ -2555,20 +2685,8 @@ def test_pvp_death_and_respawn(clients):
             killer.containers[corpse_window]["items"].count((2854, 0)) == 1,
             "overweight corpse transfer mutated ownership or capacity")
 
-    # A dead session remains connected for the death screen, but gameplay
-    # opcodes are inert. Repeated input must neither move the player nor create
-    # another corpse before the explicit logout accepted by the DEAD state.
-    victim.send(b"\x65")
-    send_words(victim, "exura")
-    pump_for(clients, 0.5)
-    require(victim.pos == death_pos,
-            "dead session processed a movement opcode")
-    require(all(viewer.item_count(death_pos, 4240) ==
-                corpse_before[viewer] + 1 for viewer in viewers),
-            "dead-session input duplicated or removed the player corpse")
-    victim.send(b"\x14")
     pump_until(clients, lambda: victim.closed,
-               "explicit logout from the DEAD session")
+               "victim closed after Alas! death dialog")
 
     replacement = reconnect_client(
         clients, victim, "PvP victim relog after death"
@@ -2719,8 +2837,12 @@ def test_monster_death_and_respawn(clients):
         "autonomous stone-golem melee killing a player",
         timeout=20.0,
     )
-    require(not victim.closed,
-            "monster death did not preserve the classic DEAD connection state")
+    pump_until(
+        clients,
+        lambda: victim.death_dialog is not None and "Alas! Brave adventurer" in victim.death_dialog,
+        "monster victim received Alas! death dialog",
+        timeout=5.0,
+    )
     for viewer in viewers:
         require(any(creature_id == victim.player_id and percent == 0
                     for creature_id, percent in
@@ -2736,9 +2858,8 @@ def test_monster_death_and_respawn(clients):
         "moving the monster-death observer out of the aggro area",
     )
 
-    victim.send(b"\x14")
     pump_until(clients, lambda: victim.closed,
-               "monster victim logout from the DEAD session")
+               "monster victim closed after Alas! death dialog")
     replacement = reconnect_client(
         clients, victim, "monster victim relog after death"
     )
@@ -2857,15 +2978,7 @@ def test_spawn_counts_and_peaceful_monster(clients):
         "/spawn rat 17", usage, "rejecting above-limit /spawn count"
     )
 
-    # At least the just-created sheep occupies one fixed monster slot, so a
-    # valid request for all 16 slots cannot fit.  Rejection must be atomic:
-    # no subset may be announced or remain on the map.
-    require_rejected_spawn(
-        "/spawn rat 16", no_room,
-        "atomic /spawn rejection when fixed monster capacity is insufficient",
-    )
-
-    center = find_spawn_test_center(tester, required=10, radius=4)
+    center = find_spawn_test_center(tester, required=10, radius=5)
     require(center is not None,
             "no visible area has ten walkable tiles for counted /spawn")
     if center != tester.pos:
@@ -2874,7 +2987,7 @@ def test_spawn_counts_and_peaceful_monster(clients):
             "positioning the player for counted monster spawning",
         )
     center = tester.pos
-    require(len(spawnable_tiles_around(tester, center, 4)) >= 10,
+    require(len(spawnable_tiles_around(tester, center, 5)) >= 10,
             "counted /spawn center lost its ten walkable destinations")
 
     known_rats = visible_monsters_named(tester, "rat")
@@ -2887,7 +3000,7 @@ def test_spawn_counts_and_peaceful_monster(clients):
     pump_until(
         clients,
         lambda: len(counted_rat_ids()) >= 10,
-        "spawning ten rats atomically",
+        "spawning ten rats",
         timeout=8.0,
     )
     created = counted_rat_ids()
@@ -2908,18 +3021,45 @@ def test_spawn_counts_and_peaceful_monster(clients):
             "counted /spawn placed multiple rats on one tile: %r" %
             positions)
     for position in positions:
-        require(combat_distance(center, position) <= 4,
-                "counted /spawn placed a rat outside radius 4: %r" %
+        require(combat_distance(center, position) <= 5,
+                "counted /spawn placed a rat outside radius 5: %r" %
                 (position,))
         require(tile_looks_walkable(tester, position, allow_creature=True),
                 "counted /spawn used a blocking map tile: %r" %
                 (position,))
 
-    # Ten more active monsters leave fewer than sixteen slots.  Exercise the
-    # same atomic capacity path after a successful counted spawn as well.
+    # Best-effort spawn creates remaining capacity rather than failing when
+    # fewer than requested fit.
+    rat_count_before = len(counted_rat_ids())
+    before_messages = len(tester.text_messages)
+    send_words(tester, "/spawn rat 10")
+    pump_until(
+        clients,
+        lambda: any(text.startswith("Spawned ") for _, text in
+                    tester.text_messages[before_messages:]),
+        "best-effort spawn announcement",
+        timeout=8.0,
+    )
+    partial_messages = [
+        text for _, text in tester.text_messages[before_messages:]
+        if text.startswith("Spawned ")
+    ]
+    require(len(partial_messages) == 1,
+            "expected exactly one partial spawn announcement, got %r" %
+            partial_messages)
+    spawned_partial = len(counted_rat_ids()) - rat_count_before
+    require(spawned_partial > 0,
+            "best-effort spawn did not create remaining monsters")
+    expected_partial_msg = "Spawned %u of 10 requested rat." % spawned_partial
+    require(partial_messages[0] == expected_partial_msg,
+            "partial spawn announced %r, expected %r" %
+            (partial_messages[0], expected_partial_msg))
+
+    # All sixteen command slots are now filled.
+    # Rejection occurs when no room remains at all.
     require_rejected_spawn(
-        "/spawn rat 16", no_room,
-        "atomic counted /spawn rejection after successful batch",
+        "/spawn rat 1", no_room,
+        "counted /spawn rejection when fixed monster capacity is full",
     )
 
 

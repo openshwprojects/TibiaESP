@@ -29,6 +29,66 @@ enum InventoryItemKind {
     INVENTORY_ITEM_FLUID
 };
 
+/* Ring & Amulet Item IDs (inactive and active counterparts) */
+#define ITEM_STEALTH_RING            3049
+#define ITEM_STEALTH_RING_ACTIVE     3086
+#define ITEM_POWER_RING              3050
+#define ITEM_POWER_RING_ACTIVE       3087
+#define ITEM_ENERGY_RING             3051
+#define ITEM_ENERGY_RING_ACTIVE      3088
+#define ITEM_LIFE_RING               3052
+#define ITEM_LIFE_RING_ACTIVE        3089
+#define ITEM_TIME_RING               3053
+#define ITEM_TIME_RING_ACTIVE        3090
+#define ITEM_SWORD_RING              3091
+#define ITEM_SWORD_RING_ACTIVE       3094
+#define ITEM_AXE_RING                3092
+#define ITEM_AXE_RING_ACTIVE         3095
+#define ITEM_CLUB_RING               3093
+#define ITEM_CLUB_RING_ACTIVE        3096
+#define ITEM_DWARVEN_RING            3097
+#define ITEM_DWARVEN_RING_ACTIVE     3099
+#define ITEM_RING_OF_HEALING         3098
+#define ITEM_RING_OF_HEALING_ACTIVE  3100
+#define ITEM_AMULET_OF_LOSS          3057
+#define ITEM_PARALYZE_RUNE           3165
+#define ITEM_INTENSE_HEALING_RUNE    3152
+#define ITEM_ANTIDOTE_RUNE           3153
+#define ITEM_MUG                     2880
+
+#define LIQUID_EMPTY                 0
+#define LIQUID_WATER                 1
+#define LIQUID_WINE                  2
+#define LIQUID_BEER                  3
+#define LIQUID_MANA                  10
+#define LIQUID_LIFE                  11
+
+enum RingEffectKind {
+    RING_EFFECT_NONE = 0,
+    RING_EFFECT_SKILL_FIST,
+    RING_EFFECT_SKILL_CLUB,
+    RING_EFFECT_SKILL_SWORD,
+    RING_EFFECT_SKILL_AXE,
+    RING_EFFECT_SPEED,
+    RING_EFFECT_INVIS,
+    RING_EFFECT_REGEN_LIFE,
+    RING_EFFECT_REGEN_ROH,
+    RING_EFFECT_ENERGY,
+    RING_EFFECT_DWARVEN
+};
+
+struct RingDefinition {
+    uint16_t inactive_id;
+    uint16_t active_id;
+    uint32_t duration_sec;
+    uint8_t  effect_kind;
+    int8_t   skill_bonus;
+};
+
+const RingDefinition* ring_definition_by_inactive(uint16_t id);
+const RingDefinition* ring_definition_by_active(uint16_t id);
+const RingDefinition* ring_definition_find(uint16_t id);
+
 struct InventoryItem {
     uint16_t type;           /* Tibia 7.70 client TypeID */
     uint8_t subtype;         /* stack count or fluid type, when required */
@@ -37,6 +97,7 @@ struct InventoryItem {
      * manually paused ExpireStop stage keeps its remaining milliseconds in
      * the same field; zero means that no decay has ever been started. */
     uint32_t expires_at_ms;
+    uint16_t action_id;      /* key number or quest action ID */
 };
 
 struct InventoryContainer {
@@ -137,6 +198,8 @@ InventoryCombatStats inventory_combat_stats(const InventoryState* state);
 /* Find an item at an inventory/container protocol position. */
 const InventoryItem* inventory_find(const InventoryState* state,
                                     uint16_t x, uint16_t y, uint8_t z);
+InventoryItem* inventory_find_mut(InventoryState* state,
+                                  uint16_t x, uint16_t y, uint8_t z);
 
 /* Toggle a source-catalogue ChangeUse light in an inventory/equipment/open
  * container protocol position. The transformed item keeps its absolute
@@ -227,7 +290,8 @@ int inventory_eat(InventoryState* state, NetMsgWriter* w,
 /* Drink a supported fluid and leave its empty container in place. */
 int inventory_drink(InventoryState* state, NetMsgWriter* w,
                     uint16_t x, uint16_t y, uint8_t z, uint16_t sprite_id,
-                    uint16_t* mana_gain, const char** sound);
+                    uint16_t* mana_gain, uint16_t* hp_gain, const char** sound,
+                    uint8_t* fluid_type);
 
 uint16_t inventory_client_id(const InventoryItem* item);
 

@@ -4,6 +4,7 @@
 #include "inventory.h"
 #include "fluids.h"
 #include "world_map.h"
+#include "net.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -74,7 +75,7 @@ static const InventoryItemType g_item_types[] = {
     {3582, INVENTORY_ITEM_STACKABLE, 30, "ham",              "pieces of ham",  "Munch."},
     {3585, INVENTORY_ITEM_STACKABLE, 6,  "an apple",         "apples",         "Yum."},
     {3600, INVENTORY_ITEM_STACKABLE, 10, "bread",            "loaves of bread","Crunch."},
-    {3607, INVENTORY_ITEM_STACKABLE, 9,  "cheese",           "pieces of cheese","Munch."},
+    {3607, INVENTORY_ITEM_PLAIN,     9,  "cheese",           "pieces of cheese","Munch."},
     {3588, INVENTORY_ITEM_STACKABLE, 1,  "a blueberry",      "blueberries",    "Munch."},
     {2874, INVENTORY_ITEM_FLUID,      0,  "a vial",           "vials",          0}
 };
@@ -86,37 +87,42 @@ struct ContainerNameOverride {
 
 static const ContainerNameOverride g_container_names[] = {
     {ITEM_BACKPACK, "Backpack"},
-    {ITEM_BAG, "Bag"}
+    {ITEM_BAG, "Bag"},
+    {3497, "Locker"},
+    {3498, "Locker"},
+    {3499, "Locker"},
+    {3500, "Locker"},
+    {3502, "Chest"}
 };
 
 static const InventoryItem g_initial_backpack[] = {
-    {ITEM_ROPE,       0, INVENTORY_NO_CONTAINER, 0},
-    {ITEM_GOLD_COIN, 75, INVENTORY_NO_CONTAINER, 0},
-    {ITEM_BAG,        0, INVENTORY_NO_CONTAINER, 0},
-    {ITEM_MEAT,       1, INVENTORY_NO_CONTAINER, 0},
-    {ITEM_VIAL,      10, INVENTORY_NO_CONTAINER, 0}   /* logical mana fluid */
+    {ITEM_ROPE,       0, INVENTORY_NO_CONTAINER, 0, 0},
+    {ITEM_GOLD_COIN, 75, INVENTORY_NO_CONTAINER, 0, 0},
+    {ITEM_BAG,        0, INVENTORY_NO_CONTAINER, 0, 0},
+    {ITEM_MEAT,       1, INVENTORY_NO_CONTAINER, 0, 0},
+    {ITEM_VIAL,      10, INVENTORY_NO_CONTAINER, 0, 0}   /* logical mana fluid */
 };
 
 static const InventoryItem g_initial_bag[] = {
-    {ITEM_GOLD_COIN, 37, INVENTORY_NO_CONTAINER, 0},
-    {ITEM_APPLE,      1, INVENTORY_NO_CONTAINER, 0},
-    {ITEM_BREAD,      1, INVENTORY_NO_CONTAINER, 0},
-    {ITEM_TORCH,      0, INVENTORY_NO_CONTAINER, 0},
-    {ITEM_MAGIC_LIGHT_WAND, 0, INVENTORY_NO_CONTAINER, 0}
+    {ITEM_GOLD_COIN, 37, INVENTORY_NO_CONTAINER, 0, 0},
+    {ITEM_APPLE,      1, INVENTORY_NO_CONTAINER, 0, 0},
+    {ITEM_BREAD,      1, INVENTORY_NO_CONTAINER, 0, 0},
+    {ITEM_TORCH,      0, INVENTORY_NO_CONTAINER, 0, 0},
+    {ITEM_MAGIC_LIGHT_WAND, 0, INVENTORY_NO_CONTAINER, 0, 0}
 };
 
 static const InventoryItem g_initial_slots[INVENTORY_LAST_SLOT + 1] = {
-    {ITEM_NONE,           0, INVENTORY_NO_CONTAINER, 0}, /* unused slot zero */
-    {ITEM_STEEL_HELMET,   0, INVENTORY_NO_CONTAINER, 0},
-    {ITEM_SCARF,          0, INVENTORY_NO_CONTAINER, 0},
-    {ITEM_BACKPACK,       0, INVENTORY_NO_CONTAINER, 0},
-    {ITEM_CHAIN_ARMOR,    0, INVENTORY_NO_CONTAINER, 0},
-    {ITEM_SWORD,          0, INVENTORY_NO_CONTAINER, 0},
-    {ITEM_WOODEN_SHIELD,  0, INVENTORY_NO_CONTAINER, 0},
-    {ITEM_STUDDED_LEGS,   0, INVENTORY_NO_CONTAINER, 0},
-    {ITEM_LEATHER_BOOTS,  0, INVENTORY_NO_CONTAINER, 0},
-    {ITEM_CRYSTAL_RING,   0, INVENTORY_NO_CONTAINER, 0},
-    {ITEM_ARROW,         20, INVENTORY_NO_CONTAINER, 0}
+    {ITEM_NONE,           0, INVENTORY_NO_CONTAINER, 0, 0}, /* unused slot zero */
+    {ITEM_STEEL_HELMET,   0, INVENTORY_NO_CONTAINER, 0, 0},
+    {ITEM_SCARF,          0, INVENTORY_NO_CONTAINER, 0, 0},
+    {ITEM_BACKPACK,       0, INVENTORY_NO_CONTAINER, 0, 0},
+    {ITEM_CHAIN_ARMOR,    0, INVENTORY_NO_CONTAINER, 0, 0},
+    {ITEM_SWORD,          0, INVENTORY_NO_CONTAINER, 0, 0},
+    {ITEM_WOODEN_SHIELD,  0, INVENTORY_NO_CONTAINER, 0, 0},
+    {ITEM_STUDDED_LEGS,   0, INVENTORY_NO_CONTAINER, 0, 0},
+    {ITEM_LEATHER_BOOTS,  0, INVENTORY_NO_CONTAINER, 0, 0},
+    {ITEM_CRYSTAL_RING,   0, INVENTORY_NO_CONTAINER, 0, 0},
+    {ITEM_ARROW,         20, INVENTORY_NO_CONTAINER, 0, 0}
 };
 
 /* Set exactly once from mon/human.mon during world initialization. */
@@ -285,6 +291,7 @@ static void clear_item(InventoryItem* item)
     item->type = ITEM_NONE;
     item->subtype = 0;
     item->container = INVENTORY_NO_CONTAINER;
+    item->action_id = 0;
     item->expires_at_ms = 0;
 }
 
@@ -300,7 +307,7 @@ int inventory_make_item(uint16_t client_id, uint8_t subtype,
     if (!known && !world_map_item_exists(client_id)) {
         return 0;
     }
-    InventoryItem probe = {client_id, subtype, INVENTORY_NO_CONTAINER, 0};
+    InventoryItem probe = {client_id, subtype, INVENTORY_NO_CONTAINER, 0, 0};
     uint8_t kind = known ? known->kind : item_kind(&probe);
     if (kind == INVENTORY_ITEM_STACKABLE &&
         (subtype == 0 || subtype > 100)) {
@@ -945,6 +952,26 @@ const InventoryItem* inventory_find(const InventoryState* state,
     return 0;
 }
 
+InventoryItem* inventory_find_mut(InventoryState* state,
+                                  uint16_t x, uint16_t y, uint8_t z)
+{
+    if (!state || x != 0xFFFF) {
+        return 0;
+    }
+    if (y >= INVENTORY_FIRST_SLOT && y <= INVENTORY_LAST_SLOT) {
+        return state->slots[y].type != ITEM_NONE ? &state->slots[y] : 0;
+    }
+    if (y >= 0x40 && y < 0x40 + INVENTORY_WINDOW_COUNT) {
+        uint8_t window_id = (uint8_t)(y - 0x40);
+        uint8_t container_id = state->open[window_id];
+        InventoryContainer* container = container_mut(state, container_id);
+        if (container && z < container->size) {
+            return &container->items[z];
+        }
+    }
+    return 0;
+}
+
 int inventory_position_is_owned(const InventoryState* state,
                                 uint16_t x, uint16_t y)
 {
@@ -1251,7 +1278,7 @@ int inventory_revalidate_windows(InventoryState* state, NetMsgWriter* w,
             nmw_u8(w, SERVER_CLOSE_CONTAINER);
             nmw_u8(w, window_id);
             ++writes;
-        } else if (refresh && anchor != INVENTORY_OWNED_ROOT) {
+        } else if (refresh) {
             write_container(state, w, window_id, container);
             ++writes;
         }
@@ -1599,6 +1626,17 @@ int inventory_move(InventoryState* state, NetMsgWriter* w,
         return reject_move(state, w);
     }
 
+    if (moving.type == 3502) {
+        return reject_move(state, w);
+    }
+
+    if (to.kind == LOCATION_CONTAINER) {
+        const InventoryContainer* dest = container_at(state, to.owner);
+        if (dest && (dest->item_type >= 3497 && dest->item_type <= 3500)) {
+            return reject_move(state, w);
+        }
+    }
+
     if (to.kind == LOCATION_SLOT && !item_fits_slot(&moving, to.index)) {
         return reject_move(state, w);
     }
@@ -1698,7 +1736,7 @@ int inventory_take(InventoryState* state, NetMsgWriter* w,
     }
 
     InventoryItem* source = location_item(state, &from);
-    if (!source || inventory_client_id(source) != sprite_id) {
+    if (!source || inventory_client_id(source) != sprite_id || source->type == 3502) {
         return 0;
     }
 
@@ -1833,24 +1871,77 @@ int inventory_eat(InventoryState* state, NetMsgWriter* w,
 
 int inventory_drink(InventoryState* state, NetMsgWriter* w,
                     uint16_t x, uint16_t y, uint8_t z, uint16_t sprite_id,
-                    uint16_t* mana_gain, const char** sound)
+                    uint16_t* mana_gain, uint16_t* hp_gain, const char** sound,
+                    uint8_t* fluid_type)
 {
     ItemLocation location;
-    if (!mana_gain || !sound ||
+    if (!mana_gain || !hp_gain || !sound ||
         !resolve_location(state, x, y, z, 1, &location)) {
         return 0;
     }
     InventoryItem* item = location_item(state, &location);
     if (!item || inventory_client_id(item) != sprite_id ||
-        item_kind(item) != INVENTORY_ITEM_FLUID || item->subtype != 10) {
+        item_kind(item) != INVENTORY_ITEM_FLUID || item->subtype == 0) {
         return 0;
     }
 
-    item->subtype = 0;                       /* keep the empty vial */
-    *mana_gain = 50;                         /* lower bound of 7.7's 50..100 */
+    *mana_gain = 0;
+    *hp_gain = 0;
     *sound = "Aaaah...";
+    if (fluid_type) {
+        *fluid_type = item->subtype;
+    }
+    if (item->subtype == 10) {       /* mana fluid */
+        *mana_gain = 50;
+    } else if (item->subtype == 11) { /* life fluid */
+        *hp_gain = 60;
+    } else if (item->subtype >= 5 && item->subtype <= 8) {
+        *sound = "Gulp.";
+    }
+
+    item->subtype = 0;               /* keep the empty container */
     write_move_state(state, w);
     return 1;
+}
+
+static const RingDefinition g_ring_definitions[] = {
+    {ITEM_STEALTH_RING,           ITEM_STEALTH_RING_ACTIVE,     600u,  RING_EFFECT_INVIS,       0},
+    {ITEM_POWER_RING,             ITEM_POWER_RING_ACTIVE,       1800u, RING_EFFECT_SKILL_FIST,  6},
+    {ITEM_ENERGY_RING,            ITEM_ENERGY_RING_ACTIVE,      600u,  RING_EFFECT_ENERGY,      0},
+    {ITEM_LIFE_RING,              ITEM_LIFE_RING_ACTIVE,        1200u, RING_EFFECT_REGEN_LIFE,  0},
+    {ITEM_TIME_RING,              ITEM_TIME_RING_ACTIVE,        600u,  RING_EFFECT_SPEED,       30},
+    {ITEM_SWORD_RING,             ITEM_SWORD_RING_ACTIVE,       1800u, RING_EFFECT_SKILL_SWORD, 4},
+    {ITEM_AXE_RING,               ITEM_AXE_RING_ACTIVE,         1800u, RING_EFFECT_SKILL_AXE,   4},
+    {ITEM_CLUB_RING,              ITEM_CLUB_RING_ACTIVE,        1800u, RING_EFFECT_SKILL_CLUB,  4},
+    {ITEM_DWARVEN_RING,           ITEM_DWARVEN_RING_ACTIVE,     3600u, RING_EFFECT_DWARVEN,    0},
+    {ITEM_RING_OF_HEALING,        ITEM_RING_OF_HEALING_ACTIVE,  450u,  RING_EFFECT_REGEN_ROH,   0}
+};
+static const size_t g_ring_count = sizeof(g_ring_definitions) / sizeof(g_ring_definitions[0]);
+
+const RingDefinition* ring_definition_by_inactive(uint16_t id)
+{
+    for (size_t i = 0; i < g_ring_count; ++i) {
+        if (g_ring_definitions[i].inactive_id == id) return &g_ring_definitions[i];
+    }
+    return 0;
+}
+
+const RingDefinition* ring_definition_by_active(uint16_t id)
+{
+    for (size_t i = 0; i < g_ring_count; ++i) {
+        if (g_ring_definitions[i].active_id == id) return &g_ring_definitions[i];
+    }
+    return 0;
+}
+
+const RingDefinition* ring_definition_find(uint16_t id)
+{
+    for (size_t i = 0; i < g_ring_count; ++i) {
+        if (g_ring_definitions[i].inactive_id == id || g_ring_definitions[i].active_id == id) {
+            return &g_ring_definitions[i];
+        }
+    }
+    return 0;
 }
 
 void inventory_look_text(const InventoryItem* item, char* out, int outcap)
@@ -1858,12 +1949,73 @@ void inventory_look_text(const InventoryItem* item, char* out, int outcap)
     if (!item || outcap <= 0) {
         return;
     }
+    if (item->action_id > 0 && (item->type >= 2967 && item->type <= 2973)) {
+        const InventoryItemType* ktype = known_item_type(item->type);
+        char base[64];
+        if (ktype && ktype->singular) {
+            strncpy(base, ktype->singular, sizeof(base) - 1);
+            base[sizeof(base) - 1] = 0;
+        } else if (!world_map_item_name(item->type, base, sizeof(base))) {
+            strcpy(base, "a key");
+        }
+        snprintf(out, (size_t)outcap, "You see %s (Key: %04u).", base, (unsigned)item->action_id);
+        out[outcap - 1] = 0;
+        return;
+    }
+    const RingDefinition* rdef = ring_definition_find(item->type);
+    if (rdef) {
+        char base[64];
+        if (!world_map_item_name(item->type, base, sizeof(base))) {
+            strcpy(base, "a ring");
+        }
+        if (rdef->active_id == item->type) {
+            uint32_t rem_sec = 0;
+            if (item->expires_at_ms != 0) {
+                uint32_t now = net_now_ms();
+                int32_t diff = (int32_t)(item->expires_at_ms - now);
+                rem_sec = diff > 0 ? (uint32_t)(diff / 1000u) : 0u;
+            }
+            uint32_t minutes = (rem_sec + 59u) / 60u;
+            if (minutes > 0) {
+                snprintf(out, (size_t)outcap, "You see %s that has energy for %u minute%s left.",
+                         base, (unsigned)minutes, minutes == 1 ? "" : "s");
+            } else {
+                snprintf(out, (size_t)outcap, "You see %s that is about to expire.", base);
+            }
+        } else if (item->expires_at_ms > 0) {
+            uint32_t rem_sec = item->expires_at_ms / 1000u;
+            uint32_t minutes = (rem_sec + 59u) / 60u;
+            snprintf(out, (size_t)outcap, "You see %s that has energy for %u minute%s left.",
+                     base, (unsigned)minutes, minutes == 1 ? "" : "s");
+        } else {
+            snprintf(out, (size_t)outcap, "You see %s.", base);
+        }
+        out[outcap - 1] = 0;
+        return;
+    }
     const InventoryItemType* type = known_item_type(item->type);
     uint8_t kind = item_kind(item);
-    if (kind == INVENTORY_ITEM_FLUID && item->subtype == 10) {
-        snprintf(out, (size_t)outcap, "You see a vial of mana fluid.");
-    } else if (kind == INVENTORY_ITEM_FLUID && item->subtype == 0) {
-        snprintf(out, (size_t)outcap, "You see an empty vial.");
+    if (kind == INVENTORY_ITEM_FLUID) {
+        static const char* fluid_names[] = {
+            "empty", "water", "wine", "beer", "mud", "blood", "slime",
+            "oil", "urine", "milk", "mana fluid", "life fluid", "lemonade"
+        };
+        const char* fname = item->subtype < sizeof(fluid_names)/sizeof(fluid_names[0])
+            ? fluid_names[item->subtype] : "liquid";
+        char base_name[64];
+        if (type && type->singular) {
+            strncpy(base_name, type->singular, sizeof(base_name) - 1);
+            base_name[sizeof(base_name) - 1] = 0;
+        } else if (!world_map_item_name(item->type, base_name, sizeof(base_name))) {
+            strcpy(base_name, "a container");
+        }
+        if (item->subtype == 0) {
+            snprintf(out, (size_t)outcap, "You see %s.", base_name);
+        } else {
+            snprintf(out, (size_t)outcap, "You see %s of %s.", base_name, fname);
+        }
+        out[outcap - 1] = 0;
+        return;
     } else if (type && kind == INVENTORY_ITEM_STACKABLE && item->subtype > 1) {
         snprintf(out, (size_t)outcap, "You see %u %s.",
                  (unsigned)item->subtype, type->plural);
@@ -2063,6 +2215,12 @@ int inventory_give_item(InventoryState* state, InventoryItem item)
         if (item.subtype == 0) {
             return 1;
         }
+    }
+
+    /* 1.5 If item is a container and backpack slot (slot 3) is empty, equip it */
+    if (inventory_item_is_container(&item) && state->slots[3].type == ITEM_NONE) {
+        state->slots[3] = item;
+        return 1;
     }
 
     /* 2. Try to put into equipped backpack (slot 3) */
