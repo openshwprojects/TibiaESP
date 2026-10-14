@@ -44,6 +44,10 @@ static GameSession* g_sessions = NULL;
 static GameWorld* g_world = NULL;
 static HttpServer g_http_server;
 static PendingLogin g_pending_logins[MAX_PENDING_LOGINS];
+static volatile int g_pending_serial_cmd = 0;
+
+static void print_esp32_status();
+static void run_esp32_benchmark();
 
 static void pending_login_close(PendingLogin* login)
 {
@@ -140,6 +144,7 @@ static void server_task(void* param)
     } else {
         printf("[MAP] Warning: Original map unavailable; using endless grass fallback\n");
     }
+    accounts_init(map_root);
     player_store_init(map_root);
 
     if (!world_map_catalog_ready()) {
@@ -174,6 +179,8 @@ static void server_task(void* param)
 
     houses_init(map_root);
     printf("[HOUSE] House system indexed %d houses\n", houses_count());
+    printf("[MOVEUSE] Indexed %d portals and %d coord rules\n",
+           world_map_portal_count(), world_map_coord_rule_count());
     if (!game_world_init(g_world, g_sessions, MAX_GAME_SESSIONS)) {
         fprintf(stderr, "[ERROR] Game world metadata init failed below %s\n", map_root);
         vTaskDelete(NULL);
@@ -234,7 +241,7 @@ static void server_task(void* param)
             count++;
         }
 
-        int timeout_ms = 1000;
+        int timeout_ms = g_pending_serial_cmd ? 0 : 100;
         uint32_t before_select = net_now_ms();
         int world_timeout = game_world_timeout_ms(g_world, before_select);
         if (world_timeout < timeout_ms) {
@@ -380,6 +387,16 @@ static void server_task(void* param)
         }
         http_server_tick(&g_http_server, now);
 
+        int serial_cmd = g_pending_serial_cmd;
+        if (serial_cmd != 0) {
+            g_pending_serial_cmd = 0;
+            if (serial_cmd == 1) {
+                print_esp32_status();
+            } else if (serial_cmd == 2) {
+                run_esp32_benchmark();
+            }
+        }
+
         /* Yield briefly to ensure FreeRTOS idle task and Wi-Fi stack stay fed */
         vTaskDelay(pdMS_TO_TICKS(1));
     }
@@ -431,7 +448,115 @@ void setup()
     xTaskCreatePinnedToCore(server_task, "tibia_srv", 32768, NULL, 5, NULL, 1);
 }
 
+static void print_esp32_status()
+{
+    Serial.println("\n=== TIBIAESP ESP32-S3 LIVE HARDWARE STATUS ===");
+    Serial.printf("CPU Freq      : %u MHz (Xtensa LX7 Dual-Core)\n", (unsigned)ESP.getCpuFreqMHz());
+    Serial.printf("Free Heap     : %u / %u bytes\n", (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getHeapSize());
+    Serial.printf("Free PSRAM    : %u / %u bytes\n", (unsigned)ESP.getFreePsram(), (unsigned)ESP.getPsramSize());
+    Serial.printf("LittleFS      : %u / %u KB used\n",
+                  (unsigned)(LittleFS.usedBytes() / 1024),
+                  (unsigned)(LittleFS.totalBytes() / 1024));
+    Serial.printf("SoftAP IP     : %s (Login=%d, Game=%d, HTTP=%d)\n",
+                  WiFi.softAPIP().toString().c_str(), LOGIN_PORT, GAME_PORT, HTTP_PORT);
+    Serial.printf("Catalogs      : Monsters=%u, Homes=%u, NPCs=%u, Houses=%d\n",
+                  monster_catalog_count(), monster_home_catalog_count(),
+                  npc_catalog_count(), houses_count());
+    Serial.printf("MoveUse Rules : Portals=%d, CoordRules=%d, PAK=%d\n",
+                  world_map_portal_count(), world_map_coord_rule_count(),
+                  world_map_pak_enabled());
+    if (g_world) {
+        int active_players = 0;
+        int active_mons = 0;
+        for (int i = 0; i < g_world->session_count; ++i) {
+            if (g_world->sessions[i].active) ++active_players;
+        }
+        for (int i = 0; i < MAX_MONSTERS; ++i) {
+            if (g_world->monsters[i].active && g_world->monsters[i].health > 0) ++active_mons;
+        }
+        Serial.printf("World State   : ActivePlayers=%d/%d, AliveMonsters=%d/%d, ActiveHomes=%u, NPCs=%u\n",
+                      active_players, g_world->session_count,
+                      active_mons, MAX_MONSTERS,
+                      g_world->monster_home_count, g_world->npc_count);
+    }
+    Serial.println("==============================================");
+}
+
+static void run_esp32_benchmark()
+{
+    Serial.println("\n=== TIBIAESP ESP32-S3 ON-CHIP HARDWARE BENCHMARK ===");
+    const int N = 10000;
+
+    /* 1. O(log N) Portal Lookup Benchmark */
+    uint32_t t0 = micros();
+    int portal_hits = 0;
+    for (int i = 0; i < N; ++i) {
+        uint16_t dx, dy; uint8_t dz, ss;
+        portal_hits += world_map_find_portal(32097 + (i & 7), 32219, 7, &dx, &dy, &dz, &ss);
+    }
+    uint32_t dt_portal = micros() - t0;
+
+    /* 2. O(log N) Coordinate Action Rule Lookup Benchmark */
+    static char rule_buf[2][512];
+    t0 = micros();
+    int coord_hits = 0;
+    for (int i = 0; i < N; ++i) {
+        coord_hits += world_map_get_coord_rules(MOVEUSE_TRIGGER_COLLISION, 32091 + (i & 7), 32205, 8, 431, rule_buf, 2);
+    }
+    uint32_t dt_coord = micros() - t0;
+
+    /* 3. O(log N) House Door Spatial Index Benchmark */
+    t0 = micros();
+    int house_hits = 0;
+    for (int i = 0; i < N; ++i) {
+        if (house_find_by_door(32090 + (i & 31), 32200, 7, NULL) != 0) ++house_hits;
+    }
+    uint32_t dt_house = micros() - t0;
+
+    /* 4. Cached Map Tile Read Benchmark */
+    static WorldMapTile tile;
+    t0 = micros();
+    int tile_hits = 0;
+    for (int i = 0; i < N; ++i) {
+        tile_hits += world_map_get_tile(32097 + (i & 15), 32219 + ((i >> 4) & 15), 7, &tile);
+    }
+    uint32_t dt_tile = micros() - t0;
+
+    /* 5. Game World Tick Benchmark (1000 ticks) */
+    uint32_t dt_tick = 0;
+    if (g_world) {
+        uint32_t base_ms = net_now_ms();
+        t0 = micros();
+        for (int i = 0; i < 1000; ++i) {
+            game_world_tick(g_world, base_ms);
+        }
+        dt_tick = micros() - t0;
+    }
+
+    Serial.printf("[BENCH] Portal O(log N)     : %u us / %d ops (%.2f us/op, hits=%d)\n",
+                  (unsigned)dt_portal, N, (double)dt_portal / N, portal_hits);
+    Serial.printf("[BENCH] CoordRule O(log N)  : %u us / %d ops (%.2f us/op, hits=%d)\n",
+                  (unsigned)dt_coord, N, (double)dt_coord / N, coord_hits);
+    Serial.printf("[BENCH] HouseDoor O(log N)  : %u us / %d ops (%.2f us/op, hits=%d)\n",
+                  (unsigned)dt_house, N, (double)dt_house / N, house_hits);
+    Serial.printf("[BENCH] MapTile Cache Read  : %u us / %d ops (%.2f us/op, hits=%d)\n",
+                  (unsigned)dt_tile, N, (double)dt_tile / N, tile_hits);
+    Serial.printf("[BENCH] game_world_tick()   : %u us / 1000 ticks (%.2f us/tick)\n",
+                  (unsigned)dt_tick, (double)dt_tick / 1000.0);
+    Serial.println("=== BENCHMARK COMPLETE ===");
+}
+
 void loop()
 {
-    vTaskDelay(pdMS_TO_TICKS(1000));
+    if (Serial.available()) {
+        String cmd = Serial.readStringUntil('\n');
+        cmd.trim();
+        if (cmd.equalsIgnoreCase("status")) {
+            g_pending_serial_cmd = 1;
+        } else if (cmd.equalsIgnoreCase("bench")) {
+            g_pending_serial_cmd = 2;
+        }
+    }
+    vTaskDelay(pdMS_TO_TICKS(50));
 }
+

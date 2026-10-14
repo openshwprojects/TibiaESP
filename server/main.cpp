@@ -107,7 +107,7 @@ static int self_test(void)
     /* Immutable gameplay tables: account routing, normalized spell words,
      * authentic starter values and logical-fluid wire colours. */
     int account_tables_ok = 1;
-    for (int i = 0; i < ACCOUNT_COUNT; ++i) {
+    for (int i = 0; i < DEFAULT_ACCOUNT_COUNT; ++i) {
         uint32_t number = (uint32_t)(1234 + i);
         char password[16];
         snprintf(password, sizeof(password), "%u", (unsigned)number);
@@ -257,6 +257,7 @@ int main(int argc, char** argv)
     } else {
         printf("Original map unavailable; using endless grass fallback\n");
     }
+    accounts_init(loaded_map_root);
     player_store_init(loaded_map_root);
     if (!world_map_catalog_ready()) {
         fprintf(stderr,

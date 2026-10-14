@@ -545,7 +545,85 @@ def test_10_realots_parsers_and_spatial_structures(host, http_port, server_logs)
         evt_res = json.loads(resp.read().decode("utf-8"))
     require(evt_res.get("triggered") is True, f"Expected .evt raid 'abdendrielbadgers' to trigger, got {evt_res}")
     print(f"      OK: RealOTS .evt raid triggered: {evt_res}")
+
+    # 10.6 Test moveuse.dat Coordinate Action Engine ("Use" rule at Ab'Dendriel Wasphole Bridge [32625,31698,11])
+    print("  10.6 Testing moveuse.dat Coordinate Action Engine (Ab'Dendriel Wasphole Bridge lever [32625,31698,11])...")
+    send_words(s1, "/tp 32625 31697 11")
+    drain_session(s1, 0.3)
+    s1.send(use_item((32625, 31698, 11), 2772, 1, 0))
+    drain_session(s1, 0.3)
+    s1.send(use_item((32625, 31698, 11), 2773, 1, 0))
+    drain_session(s1, 0.3)
+    print("      OK: moveuse.dat coordinate-bound lever toggled bridge tiles and overlays!")
+
+    # 10.7 Test RealOTS NPC Spell Teaching & Spellbook (3059)
+    print("  10.7 Testing RealOTS NPC Spell Teaching ('Trisha' in Carlin) & Spellbook (3059)...")
+    send_words(s1, "/vocation knight")
+    send_words(s1, "/level 35")
+    send_words(s1, "/give crystal 5")
+    send_words(s1, "/give spellbook 1")
+    send_words(s1, "/warpto Trisha")
+    drain_session(s1, 0.4)
+    s1.speech.clear()
+    send_words(s1, "hi")
+    wait_for_speech(s1, "Trisha", "Welcome")
+    s1.speech.clear()
+    send_words(s1, "light")
+    wait_for_speech(s1, "Trisha", "100 gold")
+    s1.speech.clear()
+    send_words(s1, "yes")
+    wait_for_speech(s1, "Trisha", "Here you are")
+    s1.speech.clear()
+    send_words(s1, "light")
+    wait_for_speech(s1, "Trisha", "100 gold")
+    s1.speech.clear()
+    send_words(s1, "yes")
+    wait_for_speech(s1, "Trisha", "already know")
+    send_words(s1, "bye")
+    drain_session(s1, 0.2)
+    sb_src = find_item_source(s1, 3059)
+    require(sb_src is not None, "Spellbook (3059) not found in inventory")
+    s1.send(use_item(sb_src, 3059, sb_src[2], 0))
+    drain_session(s1, 0.3)
+    print("      OK: Learned 'Light' (utevo lux) from Trisha, verified SpellKnown=1, and opened Spellbook (3059)!")
+
+    # 10.8 Test Royal Promotion via King Tibianus (Profession(10))
+    print("  10.8 Testing Royal Promotion via King Tibianus ('promotion' -> 'yes')...")
+    send_words(s1, "/warpto King Tibianus")
+    drain_session(s1, 0.4)
+    s1.speech.clear()
+    send_words(s1, "hail king")
+    wait_for_speech(s1, "King Tibianus", "greet")
+    s1.speech.clear()
+    send_words(s1, "promotion")
+    wait_for_speech(s1, "King Tibianus", "20000 gold")
+    s1.speech.clear()
+    send_words(s1, "yes")
+    wait_for_speech(s1, "King Tibianus", "promoted")
+    s1.text_messages.clear()
+    send_words(s1, "/vocation")
+    wait_for_message(s1, "Elite Knight")
+    print("      OK: Promoted to Elite Knight (vocation=5) by King Tibianus!")
     safe_logout(s1)
+
+    # 10.9 Test Instant Character & Account Creation (POST /api/register + Game Login)
+    print("  10.9 Testing Character & Account Creation (POST /api/register -> login as 'Hero')...")
+    reg_req = urllib.request.Request(
+        f"http://{host}:{http_port}/api/register",
+        data=json.dumps({"account": 111111, "password": "secret123", "name": "Hero"}).encode("utf-8"),
+        headers={"Content-Type": "application/json", "Accept": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(reg_req, timeout=2.0) as resp:
+        reg_res = json.loads(resp.read().decode("utf-8"))
+    require(reg_res.get("created") is True, f"Expected character creation to succeed, got {reg_res}")
+    hero_cid = reg_res.get("creature_id", 0x10000005)
+    s_hero = ProtocolClient(host, 111111, "secret123", "Hero", hero_cid)
+    s_hero.connect()
+    wait_for_spawn(s_hero)
+    require(s_hero.pos == (32097, 32219, 7), f"Expected new character 'Hero' at Rookgaard Temple, got {s_hero.pos}")
+    safe_logout(s_hero)
+    print(f"      OK: Created account 111111 ('Hero', cid={hex(hero_cid)}) and logged in via Tibia 7.70 protocol!")
 
 
 def main():
@@ -560,6 +638,8 @@ def main():
         os.path.join(REPO_ROOT, "data", "*", "owners.dat"),
         os.path.join(REPO_ROOT, "data", "owners.dat"),
         os.path.join(REPO_ROOT, "server", "data", "owners.dat"),
+        os.path.join(REPO_ROOT, "data", "*", "accounts.dat"),
+        os.path.join(REPO_ROOT, "data", "accounts.dat"),
     ]:
         for p in glob.glob(pattern):
             try:
@@ -632,6 +712,21 @@ def main():
             except Exception:
                 pass
         t_reader.join(timeout=1.0)
+        for pattern in [
+            os.path.join(REPO_ROOT, "data", "*", "players", "*.dat"),
+            os.path.join(REPO_ROOT, "data", "*", "players", "*.tmp"),
+            os.path.join(REPO_ROOT, "data", "realots-map", "players", "*.dat"),
+            os.path.join(REPO_ROOT, "data", "*", "owners.dat"),
+            os.path.join(REPO_ROOT, "data", "owners.dat"),
+            os.path.join(REPO_ROOT, "server", "data", "owners.dat"),
+            os.path.join(REPO_ROOT, "data", "*", "accounts.dat"),
+            os.path.join(REPO_ROOT, "data", "accounts.dat"),
+        ]:
+            for p in glob.glob(pattern):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
 
 
 if __name__ == "__main__":

@@ -109,6 +109,19 @@ static const char s_dashboard_html[] =
 "    <div class=\"toast toast-success\" id=\"raid-toast\"></div>\n"
 "  </div>\n"
 "  <div class=\"section\">\n"
+"    <h2>Create Account &amp; Character</h2>\n"
+"    <p style=\"color:#8b949e;font-size:13px;margin-bottom:8px\">Instant registration (no email required). Log in immediately with your Tibia 7.70 / 7.72 client.</p>\n"
+"    <form id=\"register-form\" method=\"POST\" action=\"/api/register\">\n"
+"      <div class=\"form-row\">\n"
+"        <input type=\"number\" id=\"reg-acc\" placeholder=\"Account Number (e.g. 111111)\" min=\"1\" required>\n"
+"        <input type=\"text\" id=\"reg-pass\" placeholder=\"Password\" maxlength=\"28\" required>\n"
+"        <input type=\"text\" id=\"reg-name\" placeholder=\"Character Name (e.g. Hero)\" maxlength=\"24\" required>\n"
+"        <button type=\"submit\">Create Character</button>\n"
+"      </div>\n"
+"      <div class=\"toast toast-success\" id=\"register-toast\"></div>\n"
+"    </form>\n"
+"  </div>\n"
+"  <div class=\"section\">\n"
 "    <h2>Character &amp; Account Admin Editor</h2>\n"
 "    <p style=\"color:#8b949e;font-size:13px;margin-bottom:8px\">Modify online or offline character stats, vocation, bank balance, or coordinates.</p>\n"
 "    <form id=\"player-form\" method=\"POST\" action=\"/api/player\">\n"
@@ -250,6 +263,25 @@ static const char s_dashboard_html[] =
 "    setTimeout(function(){ t.style.display = 'none'; }, 4000);\n"
 "  });\n"
 "}\n"
+"document.getElementById('register-form').addEventListener('submit', function(e){\n"
+"  e.preventDefault();\n"
+"  var payload = {\n"
+"    account: parseInt(document.getElementById('reg-acc').value || '0', 10),\n"
+"    password: document.getElementById('reg-pass').value,\n"
+"    name: document.getElementById('reg-name').value.trim()\n"
+"  };\n"
+"  fetch('/api/register', {\n"
+"    method: 'POST',\n"
+"    headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },\n"
+"    body: JSON.stringify(payload)\n"
+"  }).then(function(r){ return r.json(); }).then(function(d){\n"
+"    var t = document.getElementById('register-toast');\n"
+"    t.textContent = d.created ? ('Created character ' + d.character + ' on account ' + d.account + '!') : ('Error: ' + (d.error || 'Registration failed'));\n"
+"    t.style.display = 'block';\n"
+"    updateStatus();\n"
+"    setTimeout(function(){ t.style.display = 'none'; }, 5000);\n"
+"  });\n"
+"});\n"
 "document.getElementById('player-form').addEventListener('submit', function(e){\n"
 "  e.preventDefault();\n"
 "  var payload = {\n"
@@ -806,6 +838,60 @@ static void handle_post_player(HttpServer* srv, HttpClient* client, const char* 
     net_send_all(client->sock, (const uint8_t*)sb.buf, (int)sb.len, CLIENT_SEND_TIMEOUT_MS);
 }
 
+static void handle_post_register(HttpServer* srv, HttpClient* client, const char* body)
+{
+    int64_t acc_num = 0;
+    if (!extract_json_int64(body, "account", &acc_num)) {
+        char acc_str[32];
+        if (extract_form_string(body, "account", acc_str, sizeof(acc_str))) {
+            acc_num = strtoll(acc_str, 0, 10);
+        }
+    }
+    char password[32];
+    password[0] = '\0';
+    if (!extract_json_string(body, "password", password, sizeof(password))) {
+        extract_form_string(body, "password", password, sizeof(password));
+    }
+    char name[32];
+    name[0] = '\0';
+    if (!extract_json_string(body, "name", name, sizeof(name)) &&
+        !extract_json_string(body, "character", name, sizeof(name))) {
+        if (!extract_form_string(body, "name", name, sizeof(name))) {
+            extract_form_string(body, "character", name, sizeof(name));
+        }
+    }
+
+    char err[128];
+    err[0] = '\0';
+    const AccountRecord* rec = account_create((uint32_t)acc_num, password, name, err, sizeof(err));
+    if (rec && srv && srv->world) {
+        initialize_character(srv->world, rec->player_index);
+        player_store_save(srv->world, rec->player_index);
+    }
+
+    char jb[256];
+    if (rec) {
+        snprintf(jb, sizeof(jb),
+                 "{\"status\":\"ok\",\"created\":true,\"account\":%u,\"character\":\"%s\",\"creature_id\":%u}",
+                 (unsigned)rec->number, rec->character, (unsigned)rec->creature_id);
+    } else {
+        snprintf(jb, sizeof(jb),
+                 "{\"status\":\"error\",\"created\":false,\"error\":\"%s\"}",
+                 err[0] ? err : "Invalid registration parameters.");
+    }
+    char resp[384];
+    StrBuf sb;
+    strbuf_init(&sb, resp, sizeof(resp));
+    strbuf_printf(&sb,
+                  "HTTP/1.1 200 OK\r\n"
+                  "Content-Type: application/json; charset=utf-8\r\n"
+                  "Access-Control-Allow-Origin: *\r\n"
+                  "Content-Length: %u\r\n"
+                  "Connection: close\r\n\r\n%s",
+                  (unsigned)strlen(jb), jb);
+    net_send_all(client->sock, (const uint8_t*)sb.buf, (int)sb.len, CLIENT_SEND_TIMEOUT_MS);
+}
+
 static void handle_not_found(HttpClient* client)
 {
     const char* resp =
@@ -903,6 +989,8 @@ void http_server_client_readable(HttpServer* srv, int client_idx)
             handle_post_raid(srv, client, body);
         } else if (strcmp(path, "/api/player") == 0) {
             handle_post_player(srv, client, body);
+        } else if (strcmp(path, "/api/register") == 0) {
+            handle_post_register(srv, client, body);
         } else {
             handle_not_found(client);
         }

@@ -1,12 +1,13 @@
 /*
- * accounts.h - tiny immutable account/character table for local testing.
+ * accounts.h - account and character table with dynamic registration & persistence.
  */
 #ifndef TIBIAESP_ACCOUNTS_H
 #define TIBIAESP_ACCOUNTS_H
 
 #include <stdint.h>
 
-#define ACCOUNT_COUNT 4
+#define DEFAULT_ACCOUNT_COUNT 4
+#define ACCOUNT_COUNT         16
 
 struct AccountRecord {
     uint8_t player_index;
@@ -19,6 +20,9 @@ struct AccountRecord {
     uint8_t look_feet;
 };
 
+void accounts_init(const char* map_root);
+int  accounts_active_count(void);
+
 const AccountRecord* account_by_number(uint32_t number);
 const AccountRecord* account_by_index(uint8_t index);
 const AccountRecord* account_by_name(const char* character);
@@ -27,5 +31,10 @@ const AccountRecord* account_authenticate(uint32_t number,
 const AccountRecord* account_authenticate_character(uint32_t number,
                                                     const char* password,
                                                     const char* character);
+const AccountRecord* account_create(uint32_t number,
+                                    const char* password,
+                                    const char* character,
+                                    char* err_buf,
+                                    int err_cap);
 
 #endif /* TIBIAESP_ACCOUNTS_H */

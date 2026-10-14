@@ -72,7 +72,8 @@ enum NpcActionKind {
     NPC_ACTION_START_POS    = 1 << 5,
     NPC_ACTION_TELEPORT     = 1 << 6,
     NPC_ACTION_EFFECT_OPP   = 1 << 7,
-    NPC_ACTION_SET_QUEST    = 1 << 8
+    NPC_ACTION_SET_QUEST    = 1 << 8,
+    NPC_ACTION_TEACH_SPELL  = 1 << 9
 };
 
 struct NpcReplyResult {
@@ -99,6 +100,7 @@ struct NpcReplyResult {
     uint8_t  effect_opp;
     uint16_t quest_id;
     uint8_t  quest_value;
+    uint16_t spell_id;
 };
 
 struct NpcReplyContext {
@@ -107,6 +109,7 @@ struct NpcReplyContext {
     uint8_t sex;
     uint8_t premium;
     uint8_t pz_block;
+    uint8_t vocation;
     uint8_t topic;
     uint8_t data;
     uint16_t trade_type;
@@ -116,14 +119,16 @@ struct NpcReplyContext {
     uint32_t item_count;
     uint32_t (*count_item_callback)(void* user_data, uint16_t item_type);
     uint32_t (*get_quest_callback)(void* user_data, uint16_t quest_id);
+    int (*spell_known_callback)(void* user_data, uint16_t spell_id);
     uint8_t blessings;
     void* user_data;
 
     NpcReplyContext()
-        : player_name(0), level(0), sex(0), premium(0), pz_block(0),
+        : player_name(0), level(0), sex(0), premium(0), pz_block(0), vocation(0),
           topic(0), data(0), trade_type(0), trade_amount(0), trade_price(0),
           player_money(0), item_count(0),
-          count_item_callback(0), get_quest_callback(0), blessings(0), user_data(0)
+          count_item_callback(0), get_quest_callback(0), spell_known_callback(0),
+          blessings(0), user_data(0)
     {
     }
 };
@@ -134,6 +139,10 @@ int npc_catalog_ready(void);
 unsigned npc_catalog_count(void);
 const NpcDefinition* npc_catalog_at(unsigned index);
 const NpcDefinition* npc_catalog_find_name(const char* name);
+
+uint16_t npc_spell_min_level(uint16_t spell_id);
+const char* npc_spell_name(uint16_t spell_id);
+const char* npc_spell_words(uint16_t spell_id);
 
 /* Evaluate dialogue rules against the source .npc scripts:
  * situation, ordered text patterns, number capture (%1), sex/premium/level,

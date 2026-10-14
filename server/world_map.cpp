@@ -14,13 +14,17 @@
 
 #define SECTOR_SIZE             32
 #define SECTOR_TILE_COUNT       (SECTOR_SIZE * SECTOR_SIZE)
-#define SECTOR_ITEM_CAPACITY    (SECTOR_TILE_COUNT * WORLD_MAP_TILE_ITEMS)
+#define SECTOR_ITEM_CAPACITY    4096
 #define WORLD_ITEM_TYPE_COUNT   6000
 #define WORLD_PATH_CAPACITY     512
 #define SECTOR_LINE_CAPACITY    9216
-#define SECTOR_CACHE_COUNT      8
-#define OBJECT_ACTION_CACHE_COUNT 32
-#define OBJECT_NAME_CACHE_COUNT    8
+#if defined(ESP_PLATFORM)
+#define SECTOR_CACHE_COUNT      64
+#else
+#define SECTOR_CACHE_COUNT      128
+#endif
+#define OBJECT_ACTION_CACHE_COUNT 256
+#define OBJECT_NAME_CACHE_COUNT   128
 #define OBJECT_NAME_CACHE_CAPACITY 32
 
 #define TYPE_CUMULATIVE         0x00100u
@@ -105,6 +109,31 @@ static int g_snapshot_enabled;
 static char g_objects_path[WORLD_PATH_CAPACITY];
 static char g_moveuse_path[WORLD_PATH_CAPACITY];
 
+#define MAX_MOVEUSE_PORTALS     256
+#define MAX_MOVEUSE_COORD_RULES 1024
+
+struct MoveUsePortal {
+    uint16_t src_x;
+    uint16_t src_y;
+    uint8_t  src_z;
+    uint8_t  set_start;
+    uint16_t dst_x;
+    uint16_t dst_y;
+    uint8_t  dst_z;
+    uint8_t  pad;
+};
+
+struct MoveUseCoordRule {
+    uint16_t x;
+    uint16_t y;
+    uint8_t  z;
+    uint8_t  trigger;
+    uint16_t obj_type;
+    uint16_t seq;
+    uint16_t pad;
+    uint32_t offset;
+};
+
 struct WorldMapData {
     uint32_t type_flags[WORLD_ITEM_TYPE_COUNT];
     uint16_t type_speeds[WORLD_ITEM_TYPE_COUNT];
@@ -124,6 +153,13 @@ struct WorldMapData {
     SectorCache caches[SECTOR_CACHE_COUNT];
     PakSectorEntry pak_entries[PAK_MAX_ENTRIES];
     uint32_t pak_entry_count;
+    MoveUsePortal portals[MAX_MOVEUSE_PORTALS];
+    uint16_t portal_count;
+    MoveUseCoordRule coord_rules[MAX_MOVEUSE_COORD_RULES];
+    uint16_t coord_rule_count;
+    uint32_t coord_rule_pool_used;
+    char coord_rule_pool[147456];
+    tinfl_decompressor decomp;
     char pak_path[WORLD_PATH_CAPACITY];
     char uncomp_buf[98304];
     unsigned char comp_buf[32768];
@@ -156,13 +192,21 @@ static WorldMapData* g_map_data = &g_map_data_storage;
 #define g_caches               (g_map_data->caches)
 #define g_pak_entries          (g_map_data->pak_entries)
 #define g_pak_entry_count      (g_map_data->pak_entry_count)
+#define g_portals              (g_map_data->portals)
+#define g_portal_count         (g_map_data->portal_count)
+#define g_coord_rules          (g_map_data->coord_rules)
+#define g_coord_rule_count     (g_map_data->coord_rule_count)
+#define g_coord_rule_pool_used (g_map_data->coord_rule_pool_used)
+#define g_coord_rule_pool      (g_map_data->coord_rule_pool)
 #define g_pak_path             (g_map_data->pak_path)
 #define g_uncomp_buf           (g_map_data->uncomp_buf)
 #define g_comp_buf             (g_map_data->comp_buf)
 #define g_sector_line          (g_map_data->sector_line)
 
+static FILE* g_pak_file;
 static int g_metadata_loaded;
 static uint32_t g_cache_age;
+static SectorCache* g_last_sector;
 static ObjectActionCacheEntry g_object_action_cache[OBJECT_ACTION_CACHE_COUNT];
 static uint32_t g_object_action_cache_age;
 static ObjectNameCacheEntry g_object_name_cache[OBJECT_NAME_CACHE_COUNT];
@@ -411,22 +455,6 @@ static int load_object_types(void)
     return 1;
 }
 
-#define MAX_MOVEUSE_PORTALS 256
-
-struct MoveUsePortal {
-    uint16_t src_x;
-    uint16_t src_y;
-    uint8_t  src_z;
-    uint8_t  set_start;
-    uint16_t dst_x;
-    uint16_t dst_y;
-    uint8_t  dst_z;
-    uint8_t  pad;
-};
-
-static MoveUsePortal g_portals[MAX_MOVEUSE_PORTALS];
-static uint16_t g_portal_count;
-
 static int compare_portal(const void* a, const void* b)
 {
     const MoveUsePortal* pa = (const MoveUsePortal*)a;
@@ -436,9 +464,30 @@ static int compare_portal(const void* a, const void* b)
     return (int)pa->src_y - (int)pb->src_y;
 }
 
-/* Parse both relative collision displacements (holes, trapdoors, stairs/ramps)
- * and coordinate-specific collision portals (magic forcefields, citizenship
- * portals, dungeon entrances/exits) from dat/moveuse.dat. */
+static int compare_coord_rule(const void* a, const void* b)
+{
+    const MoveUseCoordRule* ra = (const MoveUseCoordRule*)a;
+    const MoveUseCoordRule* rb = (const MoveUseCoordRule*)b;
+    if (ra->z != rb->z) return (int)ra->z - (int)rb->z;
+    if (ra->x != rb->x) return (int)ra->x - (int)rb->x;
+    if (ra->y != rb->y) return (int)ra->y - (int)rb->y;
+    if (ra->trigger != rb->trigger) return (int)ra->trigger - (int)rb->trigger;
+    return (int)ra->seq - (int)rb->seq;
+}
+
+static int compare_pak_entry(const void* a, const void* b)
+{
+    const PakSectorEntry* ea = (const PakSectorEntry*)a;
+    const PakSectorEntry* eb = (const PakSectorEntry*)b;
+    if (ea->sz != eb->sz) return (int)ea->sz - (int)eb->sz;
+    if (ea->sx != eb->sx) return (int)ea->sx - (int)eb->sx;
+    return (int)ea->sy - (int)eb->sy;
+}
+
+/* Parse relative collision displacements (holes, trapdoors, stairs/ramps),
+ * coordinate-specific collision portals (magic forcefields, citizenship
+ * portals, dungeon entrances/exits), and all coordinate-bound Use, Collision,
+ * Separation, and MultiUse rules from dat/moveuse.dat. */
 static int load_collision_moves(void)
 {
     FILE* file = fopen(g_moveuse_path, "rb");
@@ -448,70 +497,124 @@ static int load_collision_moves(void)
 
     memset(g_type_collision_moves, 0, sizeof(g_type_collision_moves));
     g_portal_count = 0;
-    char line[1024];
-    while (fgets(line, sizeof(line), file)) {
-        const char* rule = line;
+    g_coord_rule_count = 0;
+    g_coord_rule_pool_used = 0;
+    for (;;) {
+        long line_offset = ftell(file);
+        if (line_offset < 0 || !fgets(g_sector_line, sizeof(g_sector_line), file)) {
+            break;
+        }
+        const char* rule = g_sector_line;
         while (*rule == ' ' || *rule == '\t') {
             ++rule;
         }
-        if (strncmp(rule, "Collision,", 10) != 0) {
+        if (*rule == '#' || *rule == '\0' || *rule == '\r' || *rule == '\n') {
+            continue;
+        }
+
+        uint8_t trigger = 0;
+        if (strncmp(rule, "Use,", 4) == 0) {
+            trigger = MOVEUSE_TRIGGER_USE;
+        } else if (strncmp(rule, "Collision,", 10) == 0) {
+            trigger = MOVEUSE_TRIGGER_COLLISION;
+        } else if (strncmp(rule, "Separation,", 11) == 0) {
+            trigger = MOVEUSE_TRIGGER_SEPARATION;
+        } else if (strncmp(rule, "MultiUse,", 9) == 0) {
+            trigger = MOVEUSE_TRIGGER_MULTIUSE;
+        } else {
+            continue;
+        }
+
+        const char* arrow = strstr(rule, "->");
+        if (!arrow) {
             continue;
         }
 
         const char* type_text = strstr(rule, "IsType (Obj1,");
-        const char* arrow = strstr(rule, "->");
-        if (!type_text || !arrow || type_text > arrow) {
-            continue;
-        }
-        type_text += 13;
-        char* type_end = 0;
-        unsigned long type_id = strtoul(type_text, &type_end, 10);
-        if (type_end == type_text || type_id >= WORLD_ITEM_TYPE_COUNT) {
-            continue;
+        unsigned long type_id = 0;
+        if (type_text && type_text < arrow) {
+            char* type_end = 0;
+            type_id = strtoul(type_text + 13, &type_end, 10);
+            if (type_end == type_text + 13 || type_id >= WORLD_ITEM_TYPE_COUNT) {
+                type_id = 0;
+            }
         }
 
         const char* pos_text = strstr(rule, "IsPosition (Obj1,[");
+        if (!pos_text || pos_text > arrow) {
+            pos_text = strstr(rule, "IsPosition (Obj2,[");
+        }
         if (pos_text && pos_text < arrow) {
             unsigned sx = 0, sy = 0, sz = 0;
             if (sscanf(pos_text + 18, "%u,%u,%u]", &sx, &sy, &sz) == 3) {
-                unsigned dx = 0, dy = 0, dz = 0;
-                int got_dst = 0;
-                const char* mt = strstr(arrow, "MoveTop(Obj1,[");
-                if (mt && sscanf(mt + 14, "%u,%u,%u]", &dx, &dy, &dz) == 3) {
-                    got_dst = 1;
-                } else {
-                    const char* mtm = strstr(arrow, "MoveTopOnMap(");
-                    if (mtm) {
-                        const char* second_br = strchr(mtm + 13, '[');
-                        if (second_br) second_br = strchr(second_br + 1, '[');
-                        if (second_br && sscanf(second_br, "[%u,%u,%u]", &dx, &dy, &dz) == 3) {
-                            got_dst = 1;
-                        }
+                /* Index non-Depot coordinate rules for O(log N) lookup */
+                if (!strstr(arrow, "LoadDepot(") && !strstr(arrow, "SaveDepot(") &&
+                    g_coord_rule_count < MAX_MOVEUSE_COORD_RULES) {
+                    MoveUseCoordRule* cr = &g_coord_rules[g_coord_rule_count];
+                    cr->x = (uint16_t)sx;
+                    cr->y = (uint16_t)sy;
+                    cr->z = (uint8_t)sz;
+                    cr->trigger = trigger;
+                    cr->obj_type = (uint16_t)type_id;
+                    cr->seq = g_coord_rule_count;
+                    cr->pad = 0;
+                    size_t rlen = strlen(rule);
+                    if (rlen > 511) rlen = 511;
+                    if (g_coord_rule_pool_used + rlen + 1 <= sizeof(g_coord_rule_pool)) {
+                        cr->offset = 0x80000000u | g_coord_rule_pool_used;
+                        memcpy(g_coord_rule_pool + g_coord_rule_pool_used, rule, rlen);
+                        g_coord_rule_pool[g_coord_rule_pool_used + rlen] = '\0';
+                        g_coord_rule_pool_used += (uint32_t)(rlen + 1);
+                    } else {
+                        cr->offset = (uint32_t)line_offset;
                     }
+                    ++g_coord_rule_count;
                 }
-                if (got_dst && g_portal_count < MAX_MOVEUSE_PORTALS) {
-                    int dup = 0;
-                    for (uint16_t i = 0; i < g_portal_count; ++i) {
-                        if (g_portals[i].src_x == (uint16_t)sx &&
-                            g_portals[i].src_y == (uint16_t)sy &&
-                            g_portals[i].src_z == (uint8_t)sz) {
-                            dup = 1;
-                            break;
+
+                if (trigger == MOVEUSE_TRIGGER_COLLISION && type_id > 0) {
+                    unsigned dx = 0, dy = 0, dz = 0;
+                    int got_dst = 0;
+                    const char* mt = strstr(arrow, "MoveTop(Obj1,[");
+                    if (mt && sscanf(mt + 14, "%u,%u,%u]", &dx, &dy, &dz) == 3) {
+                        got_dst = 1;
+                    } else {
+                        const char* mtm = strstr(arrow, "MoveTopOnMap(");
+                        if (mtm) {
+                            const char* second_br = strchr(mtm + 13, '[');
+                            if (second_br) second_br = strchr(second_br + 1, '[');
+                            if (second_br && sscanf(second_br, "[%u,%u,%u]", &dx, &dy, &dz) == 3) {
+                                got_dst = 1;
+                            }
                         }
                     }
-                    if (!dup) {
-                        MoveUsePortal* p = &g_portals[g_portal_count++];
-                        p->src_x = (uint16_t)sx;
-                        p->src_y = (uint16_t)sy;
-                        p->src_z = (uint8_t)sz;
-                        p->set_start = strstr(arrow, "SetStart(Obj2,[") ? 1 : 0;
-                        p->dst_x = (uint16_t)dx;
-                        p->dst_y = (uint16_t)dy;
-                        p->dst_z = (uint8_t)dz;
-                        p->pad = 0;
+                    if (got_dst && g_portal_count < MAX_MOVEUSE_PORTALS) {
+                        int dup = 0;
+                        for (uint16_t i = 0; i < g_portal_count; ++i) {
+                            if (g_portals[i].src_x == (uint16_t)sx &&
+                                g_portals[i].src_y == (uint16_t)sy &&
+                                g_portals[i].src_z == (uint8_t)sz) {
+                                dup = 1;
+                                break;
+                            }
+                        }
+                        if (!dup) {
+                            MoveUsePortal* p = &g_portals[g_portal_count++];
+                            p->src_x = (uint16_t)sx;
+                            p->src_y = (uint16_t)sy;
+                            p->src_z = (uint8_t)sz;
+                            p->set_start = strstr(arrow, "SetStart(Obj2,[") ? 1 : 0;
+                            p->dst_x = (uint16_t)dx;
+                            p->dst_y = (uint16_t)dy;
+                            p->dst_z = (uint8_t)dz;
+                            p->pad = 0;
+                        }
                     }
                 }
             }
+            continue;
+        }
+
+        if (trigger != MOVEUSE_TRIGGER_COLLISION || type_id == 0) {
             continue;
         }
 
@@ -544,6 +647,9 @@ static int load_collision_moves(void)
     if (g_portal_count > 1) {
         qsort(g_portals, g_portal_count, sizeof(MoveUsePortal), compare_portal);
     }
+    if (g_coord_rule_count > 1) {
+        qsort(g_coord_rules, g_coord_rule_count, sizeof(MoveUseCoordRule), compare_coord_rule);
+    }
     return !read_failed;
 }
 
@@ -560,10 +666,15 @@ int world_map_init(const char* root, int start_x, int start_y, int start_z)
         return 0;
     }
 #endif
+    if (g_pak_file) {
+        fclose(g_pak_file);
+        g_pak_file = 0;
+    }
     g_enabled = 0;
     g_metadata_loaded = 0;
     memset(g_caches, 0, sizeof(g_caches));
     g_cache_age = 0;
+    g_last_sector = 0;
     memset(g_object_action_cache, 0, sizeof(g_object_action_cache));
     g_object_action_cache_age = 0;
     memset(g_object_name_cache, 0, sizeof(g_object_name_cache));
@@ -624,10 +735,18 @@ int world_map_init(const char* root, int start_x, int start_y, int start_z)
                     }
                     if (read_count == count) {
                         g_pak_entry_count = count;
+                        if (g_pak_entry_count > 1) {
+                            qsort(g_pak_entries, g_pak_entry_count,
+                                  sizeof(PakSectorEntry), compare_pak_entry);
+                        }
                     }
                 }
             }
-            fclose(pf);
+            if (g_pak_entry_count > 0) {
+                g_pak_file = pf;
+            } else {
+                fclose(pf);
+            }
         }
     }
 
@@ -877,12 +996,21 @@ static void parse_content(SectorCache* cache, SectorTileIndex* tile,
 
 static const PakSectorEntry* find_pak_entry(int sx, int sy, int sz)
 {
-    if (!g_map_data || !g_pak_entry_count) return 0;
-    for (uint32_t i = 0; i < g_pak_entry_count; ++i) {
-        if (g_pak_entries[i].sx == (uint16_t)sx &&
-            g_pak_entries[i].sy == (uint16_t)sy &&
-            g_pak_entries[i].sz == (uint8_t)sz) {
-            return &g_pak_entries[i];
+    if (!g_map_data || !g_pak_entry_count || sx < 0 || sy < 0 || sz < 0 || sz > 15) return 0;
+    uint16_t usx = (uint16_t)sx;
+    uint16_t usy = (uint16_t)sy;
+    uint8_t usz = (uint8_t)sz;
+    int lo = 0;
+    int hi = (int)g_pak_entry_count;
+    while (lo < hi) {
+        int mid = (lo + hi) >> 1;
+        const PakSectorEntry* e = &g_pak_entries[mid];
+        if (e->sz < usz || (e->sz == usz && (e->sx < usx || (e->sx == usx && e->sy < usy)))) {
+            lo = mid + 1;
+        } else if (e->sz > usz || (e->sz == usz && (e->sx > usx || (e->sx == usx && e->sy > usy)))) {
+            hi = mid;
+        } else {
+            return e;
         }
     }
     return 0;
@@ -891,29 +1019,33 @@ static const PakSectorEntry* find_pak_entry(int sx, int sy, int sz)
 static int load_pak_sector_content(const PakSectorEntry* entry, char* out_buf, size_t out_cap, size_t* out_len)
 {
     if (!entry || !g_pak_path[0]) return 0;
-    FILE* f = fopen(g_pak_path, "rb");
-    if (!f) return 0;
-    if (fseek(f, (long)entry->offset, SEEK_SET) != 0) {
-        fclose(f);
+    if (entry->comp_size > sizeof(g_comp_buf) || entry->uncomp_size > out_cap) {
         return 0;
     }
-    if (entry->comp_size > sizeof(g_comp_buf) || entry->uncomp_size > out_cap) {
-        fclose(f);
+    FILE* f = g_pak_file ? g_pak_file : fopen(g_pak_path, "rb");
+    if (!f) return 0;
+    if (fseek(f, (long)entry->offset, SEEK_SET) != 0) {
+        if (f != g_pak_file) fclose(f);
         return 0;
     }
     if (fread(g_comp_buf, 1, entry->comp_size, f) != entry->comp_size) {
-        fclose(f);
+        if (f != g_pak_file) fclose(f);
         return 0;
     }
-    fclose(f);
+    if (f != g_pak_file) fclose(f);
 
-    size_t uncomp_res = tinfl_decompress_mem_to_mem(
-        out_buf, out_cap, g_comp_buf, entry->comp_size,
-        TINFL_FLAG_PARSE_ZLIB_HEADER);
-    if (uncomp_res == TINFL_DECOMPRESS_MEM_TO_MEM_FAILED || uncomp_res != entry->uncomp_size) {
+    tinfl_init(&g_map_data->decomp);
+    size_t src_len = entry->comp_size;
+    size_t dst_len = out_cap;
+    tinfl_status status = tinfl_decompress(
+        &g_map_data->decomp,
+        (const mz_uint8*)g_comp_buf, &src_len,
+        (mz_uint8*)out_buf, (mz_uint8*)out_buf, &dst_len,
+        TINFL_FLAG_PARSE_ZLIB_HEADER | TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF);
+    if (status != TINFL_STATUS_DONE || dst_len != entry->uncomp_size) {
         return 0;
     }
-    if (out_len) *out_len = uncomp_res;
+    if (out_len) *out_len = dst_len;
     return 1;
 }
 
@@ -1150,12 +1282,19 @@ static void load_sector(SectorCache* cache, int sector_x, int sector_y,
 
 static SectorCache* get_sector(int sector_x, int sector_y, int sector_z)
 {
+    if (g_last_sector && g_last_sector->valid &&
+        g_last_sector->sector_x == sector_x &&
+        g_last_sector->sector_y == sector_y &&
+        g_last_sector->sector_z == sector_z) {
+        return g_last_sector;
+    }
     SectorCache* oldest = &g_caches[0];
     for (int i = 0; i < SECTOR_CACHE_COUNT; ++i) {
         SectorCache* cache = &g_caches[i];
         if (cache->valid && cache->sector_x == sector_x &&
             cache->sector_y == sector_y && cache->sector_z == sector_z) {
             cache->age = ++g_cache_age;
+            g_last_sector = cache;
             return cache;
         }
         if (!cache->valid || cache->age < oldest->age) {
@@ -1166,6 +1305,7 @@ static SectorCache* get_sector(int sector_x, int sector_y, int sector_z)
         save_sector_delta_internal(oldest);
     }
     load_sector(oldest, sector_x, sector_y, sector_z);
+    g_last_sector = oldest;
     return oldest;
 }
 
@@ -2049,4 +2189,95 @@ int world_map_get_door_info(int x, int y, int z,
     }
     return found;
 }
+
+int world_map_get_coord_rules(uint8_t trigger, int x, int y, int z,
+                              uint16_t item_id,
+                              char rule_lines[][512], int max_rules)
+{
+    if (!g_metadata_loaded || !g_coord_rule_count || !rule_lines || max_rules <= 0 ||
+        x < 0 || y < 0 || z < 0 || z > 15) {
+        return 0;
+    }
+    uint16_t ux = (uint16_t)x;
+    uint16_t uy = (uint16_t)y;
+    uint8_t uz = (uint8_t)z;
+
+    /* Binary search for the first rule matching (z, x, y, trigger) */
+    int lo = 0;
+    int hi = (int)g_coord_rule_count;
+    while (lo < hi) {
+        int mid = (lo + hi) >> 1;
+        const MoveUseCoordRule* r = &g_coord_rules[mid];
+        int cmp = 0;
+        if (r->z != uz) cmp = (int)r->z - (int)uz;
+        else if (r->x != ux) cmp = (int)r->x - (int)ux;
+        else if (r->y != uy) cmp = (int)r->y - (int)uy;
+        else cmp = (int)r->trigger - (int)trigger;
+        if (cmp < 0) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+
+    /* Fast check: do any rules at (z, x, y, trigger) match item_id? */
+    int any_match = 0;
+    for (int i = lo; i < (int)g_coord_rule_count; ++i) {
+        const MoveUseCoordRule* r = &g_coord_rules[i];
+        if (r->z != uz || r->x != ux || r->y != uy || r->trigger != trigger) {
+            break;
+        }
+        if (item_id == 0 || r->obj_type == 0 || r->obj_type == item_id) {
+            any_match = 1;
+            break;
+        }
+    }
+    if (!any_match) {
+        return 0;
+    }
+
+    int count = 0;
+    FILE* file = 0;
+    for (int i = lo; i < (int)g_coord_rule_count && count < max_rules; ++i) {
+        const MoveUseCoordRule* r = &g_coord_rules[i];
+        if (r->z != uz || r->x != ux || r->y != uy || r->trigger != trigger) {
+            break;
+        }
+        if (item_id != 0 && r->obj_type != 0 && r->obj_type != item_id) {
+            continue;
+        }
+        if (r->offset & 0x80000000u) {
+            uint32_t pool_off = r->offset & 0x7FFFFFFFu;
+            if (pool_off < g_coord_rule_pool_used) {
+                snprintf(rule_lines[count], 512, "%s", g_coord_rule_pool + pool_off);
+                ++count;
+            }
+        } else {
+            if (!file) {
+                file = fopen(g_moveuse_path, "rb");
+                if (!file) break;
+            }
+            if (fseek(file, (long)r->offset, SEEK_SET) == 0 &&
+                fgets(rule_lines[count], 512, file)) {
+                rule_lines[count][511] = '\0';
+                ++count;
+            }
+        }
+    }
+    if (file) {
+        fclose(file);
+    }
+    return count;
+}
+
+int world_map_portal_count(void)
+{
+    return g_map_data ? (int)g_portal_count : 0;
+}
+
+int world_map_coord_rule_count(void)
+{
+    return g_map_data ? (int)g_coord_rule_count : 0;
+}
+
 

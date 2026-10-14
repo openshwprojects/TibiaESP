@@ -200,7 +200,10 @@ struct CharacterRuntimeState {
     uint16_t temple_x;
     uint16_t temple_y;
     uint8_t temple_z;
-    uint8_t quests_completed[32];
+    uint8_t quests_completed[64];
+    uint16_t quest_stage_ids[8];
+    uint8_t quest_stage_vals[8];
+    uint8_t spells_known[16];
     uint8_t depot_container_id;
     uint8_t locker_container_id;
     uint8_t skull;
@@ -238,7 +241,7 @@ struct GameSession {
     uint16_t y;
     uint8_t  z;
     uint8_t  dir;                   /* 0 north, 1 east, 2 south, 3 west */
-    uint8_t  known_players;         /* player descriptions known by identity */
+    uint32_t known_players;         /* player descriptions known by identity */
     uint32_t known_monsters[MAX_MONSTERS]; /* id last described for each slot */
     uint64_t known_npcs[(MAX_NPCS + 63) / 64]; /* stable source NPC identities by slot */
     uint16_t looktype;
@@ -283,7 +286,10 @@ struct GameSession {
     uint16_t temple_x;
     uint16_t temple_y;
     uint8_t  temple_z;
-    uint8_t  quests_completed[32];
+    uint8_t  quests_completed[64];
+    uint16_t quest_stage_ids[8];
+    uint8_t  quest_stage_vals[8];
+    uint8_t  spells_known[16];
     uint8_t  depot_container_id;
     uint8_t  locker_container_id;
 
@@ -361,6 +367,8 @@ struct GameWorld {
     uint16_t player_male_corpse;
     FloorItem floor_items[FLOOR_ITEM_CAPACITY];
     uint8_t floor_count;
+    uint16_t floor_z_mask;
+    uint64_t floor_hash_mask;
     Monster monsters[MAX_MONSTERS];
     MonsterHomeRuntime monster_homes[MAX_ACTIVE_MONSTER_HOMES];
     uint16_t monster_home_count;
@@ -372,6 +380,8 @@ struct GameWorld {
     uint8_t npc_moved;
     WorldItemChange item_changes[WORLD_ITEM_CHANGE_CAPACITY];
     uint16_t item_change_limit;
+    uint16_t item_change_z_mask;
+    uint64_t item_change_hash_mask;
     CharacterRuntimeState characters[ACCOUNT_COUNT];
     CustomItemText custom_texts[MAX_CUSTOM_ITEM_TEXTS];
     uint16_t next_custom_action_id;

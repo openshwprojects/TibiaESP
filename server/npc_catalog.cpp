@@ -51,6 +51,7 @@ struct NpcRuleAction {
     uint8_t  effect_opp;
     uint16_t quest_id;
     uint8_t  quest_value;
+    uint16_t spell_id;
 };
 
 #if defined(ESP_PLATFORM)
@@ -755,12 +756,7 @@ static const char* find_word_pattern(const char* text, const char* pattern,
                ascii_lower(p[i]) == ascii_lower(pattern[i])) {
             ++i;
         }
-        if (i == length && !ascii_is_word(p[i])) {
-            const char* end = p + i;
-            if (require_end) {
-                while (*end && ascii_is_space(*end)) ++end;
-                if (*end) continue;
-            }
+        if (i == length && (!require_end || !ascii_is_word(p[i]))) {
             return p;
         }
     }
@@ -791,7 +787,9 @@ static int match_text_condition(const char* condition, const char* text,
     pattern[length] = 0;
     const char* found = find_word_pattern(*text_cursor, pattern, require_end);
     if (!found) return 0;
-    *text_cursor = found + length;
+    const char* end = found + length;
+    while (*end && ascii_is_word(*end)) ++end;
+    *text_cursor = end;
     (void)text;
     return 1;
 }
@@ -835,6 +833,112 @@ static int extract_first_number(const char* text, uint32_t* number)
         }
     }
     return 0;
+}
+
+struct NpcSpellInfo {
+    uint16_t id;
+    uint8_t  min_level;
+    const char* name;
+    const char* words;
+};
+
+static const NpcSpellInfo g_npc_spells[] = {
+    { 1,  9, "Light Healing", "exura"},
+    { 2, 11, "Intense Healing", "exura gran"},
+    { 3, 20, "Ultimate Healing", "exura vita"},
+    { 4, 15, "Intense Healing Rune", "adura gran"},
+    { 5, 24, "Ultimate Healing Rune", "adura vita"},
+    { 6, 14, "Haste", "utani hur"},
+    { 7, 15, "Light Magic Missile", "adori"},
+    { 8, 25, "Heavy Magic Missile", "adori gran"},
+    { 9, 25, "Summon Creature", "utevo res"},
+    {10,  8, "Light", "utevo lux"},
+    {11, 13, "Great Light", "utevo gran lux"},
+    {12, 16, "Convince Creature", "adeta sio"},
+    {13, 38, "Energy Wave", "exevo mort hur"},
+    {14, 27, "Chameleon", "adevo ina"},
+    {15, 17, "Fireball", "adori flam"},
+    {16, 23, "Great Fireball", "adori gran flam"},
+    {17, 27, "Fire Bomb", "adevo mas flam"},
+    {18, 31, "Explosion", "adevo mas hur"},
+    {19, 18, "Fire Wave", "exevo flam hur"},
+    {20,  8, "Find Person", "exiva"},
+    {21, 45, "Sudden Death", "adori vita vis"},
+    {22, 23, "Energy Beam", "exevo vis lux"},
+    {23, 29, "Great Energy Beam", "exevo gran vis lux"},
+    {24, 60, "Ultimate Explosion", "exevo gran mas vis"},
+    {25, 15, "Fire Field", "adevo grav flam"},
+    {26, 14, "Poison Field", "adevo grav pox"},
+    {27, 18, "Energy Field", "adevo grav vis"},
+    {28, 33, "Fire Wall", "adevo mas grav flam"},
+    {29, 10, "Antidote", "exana pox"},
+    {30, 17, "Destroy Field", "adito grav"},
+    {31, 15, "Antidote Rune", "adana pox"},
+    {32, 29, "Poison Wall", "adevo mas grav pox"},
+    {33, 41, "Energy Wall", "adevo mas grav vis"},
+    {38, 23, "Creature Illusion", "utevo res ina"},
+    {39, 20, "Strong Haste", "utani gran hur"},
+    {42, 14, "Food", "exevo pan"},
+    {44, 14, "Magic Shield", "utamo vita"},
+    {45, 35, "Invisible", "utana vid"},
+    {48, 16, "Poisoned Arrow", "exevo con pox"},
+    {49, 25, "Explosive Arrow", "exevo con flam"},
+    {50, 27, "Soulfire", "adevo res flam"},
+    {51, 13, "Conjure Arrow", "exevo con"},
+    {54, 54, "Paralyze", "adana ani"},
+    {55, 37, "Energy Bomb", "adevo mas vis"},
+    {56, 50, "Poison Storm", "exevo gran mas pox"},
+    {75, 26, "Ultimate Light", "utevo vis lux"},
+    {76,  9, "Magic Rope", "exani tera"},
+    {77, 21, "Envenom", "adevo res pox"},
+    {78, 21, "Desintegrate", "adito tera"},
+    {79, 17, "Conjure Bolt", "exevo con mort"},
+    {80, 35, "Berserk", "exori"},
+    {81, 12, "Levitate", "exani hur"},
+    {82, 36, "Mass Healing", "exura gran mas res"},
+    {83, 27, "Animate Dead", "adana mort"},
+    {84, 18, "Heal Friend", "exura sio"},
+    {85, 30, "Undead Legion", "exana mas mort"},
+    {86, 32, "Magic Wall", "adevo grav tera"},
+    {87, 11, "Force Strike", "exori mort"},
+    {88, 12, "Energy Strike", "exori vis"},
+    {89, 12, "Flame Strike", "exori flam"},
+    {90, 26, "Cancel Invisibility", "exana ina"},
+    {91, 25, "Poison Bomb", "adevo mas pox"},
+    {92, 41, "Enchant Staff", "exeta vis"},
+    {93, 20, "Challenge", "exeta res"},
+    {94, 27, "Wild Growth", "exevo grav vita"},
+    {95, 59, "Power Bolt", "exevo con vis"}
+};
+
+uint16_t npc_spell_min_level(uint16_t spell_id)
+{
+    for (unsigned i = 0; i < sizeof(g_npc_spells) / sizeof(g_npc_spells[0]); ++i) {
+        if (g_npc_spells[i].id == spell_id) {
+            return g_npc_spells[i].min_level;
+        }
+    }
+    return 8;
+}
+
+const char* npc_spell_name(uint16_t spell_id)
+{
+    for (unsigned i = 0; i < sizeof(g_npc_spells) / sizeof(g_npc_spells[0]); ++i) {
+        if (g_npc_spells[i].id == spell_id) {
+            return g_npc_spells[i].name;
+        }
+    }
+    return "";
+}
+
+const char* npc_spell_words(uint16_t spell_id)
+{
+    for (unsigned i = 0; i < sizeof(g_npc_spells) / sizeof(g_npc_spells[0]); ++i) {
+        if (g_npc_spells[i].id == spell_id) {
+            return g_npc_spells[i].words;
+        }
+    }
+    return "";
 }
 
 static void strip_spaces(char* dst, size_t cap, const char* src)
@@ -886,6 +990,41 @@ static int match_rule(char* lhs, uint8_t situation,
             if (context->sex != NPC_SEX_FEMALE) return 0;
         } else if (ascii_equal(condition, "premium")) {
             if (!context->premium) return 0;
+        } else if (ascii_equal(clean, "Knight")) {
+            if (context->vocation != 1 && context->vocation != 5) return 0;
+        } else if (ascii_equal(clean, "Paladin")) {
+            if (context->vocation != 2 && context->vocation != 6) return 0;
+        } else if (ascii_equal(clean, "Sorcerer")) {
+            if (context->vocation != 3 && context->vocation != 7) return 0;
+        } else if (ascii_equal(clean, "Druid")) {
+            if (context->vocation != 4 && context->vocation != 8) return 0;
+        } else if (ascii_equal(clean, "Promoted")) {
+            if (context->vocation < 5 || context->vocation > 8) return 0;
+        } else if (ascii_equal(clean, "!Promoted")) {
+            if (context->vocation >= 5 && context->vocation <= 8) return 0;
+        } else if (ascii_equal(clean, "Level<SpellLevel(Type)")) {
+            uint16_t req = npc_spell_min_level(context->trade_type);
+            if (context->level >= req) return 0;
+        } else if (ascii_equal(clean, "Level>=SpellLevel(Type)")) {
+            uint16_t req = npc_spell_min_level(context->trade_type);
+            if (context->level < req) return 0;
+        } else if (ascii_starts_with(clean, "SpellKnown(") && strchr(clean, ')')) {
+            const char* close = strchr(clean, ')');
+            uint16_t sp_id = 0;
+            if (strncmp(clean + 11, "Type)", 5) == 0 || ascii_starts_with(clean + 11, "Type)")) {
+                sp_id = context->trade_type;
+            } else {
+                sp_id = (uint16_t)strtoul(clean + 11, 0, 10);
+            }
+            int known = (context->spell_known_callback && sp_id > 0)
+                ? context->spell_known_callback(context->user_data, sp_id) : 0;
+            const char* eq = close + 1;
+            if (*eq == '=') {
+                int wanted = (int)strtol(eq + 1, 0, 10);
+                if ((known != 0) != (wanted != 0)) return 0;
+            } else if (!known) {
+                return 0;
+            }
         } else if (ascii_starts_with(condition, "level")) {
             if (!compare_level(condition, context->level)) return 0;
         } else if (ascii_equal(clean, "PZBlock")) {
@@ -1070,6 +1209,10 @@ static int parse_rule_action(const char* rhs,
             } else if (ascii_starts_with(token + 7, "%1*")) {
                 unsigned long mult = strtoul(token + 10, 0, 10);
                 action->trade_amount = var_num * (uint32_t)mult;
+            } else if (ascii_equal(token + 7, "SpellLevel(Type)")) {
+                uint16_t st = action->set_type ? action->trade_type
+                    : (context ? context->trade_type : 0);
+                action->trade_amount = npc_spell_min_level(st);
             } else if (ascii_starts_with(token + 7, "Count(") && strchr(token + 7, ')')) {
                 unsigned long item_id = strtoul(token + 13, 0, 10);
                 uint32_t cnt = context && context->count_item_callback
@@ -1120,6 +1263,14 @@ static int parse_rule_action(const char* rhs,
                     : (context ? context->trade_type : 0);
             } else {
                 action->profession = (uint16_t)strtoul(token + 11, 0, 10);
+            }
+        } else if (ascii_starts_with(token, "TeachSpell(")) {
+            action->action_flags |= NPC_ACTION_TEACH_SPELL;
+            if (ascii_equal(token, "TeachSpell(Type)")) {
+                action->spell_id = action->set_type ? action->trade_type
+                    : (context ? context->trade_type : 0);
+            } else {
+                action->spell_id = (uint16_t)strtoul(token + 11, 0, 10);
             }
         } else if (ascii_starts_with(token, "StartPosition(")) {
             action->action_flags |= NPC_ACTION_START_POS;
@@ -1393,6 +1544,7 @@ int npc_catalog_reply(const NpcDefinition* definition,
         result->effect_opp = best.effect_opp;
         result->quest_id = best.quest_id;
         result->quest_value = best.quest_value;
+        result->spell_id = best.spell_id;
     }
     return 1;
 }

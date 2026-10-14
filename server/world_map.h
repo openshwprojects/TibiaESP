@@ -171,4 +171,22 @@ int world_map_get_door_info(int x, int y, int z,
                             uint16_t* out_level,
                             uint16_t* out_quest);
 
+enum MoveUseTrigger {
+    MOVEUSE_TRIGGER_USE        = 1,
+    MOVEUSE_TRIGGER_COLLISION  = 2,
+    MOVEUSE_TRIGGER_SEPARATION = 3,
+    MOVEUSE_TRIGGER_MULTIUSE   = 4
+};
+
+/* O(log N) lookup of coordinate-bound Use, Collision, Separation, and MultiUse
+ * rules from dat/moveuse.dat. Returns the number of matching rule lines read
+ * into rule_lines (up to max_rules). */
+int world_map_get_coord_rules(uint8_t trigger, int x, int y, int z,
+                              uint16_t item_id,
+                              char rule_lines[][512], int max_rules);
+
+int world_map_portal_count(void);
+int world_map_coord_rule_count(void);
+
 #endif /* TIBIAESP_WORLD_MAP_H */
+
