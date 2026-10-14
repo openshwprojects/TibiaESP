@@ -497,6 +497,18 @@ int monster_catalog_init(const char* map_root)
     return 1;
 }
 
+static unsigned g_home_z_start[16];
+static unsigned g_home_z_end[16];
+
+static int compare_monster_homes(const void* a, const void* b)
+{
+    const MonsterHomeDefinition* ha = (const MonsterHomeDefinition*)a;
+    const MonsterHomeDefinition* hb = (const MonsterHomeDefinition*)b;
+    if (ha->z != hb->z) return (int)ha->z - (int)hb->z;
+    if (ha->x != hb->x) return (int)ha->x - (int)hb->x;
+    return (int)ha->y - (int)hb->y;
+}
+
 int monster_home_catalog_init(const char* map_root)
 {
     char dat_dir[MONSTER_PATH_CAPACITY];
@@ -506,6 +518,8 @@ int monster_home_catalog_init(const char* map_root)
     unsigned line_number = 0;
 
     invalidate_home_catalog();
+    memset(g_home_z_start, 0, sizeof(g_home_z_start));
+    memset(g_home_z_end, 0, sizeof(g_home_z_end));
     clear_error();
     if (!g_ready) {
         set_error("monster definitions must be indexed before monster homes");
@@ -549,24 +563,18 @@ int monster_home_catalog_init(const char* map_root)
                       line_number);
             return 0;
         }
-        if (x < ROOKGAARD_MIN_X || x > ROOKGAARD_MAX_X ||
-            y < ROOKGAARD_MIN_Y || y > ROOKGAARD_MAX_Y) {
-            continue;
-        }
-        if (race > 65535u || z > 15u || radius > 255u || maximum == 0 ||
-            maximum > 255u || regeneration == 0 || regeneration > 65535u) {
+        if (race > 65535u || z > 15u || maximum == 0 || regeneration == 0) {
             fclose(file);
             invalidate_home_catalog();
-            set_error("invalid Rookgaard monster-home record at %s:%u", path,
+            set_error("invalid monster-home record at %s:%u", path,
                       line_number);
             return 0;
         }
+        if (radius > 255u) radius = 255u;
+        if (maximum > 255u) maximum = 255u;
+        if (regeneration > 65535u) regeneration = 65535u;
         if (g_home_count >= MONSTER_HOME_CATALOG_MAX_HOMES) {
-            fclose(file);
-            invalidate_home_catalog();
-            set_error("too many Rookgaard monster homes (maximum %d)",
-                      MONSTER_HOME_CATALOG_MAX_HOMES);
-            return 0;
+            break;
         }
         int race_known = 0;
         for (unsigned i = 0; i < g_index_count; ++i) {
@@ -576,11 +584,7 @@ int monster_home_catalog_init(const char* map_root)
             }
         }
         if (!race_known) {
-            fclose(file);
-            invalidate_home_catalog();
-            set_error("monster-home race %u has no .mon definition at %s:%u",
-                      race, path, line_number);
-            return 0;
+            continue;
         }
         MonsterHomeDefinition* home = &g_homes[g_home_count++];
         home->race_number = (uint16_t)race;
@@ -600,8 +604,22 @@ int monster_home_catalog_init(const char* map_root)
     fclose(file);
     if (g_home_count == 0) {
         invalidate_home_catalog();
-        set_error("no Rookgaard monster homes found in %s", path);
+        set_error("no monster homes found in %s", path);
         return 0;
+    }
+    qsort(g_homes, g_home_count, sizeof(MonsterHomeDefinition), compare_monster_homes);
+    for (unsigned i = 0; i < 16; ++i) {
+        g_home_z_start[i] = g_home_count;
+        g_home_z_end[i] = g_home_count;
+    }
+    for (unsigned i = 0; i < g_home_count; ++i) {
+        uint8_t z = g_homes[i].z;
+        if (z < 16) {
+            if (g_home_z_start[z] == g_home_count) {
+                g_home_z_start[z] = i;
+            }
+            g_home_z_end[z] = i + 1;
+        }
     }
     g_home_ready = 1;
     clear_error();
@@ -624,6 +642,38 @@ const MonsterHomeDefinition* monster_home_catalog_at(unsigned index)
         return 0;
     }
     return &g_homes[index];
+}
+
+unsigned monster_home_catalog_z_range(uint8_t z, uint16_t min_x, uint16_t max_x,
+                                      unsigned* out_end_index)
+{
+    if (!g_home_ready || z >= 16 || g_home_z_start[z] >= g_home_z_end[z]) {
+        if (out_end_index) *out_end_index = 0;
+        return 0;
+    }
+    unsigned lo = g_home_z_start[z];
+    unsigned hi = g_home_z_end[z];
+    while (lo < hi) {
+        unsigned mid = lo + (hi - lo) / 2;
+        if (g_homes[mid].x < min_x) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    unsigned start_idx = lo;
+    lo = start_idx;
+    hi = g_home_z_end[z];
+    while (lo < hi) {
+        unsigned mid = lo + (hi - lo) / 2;
+        if (g_homes[mid].x <= max_x) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if (out_end_index) *out_end_index = lo;
+    return start_idx;
 }
 
 int monster_catalog_ready(void)

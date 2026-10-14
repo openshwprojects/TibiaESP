@@ -527,8 +527,15 @@ class ProtocolClient(object):
                 self.creature_lights[creature_id] = (level, color)
                 self.light_updates.append((creature_id, level, color))
             elif opcode == 0x8E:
-                creature_id, looktype, head, b_color, legs, feet = struct.unpack_from("<IHBBBB", body, pos)
-                pos += 10
+                creature_id, looktype = struct.unpack_from("<IH", body, pos)
+                pos += 6
+                if looktype == 0 and len(body) - pos == 2:
+                    (look_item,) = struct.unpack_from("<H", body, pos)
+                    pos += 2
+                    head, b_color, legs, feet = look_item, 0, 0, 0
+                else:
+                    head, b_color, legs, feet = struct.unpack_from("<BBBB", body, pos)
+                    pos += 4
                 self.creature_outfits[creature_id] = (looktype, head, b_color, legs, feet)
                 self.outfit_updates.append((creature_id, looktype, head, b_color, legs, feet))
                 if creature_id in self.creatures:

@@ -71,11 +71,23 @@ struct Monster {
     uint32_t paralyze_until_ms;
 };
 
+#define MAX_ACTIVE_MONSTER_HOMES 128
+
 struct MonsterHomeRuntime {
     uint8_t initialized;
     uint8_t active_monsters;
     uint8_t initial_spawns_pending;
+    uint16_t home_index;
     uint32_t next_spawn_ms;
+};
+
+#define MAX_CUSTOM_ITEM_TEXTS 32
+
+struct CustomItemText {
+    uint8_t active;
+    uint16_t action_id;
+    char text[256];
+    char author[32];
 };
 
 /* NPC identities and homes come from the original .npc scripts.  Behaviour
@@ -197,6 +209,7 @@ struct CharacterRuntimeState {
     uint8_t blessings;
     uint8_t vip_count;
     VipEntry vip_entries[MAX_VIP_ENTRIES];
+    uint32_t bank_balance;
 };
 
 struct GameWorld;
@@ -307,6 +320,10 @@ struct GameSession {
     uint32_t haste_until_ms;
     uint16_t haste_speed_bonus;
     uint32_t drunk_until_ms;
+    uint32_t illusion_until_ms;
+    uint16_t illusion_looktype;
+    uint16_t illusion_lookitem;
+    uint8_t  illusion_colors[4];
 
     /* PVP & Skull */
     uint8_t  skull;
@@ -315,6 +332,7 @@ struct GameSession {
     uint8_t  unjustified_kills;
     uint32_t attacked_by_players_mask;
     uint8_t  blessings;
+    uint32_t bank_balance;
 
     /* Party */
     uint8_t  party_leader_slot;      /* 0xFF if none */
@@ -326,11 +344,12 @@ struct GameSession {
     uint8_t  vip_count;
     VipEntry vip_entries[MAX_VIP_ENTRIES];
 
-    /* House Text Window Context */
+    /* House / Book Text Window Context */
     uint32_t active_text_window_id;
     uint32_t text_window_house_id;
     uint8_t  text_window_list_type;
     uint8_t  text_window_door_idx;
+    uint16_t text_window_item_action_id;
 };
 
 struct GameWorld {
@@ -343,7 +362,7 @@ struct GameWorld {
     FloorItem floor_items[FLOOR_ITEM_CAPACITY];
     uint8_t floor_count;
     Monster monsters[MAX_MONSTERS];
-    MonsterHomeRuntime monster_homes[MONSTER_HOME_CATALOG_MAX_HOMES];
+    MonsterHomeRuntime monster_homes[MAX_ACTIVE_MONSTER_HOMES];
     uint16_t monster_home_count;
     uint32_t next_monster_home_tick_ms;
     Npc npcs[MAX_NPCS];
@@ -351,6 +370,8 @@ struct GameWorld {
     WorldItemChange item_changes[WORLD_ITEM_CHANGE_CAPACITY];
     uint16_t item_change_limit;
     CharacterRuntimeState characters[ACCOUNT_COUNT];
+    CustomItemText custom_texts[MAX_CUSTOM_ITEM_TEXTS];
+    uint16_t next_custom_action_id;
     uint32_t next_monster_id;
     uint32_t rng_state;
     uint32_t next_item_decay_ms;    /* earliest movable-item deadline */
@@ -392,5 +413,9 @@ int  player_is_paralyzed(const GameSession* s);
 int  player_is_drunk(const GameSession* s);
 void broadcast_server_message(GameWorld* world, uint8_t type, const char* text);
 int  trigger_world_raid(GameWorld* world, const char* name, uint32_t now);
+int  game_world_admin_update_player(GameWorld* world, const char* name,
+                                    int level, int vocation,
+                                    int64_t bank_balance,
+                                    int x, int y, int z);
 
 #endif /* TIBIAESP_GAME_SESSION_H */

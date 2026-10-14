@@ -42,6 +42,10 @@ int player_store_delete(uint32_t account_number);
  * Returns 1 on success, 0 on failure. */
 int player_store_deliver_depot_item(GameWorld* world, uint32_t account_number, const InventoryItem* item);
 
+/* Persist and restore floor items located inside houses (<players_dir>/house_items.dat). */
+int player_store_save_house_items(GameWorld* world);
+int player_store_load_house_items(GameWorld* world);
+
 #ifdef __cplusplus
 }
 #endif

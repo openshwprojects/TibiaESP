@@ -428,7 +428,13 @@ static int read_definition_header(const char* file_name,
                           ascii_equal(definition->name, "Eremo") ||
                           ascii_equal(definition->name, "Kawill") ||
                           ascii_equal(definition->name, "Pydar");
-        if (*in_rookgaard || is_transport || is_blessing) {
+        int is_banker = ascii_equal(definition->name, "Suzy") ||
+                        ascii_equal(definition->name, "Eva") ||
+                        ascii_equal(definition->name, "Naji") ||
+                        ascii_equal(definition->name, "Rokyn") ||
+                        ascii_equal(definition->name, "Briasol") ||
+                        ascii_equal(definition->name, "Ebenizer");
+        if (*in_rookgaard || is_transport || is_blessing || is_banker) {
             uint32_t start_offset = g_script_pool_used;
             int can_cache = 1;
 #if defined(ESP_PLATFORM)
@@ -481,7 +487,13 @@ static int add_definition(const char* file_name)
                       ascii_equal(definition.name, "Eremo") ||
                       ascii_equal(definition.name, "Kawill") ||
                       ascii_equal(definition.name, "Pydar");
-    if (!in_rookgaard && !is_transport && !is_blessing) {
+    int is_banker = ascii_equal(definition.name, "Suzy") ||
+                    ascii_equal(definition.name, "Eva") ||
+                    ascii_equal(definition.name, "Naji") ||
+                    ascii_equal(definition.name, "Rokyn") ||
+                    ascii_equal(definition.name, "Briasol") ||
+                    ascii_equal(definition.name, "Ebenizer");
+    if (!in_rookgaard && !is_transport && !is_blessing && !is_banker) {
         return 1;
     }
     if (g_count >= NPC_CATALOG_MAX_NPCS) {

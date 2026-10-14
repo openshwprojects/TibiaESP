@@ -4,6 +4,7 @@
 #include "player_store.h"
 #include "accounts.h"
 #include "inventory.h"
+#include "houses.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -18,7 +19,8 @@
 #endif
 
 static const char PLAYER_STORE_MAGIC[8] = {'T', 'I', 'B', 'P', 'L', 'Y', '0', '1'};
-#define PLAYER_STORE_VERSION 2
+static const char HOUSE_ITEMS_MAGIC[8]  = {'T', 'I', 'B', 'H', 'S', 'E', '0', '1'};
+#define PLAYER_STORE_VERSION 3
 #define PATH_CAPACITY        512
 
 static char g_players_dir[PATH_CAPACITY] = {0};
@@ -287,6 +289,9 @@ int player_store_save(GameWorld* world, uint8_t player_index)
         if (fwrite(ch->vip_entries[i].name, 1, 32, f) != 32) goto fail;
     }
 
+    /* 9. Bank Balance (v3+) */
+    if (fwrite(&ch->bank_balance, sizeof(uint32_t), 1, f) != 1) goto fail;
+
     fclose(f);
     remove(final_path);
     if (rename(tmp_path, final_path) != 0) {
@@ -327,7 +332,7 @@ int player_store_load(GameWorld* world, uint8_t player_index)
     char char_name[32];
 
     if (fread(magic, 1, 8, f) != 8 || memcmp(magic, PLAYER_STORE_MAGIC, 8) != 0) goto fail;
-    if (fread(&version, 4, 1, f) != 1 || (version != 1 && version != PLAYER_STORE_VERSION)) goto fail;
+    if (fread(&version, 4, 1, f) != 1 || (version < 1 || version > PLAYER_STORE_VERSION)) goto fail;
     if (fread(&acc_num, 4, 1, f) != 1 || acc_num != acc->number) goto fail;
     if (fread(char_name, 1, 32, f) != 32) goto fail;
 
@@ -402,6 +407,7 @@ int player_store_load(GameWorld* world, uint8_t player_index)
     ch->unjustified_kills = 0;
     ch->blessings = 0;
     ch->vip_count = 0;
+    ch->bank_balance = 0;
     memset(ch->vip_entries, 0, sizeof(ch->vip_entries));
 
     if (fread(&ch->skull, sizeof(uint8_t), 1, f) == 1) {
@@ -425,6 +431,12 @@ int player_store_load(GameWorld* world, uint8_t player_index)
                     }
                 }
             }
+            if (version >= 3) {
+                uint32_t bal = 0;
+                if (fread(&bal, sizeof(uint32_t), 1, f) == 1) {
+                    ch->bank_balance = bal;
+                }
+            }
         }
     }
 
@@ -436,6 +448,110 @@ int player_store_load(GameWorld* world, uint8_t player_index)
 fail:
     fclose(f);
     return 0;
+}
+
+int player_store_save_house_items(GameWorld* world)
+{
+    if (!world || !g_enabled || !g_players_dir[0]) {
+        return 0;
+    }
+    char tmp_path[PATH_CAPACITY];
+    char final_path[PATH_CAPACITY];
+    int n1 = snprintf(tmp_path, sizeof(tmp_path), "%s/house_items.tmp", g_players_dir);
+    int n2 = snprintf(final_path, sizeof(final_path), "%s/house_items.dat", g_players_dir);
+    if (n1 <= 0 || (size_t)n1 >= sizeof(tmp_path) || n2 <= 0 || (size_t)n2 >= sizeof(final_path)) {
+        return 0;
+    }
+
+    FILE* f = fopen(tmp_path, "wb");
+    if (!f) {
+        return 0;
+    }
+
+    uint16_t house_item_count = 0;
+    for (uint8_t i = 0; i < world->floor_count; ++i) {
+        const FloorItem* fi = &world->floor_items[i];
+        if (fi->item.type != 0 && house_find_by_tile(fi->x, fi->y, fi->z) != 0) {
+            ++house_item_count;
+        }
+    }
+
+    if (fwrite(HOUSE_ITEMS_MAGIC, 1, 8, f) != 8) goto fail;
+    if (fwrite(&house_item_count, sizeof(uint16_t), 1, f) != 1) goto fail;
+
+    for (uint8_t i = 0; i < world->floor_count; ++i) {
+        const FloorItem* fi = &world->floor_items[i];
+        if (fi->item.type != 0 && house_find_by_tile(fi->x, fi->y, fi->z) != 0) {
+            if (fwrite(&fi->x, sizeof(uint16_t), 1, f) != 1) goto fail;
+            if (fwrite(&fi->y, sizeof(uint16_t), 1, f) != 1) goto fail;
+            if (fwrite(&fi->z, sizeof(uint8_t), 1, f) != 1) goto fail;
+            if (!serialize_item(f, &world->inventory_store, &fi->item)) goto fail;
+        }
+    }
+
+    fclose(f);
+    remove(final_path);
+    if (rename(tmp_path, final_path) != 0) {
+        return 0;
+    }
+    return 1;
+
+fail:
+    fclose(f);
+    remove(tmp_path);
+    return 0;
+}
+
+int player_store_load_house_items(GameWorld* world)
+{
+    if (!world || !g_enabled || !g_players_dir[0]) {
+        return 0;
+    }
+    char path[PATH_CAPACITY];
+    int n = snprintf(path, sizeof(path), "%s/house_items.dat", g_players_dir);
+    if (n <= 0 || (size_t)n >= sizeof(path)) {
+        return 0;
+    }
+
+    FILE* f = fopen(path, "rb");
+    if (!f) {
+        return 0;
+    }
+
+    char magic[8];
+    uint16_t count = 0;
+    if (fread(magic, 1, 8, f) != 8 || memcmp(magic, HOUSE_ITEMS_MAGIC, 8) != 0) {
+        fclose(f);
+        return 0;
+    }
+    if (fread(&count, sizeof(uint16_t), 1, f) != 1) {
+        fclose(f);
+        return 0;
+    }
+
+    int loaded = 0;
+    for (uint16_t i = 0; i < count; ++i) {
+        uint16_t x = 0, y = 0;
+        uint8_t z = 0;
+        InventoryItem item;
+        if (fread(&x, sizeof(uint16_t), 1, f) != 1 ||
+            fread(&y, sizeof(uint16_t), 1, f) != 1 ||
+            fread(&z, sizeof(uint8_t), 1, f) != 1 ||
+            !deserialize_item(f, &world->inventory_store, &item)) {
+            break;
+        }
+        if (item.type != 0 && world->floor_count < FLOOR_ITEM_CAPACITY) {
+            FloorItem* fi = &world->floor_items[world->floor_count++];
+            fi->x = x;
+            fi->y = y;
+            fi->z = z;
+            fi->item = item;
+            ++loaded;
+        }
+    }
+
+    fclose(f);
+    return loaded;
 }
 
 int player_store_save_all(GameWorld* world)
@@ -451,6 +567,7 @@ int player_store_save_all(GameWorld* world)
             }
         }
     }
+    player_store_save_house_items(world);
     return saved_count;
 }
 

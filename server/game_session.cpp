@@ -505,6 +505,35 @@ static uint8_t monster_health_percent(const Monster* monster)
     return (uint8_t)(percent < 100u ? percent : 100u);
 }
 
+static void write_player_outfit(NetMsgWriter* w, const GameSession* subject)
+{
+    if (player_is_invisible(subject)) {
+        nmw_u16(w, 0);
+        nmw_u8(w, 0);
+        nmw_u8(w, 0);
+        nmw_u8(w, 0);
+        nmw_u8(w, 0);
+    } else if (subject->illusion_until_ms != 0 &&
+               (int32_t)(subject->illusion_until_ms - net_now_ms()) > 0) {
+        if (subject->illusion_looktype != 0) {
+            nmw_u16(w, subject->illusion_looktype);
+            nmw_u8(w, subject->illusion_colors[0]);
+            nmw_u8(w, subject->illusion_colors[1]);
+            nmw_u8(w, subject->illusion_colors[2]);
+            nmw_u8(w, subject->illusion_colors[3]);
+        } else {
+            nmw_u16(w, 0);
+            nmw_u16(w, subject->illusion_lookitem);
+        }
+    } else {
+        nmw_u16(w, subject->looktype ? subject->looktype : PLAYER_LOOKTYPE);
+        nmw_u8(w, subject->look_head);
+        nmw_u8(w, subject->look_body);
+        nmw_u8(w, subject->look_legs);
+        nmw_u8(w, subject->look_feet);
+    }
+}
+
 static void add_creature(NetMsgWriter* w, GameSession* viewer,
                          const GameSession* subject)
 {
@@ -521,19 +550,7 @@ static void add_creature(NetMsgWriter* w, GameSession* viewer,
     }
     nmw_u8(w, health_percent(subject));
     nmw_u8(w, subject->dir);
-    if (player_is_invisible(subject)) {
-        nmw_u16(w, 0);
-        nmw_u8(w, 0);
-        nmw_u8(w, 0);
-        nmw_u8(w, 0);
-        nmw_u8(w, 0);
-    } else {
-        nmw_u16(w, subject->looktype ? subject->looktype : PLAYER_LOOKTYPE);
-        nmw_u8(w, subject->look_head);
-        nmw_u8(w, subject->look_body);
-        nmw_u8(w, subject->look_legs);
-        nmw_u8(w, subject->look_feet);
-    }
+    write_player_outfit(w, subject);
     nmw_u8(w, subject->light_level);
     nmw_u8(w, subject->light_color);
     nmw_u16(w, subject->speed ? subject->speed : PLAYER_SPEED);
@@ -992,19 +1009,7 @@ static void broadcast_outfit(GameSession* subject)
             out_begin(&w);
             nmw_u8(&w, SERVER_CREATURE_OUTFIT);
             nmw_u32(&w, subject->creature_id);
-            if (player_is_invisible(subject)) {
-                nmw_u16(&w, 0);
-                nmw_u8(&w, 0);
-                nmw_u8(&w, 0);
-                nmw_u8(&w, 0);
-                nmw_u8(&w, 0);
-            } else {
-                nmw_u16(&w, subject->looktype ? subject->looktype : PLAYER_LOOKTYPE);
-                nmw_u8(&w, subject->look_head);
-                nmw_u8(&w, subject->look_body);
-                nmw_u8(&w, subject->look_legs);
-                nmw_u8(&w, subject->look_feet);
-            }
+            write_player_outfit(&w, subject);
             out_send(viewer, &w);
         }
     }
@@ -1516,6 +1521,7 @@ int initialize_character(GameWorld* world, uint8_t player_index)
     character->unjustified_kills = 0;
     character->vip_count = 0;
     character->blessings = BLESSING_NONE;
+    character->bank_balance = 0;
     character->initialized = 1;
     return 1;
 }
@@ -1568,6 +1574,7 @@ static int load_character_state(GameSession* s, uint8_t player_index)
     s->vip_count = character->vip_count > MAX_VIP_ENTRIES ? MAX_VIP_ENTRIES : character->vip_count;
     memcpy(s->vip_entries, character->vip_entries, sizeof(s->vip_entries));
     s->blessings = character->blessings;
+    s->bank_balance = character->bank_balance;
     if (character->respawn_pending) {
         s->health = s->max_health;
         s->mana = s->max_mana;
@@ -1641,6 +1648,7 @@ static void save_character_state(GameSession* s)
     character->vip_count = s->vip_count;
     memcpy(character->vip_entries, s->vip_entries, sizeof(character->vip_entries));
     character->blessings = s->blessings;
+    character->bank_balance = s->bank_balance;
 
     if (s->inventory_ready) {
         character->inventory = s->inventory;
@@ -1654,6 +1662,7 @@ static void save_character_state(GameSession* s)
         s->inventory_ready = 0;
     }
     player_store_save(s->world, s->player_index);
+    player_store_save_house_items(s->world);
 }
 
 static void handle_game_login(GameSession* s, const uint8_t* in, int inlen)
@@ -1913,7 +1922,8 @@ static const TeleportPortalDef g_teleport_portals[] = {
     {32233, 32276, 9, 32225, 32275, 10}, /* Rookgaard tomb exit / entrance */
     {32225, 32276, 10, 32232, 32276, 9},
     {32089, 32171, 9, 32081, 32172, 9},  /* Academy basement */
-    {32082, 32171, 9, 32090, 32172, 9}
+    {32082, 32171, 9, 32090, 32172, 9},
+    {33236, 31659, 13, 33212, 31671, 13} /* The Annihilator exit */
 };
 
 static int tile_collision_displacement(const GameWorld* world,
@@ -2503,6 +2513,26 @@ static uint32_t npc_get_quest_cb(void* user_data, uint16_t quest_id)
     return 0;
 }
 
+static int is_banker_npc(const char* name)
+{
+    if (!name) return 0;
+    return strcasecmp(name, "Suzy") == 0 ||
+           strcasecmp(name, "Eva") == 0 ||
+           strcasecmp(name, "Naji") == 0 ||
+           strcasecmp(name, "Rokyn") == 0 ||
+           strcasecmp(name, "Briasol") == 0 ||
+           strcasecmp(name, "Ebenizer") == 0 ||
+           strcasecmp(name, "Paulie") == 0;
+}
+
+static void sync_player_bank_to_character(GameSession* s)
+{
+    if (!s || s->player_index >= ACCOUNT_COUNT) return;
+    if (s->world && s->world->characters[s->player_index].initialized) {
+        s->world->characters[s->player_index].bank_balance = s->bank_balance;
+    }
+}
+
 static void handle_npc_speech(GameSession* speaker, const char* text,
                               uint32_t now)
 {
@@ -2529,6 +2559,99 @@ static void handle_npc_speech(GameSession* speaker, const char* text,
             situation = NPC_SITUATION_DEFAULT;
         } else {
             situation = NPC_SITUATION_BUSY;
+        }
+
+        if (situation != NPC_SITUATION_BUSY && npc->definition &&
+            is_banker_npc(npc->definition->name)) {
+            int handled_bank = 0;
+            char bank_reply[256];
+            bank_reply[0] = 0;
+            unsigned amt = 0;
+            if (strcasecmp(text, "balance") == 0) {
+                snprintf(bank_reply, sizeof(bank_reply),
+                         "Your account balance is %u gold.",
+                         (unsigned)speaker->bank_balance);
+                handled_bank = 1;
+            } else if (strcasecmp(text, "deposit all") == 0) {
+                uint32_t carried = inventory_count_money(&speaker->inventory);
+                if (carried == 0) {
+                    snprintf(bank_reply, sizeof(bank_reply),
+                             "You do not have any gold with you.");
+                } else if (inventory_delete_money(&speaker->inventory, carried)) {
+                    speaker->bank_balance += carried;
+                    sync_player_bank_to_character(speaker);
+                    NetMsgWriter inv_w;
+                    out_begin(&inv_w);
+                    append_container_window_sync(speaker, &inv_w, 1);
+                    inventory_write_state(&speaker->inventory, &inv_w);
+                    add_stats(&inv_w, speaker);
+                    out_send(speaker, &inv_w);
+                    snprintf(bank_reply, sizeof(bank_reply),
+                             "You have deposited %u gold. Your account balance is now %u gold.",
+                             (unsigned)carried, (unsigned)speaker->bank_balance);
+                }
+                handled_bank = 1;
+            } else if (sscanf(text, "deposit %u", &amt) == 1 && amt > 0) {
+                if (inventory_count_money(&speaker->inventory) < amt ||
+                    !inventory_delete_money(&speaker->inventory, amt)) {
+                    snprintf(bank_reply, sizeof(bank_reply),
+                             "You do not have enough gold.");
+                } else {
+                    speaker->bank_balance += amt;
+                    sync_player_bank_to_character(speaker);
+                    NetMsgWriter inv_w;
+                    out_begin(&inv_w);
+                    append_container_window_sync(speaker, &inv_w, 1);
+                    inventory_write_state(&speaker->inventory, &inv_w);
+                    add_stats(&inv_w, speaker);
+                    out_send(speaker, &inv_w);
+                    snprintf(bank_reply, sizeof(bank_reply),
+                             "You have deposited %u gold. Your account balance is now %u gold.",
+                             amt, (unsigned)speaker->bank_balance);
+                }
+                handled_bank = 1;
+            } else if (sscanf(text, "withdraw %u", &amt) == 1 && amt > 0) {
+                if (speaker->bank_balance < amt) {
+                    snprintf(bank_reply, sizeof(bank_reply),
+                             "There is not enough gold on your account.");
+                } else {
+                    speaker->bank_balance -= amt;
+                    sync_player_bank_to_character(speaker);
+                    player_give_or_drop_money(speaker, amt);
+                    NetMsgWriter inv_w;
+                    out_begin(&inv_w);
+                    append_container_window_sync(speaker, &inv_w, 1);
+                    inventory_write_state(&speaker->inventory, &inv_w);
+                    add_stats(&inv_w, speaker);
+                    out_send(speaker, &inv_w);
+                    snprintf(bank_reply, sizeof(bank_reply),
+                             "Here is your %u gold. Your account balance is now %u gold.",
+                             amt, (unsigned)speaker->bank_balance);
+                }
+                handled_bank = 1;
+            } else if (strcasecmp(text, "change gold") == 0) {
+                if (inventory_count_item(&speaker->inventory, 3031) >= 100 &&
+                    inventory_delete_item(&speaker->inventory, 3031, 100)) {
+                    player_give_or_drop_item(speaker, 3035, 1);
+                    NetMsgWriter inv_w;
+                    out_begin(&inv_w);
+                    append_container_window_sync(speaker, &inv_w, 1);
+                    inventory_write_state(&speaker->inventory, &inv_w);
+                    add_stats(&inv_w, speaker);
+                    out_send(speaker, &inv_w);
+                    snprintf(bank_reply, sizeof(bank_reply),
+                             "Here is 1 platinum coin for your 100 gold coins.");
+                    handled_bank = 1;
+                }
+            }
+            if (handled_bank) {
+                npc->interlocutor_slot = speaker->slot;
+                npc->interlocutor_generation = speaker->generation;
+                npc->last_talk_ms = now;
+                turn_npc_toward(world, i, speaker->x, speaker->y);
+                broadcast_npc_speech(world, npc, bank_reply);
+                continue;
+            }
         }
 
         if (situation == NPC_SITUATION_ADDRESS) {
@@ -3455,7 +3578,7 @@ static int teleport_npc(GameWorld* world, int slot, int nx, int ny, int nz)
 }
 
 #define MAX_ITEM_TEXTS 64
-#define ITEM_TEXT_MAX_LEN 96
+#define ITEM_TEXT_MAX_LEN 256
 
 struct ItemTextEntry {
     uint8_t used;
@@ -3466,7 +3589,7 @@ static ItemTextEntry g_item_texts[MAX_ITEM_TEXTS];
 
 static uint16_t item_text_set(const char* text)
 {
-    if (!text || !*text) return 0;
+    if (!text) text = "";
     size_t len = strlen(text);
     if (len >= ITEM_TEXT_MAX_LEN) len = ITEM_TEXT_MAX_LEN - 1;
     for (uint16_t i = 1; i < MAX_ITEM_TEXTS; ++i) {
@@ -3486,12 +3609,57 @@ static uint16_t item_text_set(const char* text)
     return idx;
 }
 
+static void item_text_update(uint16_t text_id, const char* text)
+{
+    if (text_id == 0 || text_id >= MAX_ITEM_TEXTS) return;
+    if (!text) text = "";
+    size_t len = strlen(text);
+    if (len >= ITEM_TEXT_MAX_LEN) len = ITEM_TEXT_MAX_LEN - 1;
+    g_item_texts[text_id].used = 1;
+    memcpy(g_item_texts[text_id].text, text, len);
+    g_item_texts[text_id].text[len] = 0;
+}
+
 static const char* item_text_get(uint16_t text_id)
 {
     if (text_id == 0 || text_id >= MAX_ITEM_TEXTS || !g_item_texts[text_id].used) {
         return NULL;
     }
     return g_item_texts[text_id].text;
+}
+
+static int is_writable_book_or_scroll(uint16_t id)
+{
+    return world_map_item_is_writable(id) ||
+           id == 2815 || (id >= 2821 && id <= 2834) ||
+           id == 2697 || id == ITEM_LETTER_UNSTAMPED ||
+           id == ITEM_LETTER_STAMPED || id == ITEM_LABEL;
+}
+
+static void send_writable_item_text_window(GameSession* s, InventoryItem* item)
+{
+    if (!s || !item) return;
+    if (item->action_id == 0 || item->action_id >= MAX_ITEM_TEXTS) {
+        item->action_id = item_text_set("");
+    } else if (!g_item_texts[item->action_id].used) {
+        item_text_update(item->action_id, "");
+    }
+    const char* cur = item_text_get(item->action_id);
+    uint32_t wid = ++g_text_window_id;
+    s->active_text_window_id = wid;
+    s->text_window_house_id = 0;
+    s->text_window_list_type = 4;
+    s->text_window_item_action_id = item->action_id;
+
+    NetMsgWriter w;
+    out_begin(&w);
+    nmw_u8(&w, SERVER_TEXT_WINDOW);
+    nmw_u32(&w, wid);
+    nmw_u16(&w, item->type);
+    nmw_u16(&w, ITEM_TEXT_MAX_LEN - 1);
+    nmw_string(&w, cur ? cur : "");
+    nmw_string(&w, s->name);
+    out_send(s, &w);
 }
 
 static InventoryItem* find_inventory_item_to_label(InventoryState* state)
@@ -3542,6 +3710,7 @@ static void send_house_text_window(GameSession* s, House* h, uint8_t list_type, 
     s->text_window_house_id = h->id;
     s->text_window_list_type = list_type;
     s->text_window_door_idx = (uint8_t)door_idx;
+    s->text_window_item_action_id = 0;
 
     NetMsgWriter w;
     out_begin(&w);
@@ -4423,6 +4592,13 @@ static int handle_slash_command(GameSession* s, const char* text)
             else if (strcmp(name_buf, "paralyze") == 0 || strcmp(name_buf, "para") == 0) item_id = ITEM_PARALYZE_RUNE;
             else if (strcmp(name_buf, "ih") == 0) item_id = ITEM_INTENSE_HEALING_RUNE;
             else if (strcmp(name_buf, "antidoterune") == 0) item_id = ITEM_ANTIDOTE_RUNE;
+            else if (strcmp(name_buf, "chameleon") == 0) item_id = 3178;
+            else if (strcmp(name_buf, "convince") == 0) item_id = 3177;
+            else if (strcmp(name_buf, "scroll") == 0) item_id = 2821;
+            else if (strcmp(name_buf, "book") == 0) item_id = 2815;
+            else if (strcmp(name_buf, "lute") == 0) item_id = 2950;
+            else if (strcmp(name_buf, "lyre") == 0) item_id = 2953;
+            else if (strcmp(name_buf, "bed") == 0) item_id = 2489;
             else if (strcmp(name_buf, "beer") == 0) { item_id = ITEM_MUG; if (action_id == 0) action_id = LIQUID_BEER; }
             else if (strcmp(name_buf, "wine") == 0) { item_id = ITEM_MUG; if (action_id == 0) action_id = LIQUID_WINE; }
         }
@@ -4451,6 +4627,156 @@ static int handle_slash_command(GameSession* s, const char* text)
         return 1;
     }
     return text[0] == '/';
+}
+
+static int handle_bank_command(GameSession* s, const char* text)
+{
+    if (!s || !text || (text[0] != '!' && text[0] != '/')) {
+        return 0;
+    }
+    const char* cmd = text + 1;
+    if (strcasecmp(cmd, "balance") == 0) {
+        char msg[96];
+        snprintf(msg, sizeof(msg), "Your bank balance is %u gold.",
+                 (unsigned)s->bank_balance);
+        send_text(s, MESSAGE_EVENT_DEFAULT, msg);
+        return 1;
+    }
+    if (strncasecmp(cmd, "deposit", 7) == 0 &&
+        (cmd[7] == ' ' || cmd[7] == '\t')) {
+        const char* arg = cmd + 7;
+        while (*arg == ' ' || *arg == '\t') ++arg;
+        uint32_t amount = 0;
+        if (strcasecmp(arg, "all") == 0) {
+            amount = inventory_count_money(&s->inventory);
+            if (amount == 0) {
+                send_text(s, MESSAGE_EVENT_DEFAULT, "You do not have any gold with you.");
+                return 1;
+            }
+        } else {
+            unsigned parsed = 0;
+            if (sscanf(arg, "%u", &parsed) != 1 || parsed == 0) {
+                send_text(s, MESSAGE_EVENT_DEFAULT, "Usage: !deposit <amount|all>");
+                return 1;
+            }
+            amount = parsed;
+        }
+        if (inventory_count_money(&s->inventory) < amount ||
+            !inventory_delete_money(&s->inventory, amount)) {
+            send_text(s, MESSAGE_EVENT_DEFAULT, "You do not have enough gold.");
+            return 1;
+        }
+        s->bank_balance += amount;
+        sync_player_bank_to_character(s);
+        NetMsgWriter inv_w;
+        out_begin(&inv_w);
+        append_container_window_sync(s, &inv_w, 1);
+        inventory_write_state(&s->inventory, &inv_w);
+        add_stats(&inv_w, s);
+        out_send(s, &inv_w);
+        char msg[128];
+        snprintf(msg, sizeof(msg),
+                 "You have deposited %u gold. Your bank balance is now %u gold.",
+                 (unsigned)amount, (unsigned)s->bank_balance);
+        send_text(s, MESSAGE_EVENT_DEFAULT, msg);
+        return 1;
+    }
+    if (strncasecmp(cmd, "withdraw", 8) == 0 &&
+        (cmd[8] == ' ' || cmd[8] == '\t')) {
+        const char* arg = cmd + 8;
+        while (*arg == ' ' || *arg == '\t') ++arg;
+        unsigned amount = 0;
+        if (sscanf(arg, "%u", &amount) != 1 || amount == 0) {
+            send_text(s, MESSAGE_EVENT_DEFAULT, "Usage: !withdraw <amount>");
+            return 1;
+        }
+        if (s->bank_balance < amount) {
+            send_text(s, MESSAGE_EVENT_DEFAULT, "There is not enough gold on your account.");
+            return 1;
+        }
+        s->bank_balance -= amount;
+        sync_player_bank_to_character(s);
+        player_give_or_drop_money(s, amount);
+        NetMsgWriter inv_w;
+        out_begin(&inv_w);
+        append_container_window_sync(s, &inv_w, 1);
+        inventory_write_state(&s->inventory, &inv_w);
+        add_stats(&inv_w, s);
+        out_send(s, &inv_w);
+        char msg[128];
+        snprintf(msg, sizeof(msg),
+                 "You have withdrawn %u gold. Your bank balance is now %u gold.",
+                 amount, (unsigned)s->bank_balance);
+        send_text(s, MESSAGE_EVENT_DEFAULT, msg);
+        return 1;
+    }
+    if (strncasecmp(cmd, "transfer", 8) == 0 &&
+        (cmd[8] == ' ' || cmd[8] == '\t')) {
+        const char* p = cmd + 8;
+        while (*p == ' ' || *p == '\t') ++p;
+        char target_name[32];
+        target_name[0] = 0;
+        unsigned amount = 0;
+        if (*p == '"') {
+            ++p;
+            size_t len = 0;
+            while (*p && *p != '"' && len + 1 < sizeof(target_name)) {
+                target_name[len++] = *p++;
+            }
+            target_name[len] = 0;
+            if (*p == '"') ++p;
+            sscanf(p, "%u", &amount);
+        } else {
+            sscanf(p, "%31s %u", target_name, &amount);
+        }
+        if (!target_name[0] || amount == 0) {
+            send_text(s, MESSAGE_EVENT_DEFAULT, "Usage: !transfer <player> <amount>");
+            return 1;
+        }
+        if (s->bank_balance < amount) {
+            send_text(s, MESSAGE_EVENT_DEFAULT, "There is not enough gold on your account.");
+            return 1;
+        }
+        int found_idx = -1;
+        const AccountRecord* recipient_acc = 0;
+        for (uint8_t i = 0; i < ACCOUNT_COUNT; ++i) {
+            const AccountRecord* acc = account_by_index(i);
+            if (acc && strcasecmp(acc->character, target_name) == 0) {
+                found_idx = (int)i;
+                recipient_acc = acc;
+                break;
+            }
+        }
+        if (found_idx < 0 || !recipient_acc) {
+            send_text(s, MESSAGE_EVENT_DEFAULT, "A player with that name does not exist.");
+            return 1;
+        }
+        s->bank_balance -= amount;
+        sync_player_bank_to_character(s);
+        if (!s->world->characters[found_idx].initialized) {
+            initialize_character(s->world, (uint8_t)found_idx);
+        }
+        s->world->characters[found_idx].bank_balance += amount;
+        for (int i = 0; i < s->world->session_count; ++i) {
+            GameSession* other = &s->world->sessions[i];
+            if (other->active && other->logged_in && other->player_index == (uint8_t)found_idx) {
+                other->bank_balance += amount;
+                char nmsg[128];
+                snprintf(nmsg, sizeof(nmsg), "%s has transferred %u gold to your bank account.",
+                         s->name, amount);
+                send_text(other, MESSAGE_EVENT_DEFAULT, nmsg);
+                break;
+            }
+        }
+        player_store_save(s->world, (uint8_t)found_idx);
+        char msg[128];
+        snprintf(msg, sizeof(msg),
+                 "You have transferred %u gold to %s. Your bank balance is now %u gold.",
+                 amount, recipient_acc->character, (unsigned)s->bank_balance);
+        send_text(s, MESSAGE_EVENT_DEFAULT, msg);
+        return 1;
+    }
+    return 0;
 }
 
 static int handle_effect_command(GameSession* s, const char* text)
@@ -4519,6 +4845,9 @@ static int handle_debug_command(GameSession* s, const char* text)
         s->magic_shield_until_ms = 0;
         s->haste_until_ms = 0;
         s->haste_speed_bonus = 0;
+        s->illusion_until_ms = 0;
+        s->illusion_looktype = 0;
+        s->illusion_lookitem = 0;
         s->poison_ticks = 0;
         s->poison_damage = 0;
         s->burn_ticks = 0;
@@ -4535,6 +4864,65 @@ static int handle_debug_command(GameSession* s, const char* text)
 
 static int handle_spell(GameSession* s, const char* text, uint32_t now)
 {
+    /* Creature Illusion: utevo res ina "creature" or utevo res ina creature */
+    if (strncasecmp(text, "utevo res ina", 13) == 0 &&
+        (text[13] == ' ' || text[13] == '\t' || text[13] == '"')) {
+        const char* p = text + 13;
+        while (*p == ' ' || *p == '\t') ++p;
+        char mname[64];
+        mname[0] = 0;
+        if (*p == '"') {
+            ++p;
+            size_t len = 0;
+            while (*p && *p != '"' && len + 1 < sizeof(mname)) {
+                mname[len++] = *p++;
+            }
+            mname[len] = 0;
+        } else {
+            size_t len = 0;
+            while (*p && *p != '\r' && *p != '\n' && len + 1 < sizeof(mname)) {
+                mname[len++] = *p++;
+            }
+            while (len > 0 && (mname[len - 1] == ' ' || mname[len - 1] == '\t')) {
+                --len;
+            }
+            mname[len] = 0;
+        }
+        if (mname[0] == 0) {
+            return 0;
+        }
+        if ((int32_t)(now - s->next_spell_ms) < 0) {
+            send_text(s, MESSAGE_EVENT_DEFAULT, "You are exhausted.");
+            broadcast_magic_effect(s, s->x, s->y, s->z, EFFECT_PUFF);
+            return 1;
+        }
+        if (s->mana < 100) {
+            send_text(s, MESSAGE_EVENT_DEFAULT, "You do not have enough mana.");
+            broadcast_magic_effect(s, s->x, s->y, s->z, EFFECT_PUFF);
+            return 1;
+        }
+        const MonsterDefinition* mdef = monster_catalog_find_name(mname);
+        if (!mdef && (strcasecmp(mname, "rat") == 0)) {
+            mdef = monster_catalog_fallback();
+        }
+        if (!mdef || (mdef->outfit.look_type == 0 && mdef->outfit.look_item == 0)) {
+            send_text(s, MESSAGE_EVENT_DEFAULT, "Sorry, not possible.");
+            broadcast_magic_effect(s, s->x, s->y, s->z, EFFECT_PUFF);
+            return 1;
+        }
+        s->mana = (uint16_t)(s->mana - 100);
+        s->next_spell_ms = now + SPELL_EXHAUSTION_MS;
+        s->illusion_until_ms = now + 180000u;
+        s->illusion_looktype = mdef->outfit.look_type;
+        s->illusion_lookitem = mdef->outfit.look_item;
+        memcpy(s->illusion_colors, mdef->outfit.colors, sizeof(s->illusion_colors));
+        send_spatial_speech(s, TALKTYPE_SAY, text);
+        broadcast_magic_effect(s, s->x, s->y, s->z, EFFECT_MAGIC_ENERGY);
+        broadcast_outfit(s);
+        send_stats(s);
+        return 1;
+    }
+
     /* Summon Creature: utevo res "creature" or utevo res creature */
     if (strncasecmp(text, "utevo res", 9) == 0 &&
         (text[9] == ' ' || text[9] == '\t' || text[9] == '"')) {
@@ -4818,6 +5206,7 @@ static void handle_say(GameSession* s, NetMsgReader* r)
 
     if (type == TALKTYPE_SAY) {
         if (handle_house_command(s, text) ||
+            handle_bank_command(s, text) ||
             handle_slash_command(s, text) ||
             handle_effect_command(s, text) || handle_debug_command(s, text) ||
             handle_spell(s, text, net_now_ms())) {
@@ -6282,7 +6671,18 @@ static const QuestChestDef g_rook_quest_chests[] = {
     {32174, 32149, 11, 30, "a katana", 3300, 1, 0, 0, 0, 0, 0},
     {32175, 32145, 11, 29, "a viking helmet", 3367, 1, 0, 0, 0, 0, 0},
     {32176, 32132,  9, 28, "a copper key", 2969, 1, 0, 0, 0, 0, 4603},
-    {32179, 32224,  9, 24, "a legion helmet and a copper shield", 3374, 1, 3430, 1, 0, 0, 0}
+    {32179, 32224,  9, 24, "a legion helmet and a copper shield", 3374, 1, 3430, 1, 0, 0, 0},
+    /* Desert Dungeon 10k Quest (reward room chests) */
+    {32671, 32069,  8, 50, "100 platinum coins and a magic light wand", 3035, 100, 3046, 1, 0, 0, 0},
+    /* The Annihilator (4 reward chests sharing quest bit 51 - both authentic 31656 and 31659) */
+    {33227, 31656, 13, 51, "a demon armor", 3388, 1, 0, 0, 0, 0, 0},
+    {33229, 31656, 13, 51, "a magic sword", 3288, 1, 0, 0, 0, 0, 0},
+    {33231, 31656, 13, 51, "a stonecutter axe", 3319, 1, 0, 0, 0, 0, 0},
+    {33233, 31656, 13, 51, "a present box and an annihilation bear", 2854, 1, 3213, 1, 0, 0, 0},
+    {33226, 31659, 13, 51, "a demon armor", 3388, 1, 0, 0, 0, 0, 0},
+    {33227, 31659, 13, 51, "a magic sword", 3288, 1, 0, 0, 0, 0, 0},
+    {33228, 31659, 13, 51, "a stonecutter axe", 3319, 1, 0, 0, 0, 0, 0},
+    {33229, 31659, 13, 51, "a present box and an annihilation bear", 2854, 1, 3213, 1, 0, 0, 0}
 };
 
 struct KeyDoorMapping {
@@ -6318,7 +6718,7 @@ static int is_level_door(uint16_t id)
 {
     return (id >= 1646 && id <= 1649) || (id >= 1664 && id <= 1667) ||
            (id >= 1678 && id <= 1681) || id == 1687 || id == 1688 ||
-           id == 1696 || id == 1697;
+           (id == 1696 || id == 1697);
 }
 
 static int use_quest_chest(GameSession* s, int x, int y, int z)
@@ -6361,6 +6761,46 @@ static int use_quest_chest(GameSession* s, int x, int y, int z)
     return 0;
 }
 
+static int is_house_bed(uint16_t id)
+{
+    return (id >= 2489 && id <= 2508);
+}
+
+static int use_house_bed(GameSession* s, int x, int y, int z, uint32_t now)
+{
+    House* h = house_find_by_tile((uint16_t)x, (uint16_t)y, (uint8_t)z);
+    if (!h) {
+        h = house_find_by_tile(s->x, s->y, s->z);
+    }
+    if (!h || !house_is_guest(h, s->name)) {
+        send_text(s, MESSAGE_EVENT_DEFAULT, "You are not invited to sleep in this house.");
+        return 1;
+    }
+    s->health = s->max_health;
+    s->mana = s->max_mana;
+    s->food_seconds = 1200;
+    s->next_food_tick_ms = now + 1000;
+    broadcast_health(s);
+    send_stats(s);
+    broadcast_magic_effect(s, s->x, s->y, s->z, EFFECT_MAGIC_ENERGY);
+    send_text(s, MESSAGE_EVENT_DEFAULT, "Zzzz... You feel well rested and your health and mana are restored.");
+    save_character_state(s);
+    return 1;
+}
+
+static int is_musical_instrument(uint16_t id)
+{
+    return (id >= 2948 && id <= 2964);
+}
+
+static void play_musical_instrument(GameSession* s, int x, int y, int z, uint16_t id)
+{
+    uint8_t eff = 18; /* EFFECT_SOUND_GREEN (18+1=19) */
+    if (id >= 2952 && id <= 2957) eff = 21; /* EFFECT_SOUND_YELLOW */
+    else if (id >= 2958) eff = 22;          /* EFFECT_SOUND_PURPLE */
+    broadcast_magic_effect(s, x, y, z, eff);
+}
+
 static int use_world_item(GameSession* s, int x, int y, int z,
                           uint16_t sprite_id, uint8_t stackpos, uint32_t now)
 {
@@ -6376,6 +6816,23 @@ static int use_world_item(GameSession* s, int x, int y, int z,
 
     if (use_quest_chest(s, x, y, z)) {
         return 1;
+    }
+
+    if (is_house_bed(item.id)) {
+        return use_house_bed(s, x, y, z, now);
+    }
+
+    if (is_musical_instrument(item.id)) {
+        play_musical_instrument(s, x, y, z, item.id);
+        return 1;
+    }
+
+    if (world_map_item_is_rotatable(item.id)) {
+        uint16_t target = world_map_rotate_target(item.id);
+        if (target && transform_world_item(s->world, x, y, z, item_index, item.id, target, now)) {
+            broadcast_tile_refresh(s->world, x, y, z, 0);
+            return 1;
+        }
     }
 
     /* Mature wheat (3653) -> cut wheat (3651) + bunch of wheat (3605) */
@@ -6409,6 +6866,82 @@ static int use_world_item(GameSession* s, int x, int y, int z,
     }
 
     if (use_rookgaard_rat_bridge(s, x, y, z, item.id, now)) {
+        return 1;
+    }
+
+    /* Desert Dungeon 10k Quest lever (32673, 32085..32086, 8) */
+    if (x == 32673 && (y == 32085 || y == 32086) && z == 8 && (item.id == 2772 || item.id == 2773)) {
+        uint16_t next_lever = item.id == 2772 ? 2773 : 2772;
+        transform_world_item(s->world, x, y, z, item_index, item.id, next_lever, now);
+        broadcast_tile_refresh(s->world, x, y, z, 0);
+        for (int i = 0; i < s->world->session_count; ++i) {
+            GameSession* p = &s->world->sessions[i];
+            if (p->active && p->logged_in && !p->dead && p->z == 8 &&
+                p->x >= 32669 && p->x <= 32677 && p->y >= 32083 && p->y <= 32093) {
+                broadcast_magic_effect(p, p->x, p->y, p->z, EFFECT_TELEPORT);
+                teleport_player(p, 32671, 32070, 8);
+                broadcast_magic_effect(p, p->x, p->y, p->z, EFFECT_TELEPORT);
+            }
+        }
+        return 1;
+    }
+
+    /* The Annihilator lever (33226, 31671, 13 or 33221, 31671, 13) */
+    if ((x == 33226 || x == 33221) && y == 31671 && z == 13 && (item.id == 2772 || item.id == 2773)) {
+        uint16_t next_lever = item.id == 2772 ? 2773 : 2772;
+        transform_world_item(s->world, x, y, z, item_index, item.id, next_lever, now);
+        broadcast_tile_refresh(s->world, x, y, z, 0);
+        for (uint16_t cx = 33219; cx <= 33224; ++cx) {
+            for (uint16_t cy = 31657; cy <= 31661; ++cy) {
+                WorldMapTile ctile;
+                if (get_tile(s->world, cx, cy, 13, &ctile)) {
+                    for (int ci = ctile.count - 1; ci >= 0; --ci) {
+                        if (ctile.items[ci].id == 1772) {
+                            world_map_remove_item(cx, cy, 13, (uint8_t)ci);
+                        }
+                    }
+                }
+            }
+        }
+        int idx = 0;
+        for (int i = 0; i < s->world->session_count; ++i) {
+            GameSession* p = &s->world->sessions[i];
+            if (p->active && p->logged_in && !p->dead && p->z == 13 &&
+                p->x >= 33221 && p->x <= 33226 && p->y == 31671) {
+                broadcast_magic_effect(p, p->x, p->y, p->z, EFFECT_TELEPORT);
+                teleport_player(p, 33222 - (idx % 4), 31659, 13);
+                broadcast_magic_effect(p, p->x, p->y, p->z, EFFECT_TELEPORT);
+                idx++;
+            }
+        }
+        const MonsterDefinition* demon = monster_catalog_find_name("Demon");
+        if (demon) {
+            int has_demon = 0;
+            for (int m = 0; m < MAX_MONSTERS; ++m) {
+                if (s->world->monsters[m].active && s->world->monsters[m].z == 13 &&
+                    s->world->monsters[m].x >= 33217 && s->world->monsters[m].x <= 33224 &&
+                    s->world->monsters[m].y >= 31657 && s->world->monsters[m].y <= 31661) {
+                    has_demon = 1;
+                    break;
+                }
+            }
+            if (!has_demon) {
+                static const uint16_t demon_coords[][2] = {
+                    {33219, 31657}, {33221, 31657}, {33220, 31661}, {33222, 31661}
+                };
+                for (int d = 0; d < 4; ++d) {
+                    for (int m = 0; m < MAX_MONSTERS; ++m) {
+                        if (!s->world->monsters[m].active) {
+                            initialize_monster_at(s->world, (uint8_t)m, demon,
+                                                  demon_coords[d][0], demon_coords[d][1], 13,
+                                                  MONSTER_HOME_NONE, now);
+                            broadcast_tile_refresh(s->world, demon_coords[d][0], demon_coords[d][1], 13, 0);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
         return 1;
     }
 
@@ -6651,6 +7184,9 @@ static void handle_use_item(GameSession* s, NetMsgReader* r, uint32_t now)
             if (use_world_item(s, x, y, z, sprite_id, stackpos, now)) {
                 return;
             }
+            if (use_quest_chest(s, x, y, z)) {
+                return;
+            }
             int house_door_idx = -1;
             House* house = house_find_by_door(x, y, z, &house_door_idx);
             if (house && (sprite_id == house->doors[house_door_idx].closed_id ||
@@ -6683,7 +7219,101 @@ static void handle_use_item(GameSession* s, NetMsgReader* r, uint32_t now)
             }
 
             int index = floor_resolve(s, x, y, z, stackpos, sprite_id);
+            if (index < 0) {
+                for (int fi = s->world->floor_count - 1; fi >= 0; --fi) {
+                    const FloorItem* fl = &s->world->floor_items[fi];
+                    if (floor_item_at(fl, x, y, z) &&
+                        inventory_client_id(&fl->item) == sprite_id &&
+                        (is_house_bed(fl->item.type) ||
+                         is_musical_instrument(fl->item.type) ||
+                         is_writable_book_or_scroll(fl->item.type) ||
+                         world_map_item_is_rotatable(fl->item.type) ||
+                         fl->item.type == 2772 || fl->item.type == 2773)) {
+                        index = fi;
+                        break;
+                    }
+                }
+            }
             if (index >= 0) {
+                InventoryItem* fl_item = &s->world->floor_items[index].item;
+                if (is_house_bed(fl_item->type)) {
+                    use_house_bed(s, x, y, z, now);
+                    return;
+                }
+                if (is_musical_instrument(fl_item->type)) {
+                    play_musical_instrument(s, x, y, z, fl_item->type);
+                    return;
+                }
+                if (is_writable_book_or_scroll(fl_item->type)) {
+                    send_writable_item_text_window(s, fl_item);
+                    return;
+                }
+                if (world_map_item_is_rotatable(fl_item->type)) {
+                    uint16_t target = world_map_rotate_target(fl_item->type);
+                    if (target) {
+                        fl_item->type = target;
+                        broadcast_tile_refresh(s->world, x, y, z, 0);
+                        return;
+                    }
+                }
+                /* Floor lever toggle for Desert / Annihilator / generic */
+                if (fl_item->type == 2772 || fl_item->type == 2773) {
+                    fl_item->type = (fl_item->type == 2772) ? 2773 : 2772;
+                    broadcast_tile_refresh(s->world, x, y, z, 0);
+                    if (x == 32673 && (y == 32085 || y == 32086) && z == 8) {
+                        for (int i = 0; i < s->world->session_count; ++i) {
+                            GameSession* p = &s->world->sessions[i];
+                            if (p->active && p->logged_in && !p->dead && p->z == 8 &&
+                                p->x >= 32669 && p->x <= 32677 && p->y >= 32083 && p->y <= 32093) {
+                                broadcast_magic_effect(p, p->x, p->y, p->z, EFFECT_TELEPORT);
+                                teleport_player(p, 32671, 32070, 8);
+                                broadcast_magic_effect(p, p->x, p->y, p->z, EFFECT_TELEPORT);
+                            }
+                        }
+                    } else if ((x == 33221 || x == 33226) && y == 31671 && z == 13) {
+                        for (uint16_t cx = 33219; cx <= 33224; ++cx) {
+                            for (uint16_t cy = 31657; cy <= 31661; ++cy) {
+                                WorldMapTile ctile;
+                                if (get_tile(s->world, cx, cy, 13, &ctile)) {
+                                    for (int ci = ctile.count - 1; ci >= 0; --ci) {
+                                        if (ctile.items[ci].id == 1772) {
+                                            world_map_remove_item(cx, cy, 13, (uint8_t)ci);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        int idx = 0;
+                        for (int i = 0; i < s->world->session_count; ++i) {
+                            GameSession* p = &s->world->sessions[i];
+                            if (p->active && p->logged_in && !p->dead && p->z == 13 &&
+                                p->x >= 33221 && p->x <= 33226 && p->y == 31671) {
+                                broadcast_magic_effect(p, p->x, p->y, p->z, EFFECT_TELEPORT);
+                                teleport_player(p, 33222 - (idx % 4), 31659, 13);
+                                broadcast_magic_effect(p, p->x, p->y, p->z, EFFECT_TELEPORT);
+                                idx++;
+                            }
+                        }
+                        const MonsterDefinition* demon = monster_catalog_find_name("Demon");
+                        if (demon) {
+                            static const uint16_t demon_coords[][2] = {
+                                {33219, 31657}, {33221, 31657}, {33220, 31661}, {33222, 31661}
+                            };
+                            for (int d = 0; d < 4; ++d) {
+                                for (int m = 0; m < MAX_MONSTERS; ++m) {
+                                    if (!s->world->monsters[m].active) {
+                                        initialize_monster_at(s->world, (uint8_t)m, demon,
+                                                              demon_coords[d][0], demon_coords[d][1], 13,
+                                                              MONSTER_HOME_NONE, now);
+                                        broadcast_tile_refresh(s->world, demon_coords[d][0], demon_coords[d][1], 13, 0);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return;
+                }
                 if (s->world->floor_items[index].item.type == 3481) {
                     s->world->floor_items[index].item.type = 3482;
                     NetMsgWriter trap_out;
@@ -6752,6 +7382,89 @@ static void handle_use_item(GameSession* s, NetMsgReader* r, uint32_t now)
         }
         send_text(s, MESSAGE_EVENT_DEFAULT, "Sorry, not possible.");
         return;
+    }
+
+    InventoryItem* inv_item = inventory_find_mut(&s->inventory, x, y, z);
+    if (inv_item && inventory_client_id(inv_item) == sprite_id) {
+        if (is_musical_instrument(inv_item->type)) {
+            play_musical_instrument(s, s->x, s->y, s->z, inv_item->type);
+            return;
+        }
+        if (is_writable_book_or_scroll(inv_item->type)) {
+            send_writable_item_text_window(s, inv_item);
+            return;
+        }
+        if (world_map_item_is_rotatable(inv_item->type)) {
+            uint16_t target = world_map_rotate_target(inv_item->type);
+            if (target) {
+                inv_item->type = target;
+                NetMsgWriter rot_w;
+                out_begin(&rot_w);
+                append_container_window_sync(s, &rot_w, 1);
+                inventory_write_state(&s->inventory, &rot_w);
+                out_send(s, &rot_w);
+                return;
+            }
+        }
+        /* Direct Coin Stack Exchange:
+         * 100 Gold (3031) -> 1 Platinum (3035)
+         * 100 Platinum (3035) -> 1 Crystal (3043)
+         * <100 Platinum (3035) -> 100 Gold (3031)
+         * Crystal (3043) -> 100 Platinum (3035) */
+        if (inv_item->type == 3031 && inv_item->subtype == 100) {
+            inv_item->type = 3035;
+            inv_item->subtype = 1;
+            NetMsgWriter cw;
+            out_begin(&cw);
+            append_container_window_sync(s, &cw, 1);
+            inventory_write_state(&s->inventory, &cw);
+            add_stats(&cw, s);
+            out_send(s, &cw);
+            return;
+        }
+        if (inv_item->type == 3035 && inv_item->subtype == 100) {
+            inv_item->type = 3043;
+            inv_item->subtype = 1;
+            NetMsgWriter cw;
+            out_begin(&cw);
+            append_container_window_sync(s, &cw, 1);
+            inventory_write_state(&s->inventory, &cw);
+            add_stats(&cw, s);
+            out_send(s, &cw);
+            return;
+        }
+        if (inv_item->type == 3035 && inv_item->subtype >= 1 && inv_item->subtype < 100) {
+            if (inv_item->subtype == 1) {
+                inv_item->type = 3031;
+                inv_item->subtype = 100;
+            } else {
+                inv_item->subtype--;
+                player_give_or_drop_item(s, 3031, 100);
+            }
+            NetMsgWriter cw;
+            out_begin(&cw);
+            append_container_window_sync(s, &cw, 1);
+            inventory_write_state(&s->inventory, &cw);
+            add_stats(&cw, s);
+            out_send(s, &cw);
+            return;
+        }
+        if (inv_item->type == 3043 && inv_item->subtype >= 1) {
+            if (inv_item->subtype == 1) {
+                inv_item->type = 3035;
+                inv_item->subtype = 100;
+            } else {
+                inv_item->subtype--;
+                player_give_or_drop_item(s, 3035, 100);
+            }
+            NetMsgWriter cw;
+            out_begin(&cw);
+            append_container_window_sync(s, &cw, 1);
+            inventory_write_state(&s->inventory, &cw);
+            add_stats(&cw, s);
+            out_send(s, &cw);
+            return;
+        }
     }
 
     NetMsgWriter w;
@@ -7328,6 +8041,63 @@ static void handle_use_item_ex(GameSession* s, NetMsgReader* r, uint32_t now)
             }
             broadcast_magic_effect(s, to_x, to_y, to_z, 14);
         }
+        /* 18. Chameleon Rune (3178) */
+        else if (source_id == 3178) {
+            if (target_id == 0 || target_id == 99) {
+                send_text(s, MESSAGE_EVENT_DEFAULT, "Sorry, not possible.");
+                return;
+            }
+            s->illusion_until_ms = now + 200000u;
+            s->illusion_looktype = 0;
+            s->illusion_lookitem = target_id;
+            broadcast_outfit(s);
+            broadcast_magic_effect(s, s->x, s->y, s->z, 13);
+        }
+        /* 19. Convince Creature Rune (3177) */
+        else if (source_id == 3177) {
+            int mslot = -1;
+            Monster* target_m = find_monster_at(s->world, to_x, to_y, to_z, &mslot);
+            if (!target_m || target_m->master_slot != 0xFF || target_m->master_monster_slot != 0xFF) {
+                send_text(s, MESSAGE_EVENT_DEFAULT, "You cannot convince this creature.");
+                return;
+            }
+            const MonsterDefinition* mdef = target_m->definition ? target_m->definition : monster_catalog_fallback();
+            if (!mdef || mdef->summon_cost == 0) {
+                send_text(s, MESSAGE_EVENT_DEFAULT, "You cannot convince this creature.");
+                return;
+            }
+            if (s->mana < mdef->summon_cost) {
+                send_text(s, MESSAGE_EVENT_DEFAULT, "You do not have enough mana to convince this creature.");
+                return;
+            }
+            int active_summons = 0;
+            for (int i = 0; i < MAX_MONSTERS; ++i) {
+                if (s->world->monsters[i].active && s->world->monsters[i].master_slot == s->slot) {
+                    active_summons++;
+                }
+            }
+            if (active_summons >= 2) {
+                send_text(s, MESSAGE_EVENT_DEFAULT, "You cannot control more creatures.");
+                return;
+            }
+            if (target_m->home_index != MONSTER_HOME_NONE) {
+                for (int hi = 0; hi < MAX_ACTIVE_MONSTER_HOMES; ++hi) {
+                    MonsterHomeRuntime* rt = &s->world->monster_homes[hi];
+                    if (rt->initialized && rt->home_index == target_m->home_index) {
+                        if (rt->active_monsters > 0) --rt->active_monsters;
+                        if (rt->next_spawn_ms == 0) rt->next_spawn_ms = now + 30000u;
+                        break;
+                    }
+                }
+                target_m->home_index = MONSTER_HOME_NONE;
+            }
+            target_m->master_slot = s->slot;
+            target_m->target_slot = 0xFF;
+            target_m->summon_target_id = s->attack_target_id;
+            s->mana = (uint16_t)(s->mana - mdef->summon_cost);
+            send_stats(s);
+            broadcast_magic_effect(s, to_x, to_y, to_z, 13);
+        }
         else {
             broadcast_magic_effect(s, to_x, to_y, to_z, EFFECT_PUFF);
         }
@@ -7395,7 +8165,13 @@ static void handle_use_item_ex(GameSession* s, NetMsgReader* r, uint32_t now)
 
     /* 3. Fishing Rod (3483) */
     if (source_id == 3483) {
-        if ((target_id >= 4597 && target_id <= 4625) || target_id == 622 || (target_id >= 4664 && target_id <= 4666)) {
+        if (target_id >= 4620 && target_id <= 4625) {
+            broadcast_magic_effect(s, to_x, to_y, to_z, 1); /* EFFECT_WATER_SPLASH */
+            advance_player_skill(s, COMBAT_SKILL_FISHING, 1);
+            send_text(s, MESSAGE_EVENT_DEFAULT, "There are no fish left in this spot.");
+            return;
+        }
+        if ((target_id >= 4597 && target_id <= 4619) || target_id == 622 || (target_id >= 4664 && target_id <= 4666)) {
             broadcast_magic_effect(s, to_x, to_y, to_z, 1); /* EFFECT_WATER_SPLASH */
             if (inventory_count_item(&s->inventory, 3492) == 0) {
                 send_text(s, MESSAGE_EVENT_DEFAULT, "You need worms to fish.");
@@ -7403,26 +8179,32 @@ static void handle_use_item_ex(GameSession* s, NetMsgReader* r, uint32_t now)
             }
             advance_player_skill(s, COMBAT_SKILL_FISHING, 1);
             int skill = s->skills[COMBAT_SKILL_FISHING];
-            int catch_chance = 20 + skill;
-            if (catch_chance > 80) catch_chance = 80;
+            int catch_chance = 25 + skill;
+            if (catch_chance > 85) catch_chance = 85;
             if ((rand() % 100) < catch_chance) {
                 inventory_delete_item(&s->inventory, 3492, 1);
+                player_give_or_drop_item(s, 3578, 1);
                 NetMsgWriter inv_w;
                 out_begin(&inv_w);
                 append_container_window_sync(s, &inv_w, 1);
                 inventory_write_state(&s->inventory, &inv_w);
+                add_stats(&inv_w, s);
                 out_send(s, &inv_w);
-
-                player_give_or_drop_item(s, 3578, 1);
                 send_text(s, MESSAGE_EVENT_DEFAULT, "You caught a fish.");
 
+                uint16_t depleted_id = 0;
                 if (target_id >= 4597 && target_id <= 4602) {
+                    depleted_id = (uint16_t)(target_id + 23); /* -> 4620..4625 */
+                } else if (target_id >= 4608 && target_id <= 4613) {
+                    depleted_id = (uint16_t)(target_id + 12); /* -> 4620..4625 */
+                }
+                if (depleted_id != 0) {
                     uint8_t item_index;
                     WorldMapItem target;
                     if (world_item_resolve(s, to_x, to_y, to_z, target_stack, target_id,
                                             &item_index, &target)) {
                         transform_world_item(s->world, to_x, to_y, to_z, item_index,
-                                             target.id, target.id + 12, now);
+                                             target.id, depleted_id, now);
                         broadcast_tile_refresh(s->world, to_x, to_y, to_z, 0);
                     }
                 }
@@ -8056,6 +8838,14 @@ static void handle_edit_text(GameSession* s, NetMsgReader* r)
     if (r->error || !s || !s->active || !s->logged_in) return;
 
     if (s->active_text_window_id == 0 || s->active_text_window_id != window_id) {
+        return;
+    }
+
+    if (s->text_window_list_type == 4 && s->text_window_item_action_id > 0) {
+        item_text_update(s->text_window_item_action_id, text);
+        send_text(s, MESSAGE_EVENT_DEFAULT, "You have written on the document.");
+        s->active_text_window_id = 0;
+        s->text_window_item_action_id = 0;
         return;
     }
 
@@ -9397,6 +10187,32 @@ static void apply_player_damage_from(GameSession* victim, GameSession* attacker,
     }
 }
 
+static MonsterHomeRuntime* find_monster_home_runtime(GameWorld* world,
+                                                     uint16_t home_index,
+                                                     int create)
+{
+    if (!world || home_index >= world->monster_home_count) {
+        return 0;
+    }
+    int free_slot = -1;
+    for (int i = 0; i < MAX_ACTIVE_MONSTER_HOMES; ++i) {
+        MonsterHomeRuntime* rt = &world->monster_homes[i];
+        if (rt->initialized && rt->home_index == home_index) {
+            return rt;
+        }
+        if (!rt->initialized && free_slot < 0) {
+            free_slot = i;
+        }
+    }
+    if (!create || free_slot < 0) {
+        return 0;
+    }
+    MonsterHomeRuntime* rt = &world->monster_homes[free_slot];
+    memset(rt, 0, sizeof(*rt));
+    rt->home_index = home_index;
+    return rt;
+}
+
 static void schedule_monster_home_respawn(GameWorld* world,
                                           uint16_t home_index,
                                           uint32_t now)
@@ -9404,9 +10220,9 @@ static void schedule_monster_home_respawn(GameWorld* world,
     if (!world || home_index >= world->monster_home_count) {
         return;
     }
-    MonsterHomeRuntime* runtime = &world->monster_homes[home_index];
+    MonsterHomeRuntime* runtime = find_monster_home_runtime(world, home_index, 0);
     const MonsterHomeDefinition* home = monster_home_catalog_at(home_index);
-    if (!home || !runtime->initialized || runtime->initial_spawns_pending ||
+    if (!home || !runtime || !runtime->initialized || runtime->initial_spawns_pending ||
         runtime->active_monsters >= home->maximum ||
         runtime->next_spawn_ms != 0) {
         return;
@@ -9485,11 +10301,13 @@ static void remove_dead_monster(GameWorld* world, int slot,
     monster->master_monster_slot = 0xFF;
     monster->target_slot = 0xFF;
     if (home_index < world->monster_home_count) {
-        MonsterHomeRuntime* runtime = &world->monster_homes[home_index];
-        if (runtime->active_monsters > 0) {
-            --runtime->active_monsters;
+        MonsterHomeRuntime* runtime = find_monster_home_runtime(world, home_index, 0);
+        if (runtime) {
+            if (runtime->active_monsters > 0) {
+                --runtime->active_monsters;
+            }
+            schedule_monster_home_respawn(world, home_index, now);
         }
-        schedule_monster_home_respawn(world, home_index, now);
     }
     if (corpse.type != 0) {
         inventory_start_decay(&corpse, now);
@@ -9986,10 +10804,15 @@ int game_world_init(GameWorld* world, GameSession* sessions,
     world->npc_count = (uint8_t)npc_catalog_count();
     for (uint8_t i = 0; i < world->npc_count; ++i) {
         const NpcDefinition* definition = npc_catalog_at(i);
+        int in_rook = definition &&
+                      definition->home_x >= ROOKGAARD_MIN_X &&
+                      definition->home_x <= ROOKGAARD_MAX_X &&
+                      definition->home_y >= ROOKGAARD_MIN_Y &&
+                      definition->home_y <= ROOKGAARD_MAX_Y;
         if (!definition ||
-            !tile_can_show_creature(world, definition->home_x,
-                                    definition->home_y,
-                                    definition->home_z)) {
+            (in_rook && !tile_can_show_creature(world, definition->home_x,
+                                                definition->home_y,
+                                                definition->home_z))) {
             fprintf(stderr, "NPC home is unavailable for %s at %u,%u,%u\n",
                     definition ? definition->name : "(unknown)",
                     definition ? (unsigned)definition->home_x : 0u,
@@ -10036,6 +10859,7 @@ int game_world_init(GameWorld* world, GameSession* sessions,
             }
         }
     }
+    player_store_load_house_items(world);
     return 1;
 }
 
@@ -10253,6 +11077,14 @@ static void process_player_conditions(GameSession* s, uint32_t now)
     /* Invisibility condition expiration */
     if (s->invisible_until_ms && (int32_t)(now - s->invisible_until_ms) >= 0) {
         s->invisible_until_ms = 0;
+        broadcast_outfit(s);
+    }
+
+    /* Creature/Item Illusion condition expiration */
+    if (s->illusion_until_ms && (int32_t)(now - s->illusion_until_ms) >= 0) {
+        s->illusion_until_ms = 0;
+        s->illusion_looktype = 0;
+        s->illusion_lookitem = 0;
         broadcast_outfit(s);
     }
 
@@ -10538,12 +11370,14 @@ static void unload_natural_monster(GameWorld* world, int slot)
     }
     memset(monster, 0, sizeof(*monster));
     if (home_index < world->monster_home_count) {
-        MonsterHomeRuntime* runtime = &world->monster_homes[home_index];
-        if (runtime->active_monsters > 0) {
-            --runtime->active_monsters;
-        }
-        if (runtime->active_monsters == 0) {
-            memset(runtime, 0, sizeof(*runtime));
+        MonsterHomeRuntime* runtime = find_monster_home_runtime(world, home_index, 0);
+        if (runtime) {
+            if (runtime->active_monsters > 0) {
+                --runtime->active_monsters;
+            }
+            if (runtime->active_monsters == 0) {
+                memset(runtime, 0, sizeof(*runtime));
+            }
         }
     }
     for (int i = 0; i < world->session_count; ++i) {
@@ -10580,32 +11414,63 @@ static void process_monster_homes(GameWorld* world, uint32_t now)
         }
     }
 
-    for (uint16_t i = 0; i < world->monster_home_count; ++i) {
-        const MonsterHomeDefinition* home = monster_home_catalog_at(i);
-        MonsterHomeRuntime* runtime = &world->monster_homes[i];
-        if (!home || monster_home_player_distance(
-                world, home, MONSTER_HOME_ACTIVATION_RANGE) >
-                MONSTER_HOME_ACTIVATION_RANGE) {
+    /* Reclaim empty active-home slots that are now out of unload range */
+    for (int slot = 0; slot < MAX_ACTIVE_MONSTER_HOMES; ++slot) {
+        MonsterHomeRuntime* runtime = &world->monster_homes[slot];
+        if (!runtime->initialized || runtime->active_monsters > 0) {
             continue;
         }
-        if (!runtime->initialized) {
-            runtime->initialized = 1;
-            runtime->initial_spawns_pending = home->maximum;
-            runtime->next_spawn_ms = now;
+        const MonsterHomeDefinition* home = monster_home_catalog_at(runtime->home_index);
+        if (!home || monster_home_player_distance(
+                world, home, MONSTER_HOME_UNLOAD_RANGE) >
+                MONSTER_HOME_UNLOAD_RANGE) {
+            memset(runtime, 0, sizeof(*runtime));
+        }
+    }
+
+    /* Activate nearby homes for each online player using O(log N) spatial index */
+    for (int p = 0; p < world->session_count; ++p) {
+        const GameSession* player = &world->sessions[p];
+        if (!player->active || !player->logged_in || player->dead) {
+            continue;
+        }
+        uint16_t min_x = player->x > MONSTER_HOME_ACTIVATION_RANGE
+            ? (uint16_t)(player->x - MONSTER_HOME_ACTIVATION_RANGE) : 0;
+        uint16_t max_x = (uint16_t)(player->x + MONSTER_HOME_ACTIVATION_RANGE);
+        unsigned end_idx = 0;
+        unsigned start_idx = monster_home_catalog_z_range(player->z, min_x, max_x, &end_idx);
+        for (unsigned i = start_idx; i < end_idx; ++i) {
+            const MonsterHomeDefinition* home = monster_home_catalog_at(i);
+            if (!home) continue;
+            int dy = (int)player->y - (int)home->y;
+            if (dy < 0) dy = -dy;
+            if (dy > MONSTER_HOME_ACTIVATION_RANGE) {
+                continue;
+            }
+            MonsterHomeRuntime* runtime = find_monster_home_runtime(world, (uint16_t)i, 1);
+            if (runtime && !runtime->initialized) {
+                runtime->initialized = 1;
+                runtime->home_index = (uint16_t)i;
+                runtime->initial_spawns_pending = home->maximum;
+                runtime->next_spawn_ms = now;
+            }
         }
     }
 
     while (natural_monster_count(world) < MAX_NATURAL_MONSTERS) {
         int slot = free_monster_slot(world);
-        int best_home = -1;
+        int best_rt_slot = -1;
         int best_distance = MONSTER_HOME_ACTIVATION_RANGE + 1;
         if (slot < 0) {
             break;
         }
-        for (uint16_t i = 0; i < world->monster_home_count; ++i) {
-            const MonsterHomeDefinition* home = monster_home_catalog_at(i);
-            MonsterHomeRuntime* runtime = &world->monster_homes[i];
-            if (!home || !runtime->initialized ||
+        for (int r = 0; r < MAX_ACTIVE_MONSTER_HOMES; ++r) {
+            MonsterHomeRuntime* runtime = &world->monster_homes[r];
+            if (!runtime->initialized) {
+                continue;
+            }
+            const MonsterHomeDefinition* home = monster_home_catalog_at(runtime->home_index);
+            if (!home ||
                 runtime->active_monsters >= home->maximum ||
                 (runtime->initial_spawns_pending == 0 &&
                  runtime->next_spawn_ms == 0) ||
@@ -10617,16 +11482,17 @@ static void process_monster_homes(GameWorld* world, uint32_t now)
                 world, home, MONSTER_HOME_ACTIVATION_RANGE);
             if (distance <= MONSTER_HOME_ACTIVATION_RANGE &&
                 distance < best_distance) {
-                best_home = i;
+                best_rt_slot = r;
                 best_distance = distance;
             }
         }
-        if (best_home < 0) {
+        if (best_rt_slot < 0) {
             break;
         }
 
+        MonsterHomeRuntime* runtime = &world->monster_homes[best_rt_slot];
+        uint16_t best_home = runtime->home_index;
         const MonsterHomeDefinition* home = monster_home_catalog_at(best_home);
-        MonsterHomeRuntime* runtime = &world->monster_homes[best_home];
         int initial = runtime->initial_spawns_pending != 0;
         uint16_t x = 0;
         uint16_t y = 0;
@@ -10639,12 +11505,12 @@ static void process_monster_homes(GameWorld* world, uint32_t now)
             } else {
                 runtime->next_spawn_ms = 0;
                 schedule_monster_home_respawn(
-                    world, (uint16_t)best_home, now);
+                    world, best_home, now);
             }
             break;
         }
         initialize_monster_at(world, (uint8_t)slot, type, x, y, home->z,
-                              (uint16_t)best_home, now);
+                              best_home, now);
         ++runtime->active_monsters;
         if (initial) {
             --runtime->initial_spawns_pending;
@@ -10652,14 +11518,14 @@ static void process_monster_homes(GameWorld* world, uint32_t now)
                 ? now : 0;
             if (runtime->initial_spawns_pending == 0) {
                 schedule_monster_home_respawn(
-                    world, (uint16_t)best_home, now);
+                    world, best_home, now);
             }
         } else {
             runtime->next_spawn_ms = 0;
-            schedule_monster_home_respawn(world, (uint16_t)best_home, now);
+            schedule_monster_home_respawn(world, best_home, now);
         }
-        printf("monster home %d spawns %s (%u) at %u,%u,%u\n",
-               best_home, type->name,
+        printf("monster home %u spawns %s (%u) at %u,%u,%u\n",
+               (unsigned)best_home, type->name,
                (unsigned)world->monsters[slot].id,
                (unsigned)x, (unsigned)y, (unsigned)home->z);
     }
@@ -11898,3 +12764,80 @@ void broadcast_server_message(GameWorld* world, uint8_t type, const char* text)
         }
     }
 }
+
+int game_world_admin_update_player(GameWorld* world, const char* name,
+                                   int level, int vocation,
+                                   int64_t bank_balance,
+                                   int x, int y, int z)
+{
+    if (!world || !name || !name[0]) {
+        return 0;
+    }
+    const AccountRecord* acc = account_by_name(name);
+    int player_index = acc ? (int)acc->player_index : -1;
+    GameSession* online = 0;
+    for (int i = 0; i < world->session_count; ++i) {
+        GameSession* s = &world->sessions[i];
+        if (s->active && s->logged_in && !s->dead &&
+            strcasecmp(s->name, name) == 0) {
+            online = s;
+            break;
+        }
+    }
+    if (online) {
+        if (vocation >= 0 && vocation <= 8) {
+            online->vocation = (uint8_t)vocation;
+        }
+        if (level >= 1 && level <= 500) {
+            online->level = (uint16_t)level;
+            uint64_t exp = combat_experience_for_level((uint32_t)level);
+            online->experience = (uint32_t)(exp > 0xFFFFFFFFu ? 0xFFFFFFFFu : exp);
+            online->level_percent = 0;
+            online->max_health = (uint16_t)(100 + (level - 1) * 15);
+            online->health = online->max_health;
+            online->max_mana = (uint16_t)((level > 1) ? (level - 1) * 30 : 0);
+            online->mana = online->max_mana;
+            online->speed = calculate_player_speed(online);
+            broadcast_speed(online);
+            broadcast_health(online);
+        }
+        if (bank_balance >= 0) {
+            online->bank_balance = (uint32_t)bank_balance;
+        }
+        if (x > 0 && y > 0 && z >= 0 && z <= 15) {
+            teleport_player(online, x, y, z);
+        }
+        send_stats(online);
+        save_character_state(online);
+        return 1;
+    }
+    if (player_index >= 0 && player_index < ACCOUNT_COUNT) {
+        initialize_character(world, (uint8_t)player_index);
+        CharacterRuntimeState* st = &world->characters[player_index];
+        if (vocation >= 0 && vocation <= 8) {
+            st->vocation = (uint8_t)vocation;
+        }
+        if (level >= 1 && level <= 500) {
+            st->level = (uint16_t)level;
+            uint64_t exp = combat_experience_for_level((uint32_t)level);
+            st->experience = (uint32_t)(exp > 0xFFFFFFFFu ? 0xFFFFFFFFu : exp);
+            st->level_percent = 0;
+            st->max_health = (uint16_t)(100 + (level - 1) * 15);
+            st->health = st->max_health;
+            st->max_mana = (uint16_t)((level > 1) ? (level - 1) * 30 : 0);
+            st->mana = st->max_mana;
+        }
+        if (bank_balance >= 0) {
+            st->bank_balance = (uint32_t)bank_balance;
+        }
+        if (x > 0 && y > 0 && z >= 0 && z <= 15) {
+            st->x = (uint16_t)x;
+            st->y = (uint16_t)y;
+            st->z = (uint8_t)z;
+        }
+        player_store_save(world, (uint8_t)player_index);
+        return 1;
+    }
+    return 0;
+}
+

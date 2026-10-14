@@ -38,6 +38,8 @@
 #define TYPE_WAND              0x100000u
 #define TYPE_AMMO              0x200000u
 #define TYPE_ARMOR             0x400000u
+#define TYPE_ROTATE            0x800000u
+#define TYPE_WRITE            0x1000000u
 #define PUBLIC_TYPE_FLAGS       0x000FFu
 
 struct PakSectorEntry {
@@ -79,6 +81,7 @@ struct ObjectActionCacheEntry {
     uint32_t age;
     uint16_t change_target;
     uint16_t keydoor_target;
+    uint16_t rotate_target;
     uint16_t expire_target;
     uint16_t item_id;
     uint8_t brightness;
@@ -384,6 +387,12 @@ static int load_object_types(void)
         }
         if (flag_list_has(line, "Armor")) {
             flags |= TYPE_ARMOR;
+        }
+        if (flag_list_has(line, "Rotate")) {
+            flags |= TYPE_ROTATE;
+        }
+        if (flag_list_has(line, "Write") || flag_list_has(line, "WriteOnce")) {
+            flags |= TYPE_WRITE | WORLD_MAP_ITEM_TEXT;
         }
         if (flag_list_has(line, "Weapon") || flag_list_has(line, "Shield") ||
             flag_list_has(line, "Bow") || flag_list_has(line, "Throw") ||
@@ -1392,7 +1401,11 @@ static const ObjectActionCacheEntry* object_action_attributes(uint16_t item_id)
             loaded.keydoor_target = value <= 0xFFFFu ? (uint16_t)value : 0;
             found |= 32;
         }
-        if (found == 63) {
+        if (!(found & 64) && parse_u32_attribute(line, "RotateTarget", &value)) {
+            loaded.rotate_target = value <= 0xFFFFu ? (uint16_t)value : 0;
+            found |= 64;
+        }
+        if (found == 127) {
             break;
         }
     }
@@ -1417,6 +1430,24 @@ uint16_t world_map_keydoor_target(uint16_t item_id)
 {
     const ObjectActionCacheEntry* entry = object_action_attributes(item_id);
     return entry ? entry->keydoor_target : 0;
+}
+
+uint16_t world_map_rotate_target(uint16_t item_id)
+{
+    const ObjectActionCacheEntry* entry = object_action_attributes(item_id);
+    return entry ? entry->rotate_target : 0;
+}
+
+int world_map_item_is_rotatable(uint16_t item_id)
+{
+    return world_map_item_exists(item_id) &&
+           (g_type_flags[item_id] & TYPE_ROTATE) != 0;
+}
+
+int world_map_item_is_writable(uint16_t item_id)
+{
+    return world_map_item_exists(item_id) &&
+           (g_type_flags[item_id] & TYPE_WRITE) != 0;
 }
 
 uint16_t world_map_expire_target(uint16_t item_id)

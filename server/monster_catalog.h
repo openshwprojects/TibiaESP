@@ -14,7 +14,7 @@
 #define MONSTER_CATALOG_MAX_LOOT      64
 #define MONSTER_CATALOG_NAME_CAPACITY 32
 #define MONSTER_CATALOG_ARTICLE_CAPACITY 4
-#define MONSTER_HOME_CATALOG_MAX_HOMES 512
+#define MONSTER_HOME_CATALOG_MAX_HOMES 10240
 
 enum MonsterBloodType {
     MONSTER_BLOOD_NONE,
@@ -175,6 +175,8 @@ int monster_home_catalog_init(const char* map_root);
 int monster_home_catalog_ready(void);
 unsigned monster_home_catalog_count(void);
 const MonsterHomeDefinition* monster_home_catalog_at(unsigned index);
+unsigned monster_home_catalog_z_range(uint8_t z, uint16_t min_x, uint16_t max_x,
+                                      unsigned* out_end_index);
 
 /* A canonical rat used only when the data directory is unavailable. */
 const MonsterDefinition* monster_catalog_fallback(void);
