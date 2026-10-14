@@ -172,9 +172,9 @@ void net_close(net_sock s)
 {
     if (s != NET_INVALID_SOCK) {
 #if defined(_WIN32)
-        shutdown(NET_FD(s), SD_BOTH);
+        shutdown(NET_FD(s), SD_SEND);
 #elif defined(ESP_PLATFORM) || defined(__unix__) || defined(__APPLE__)
-        shutdown(NET_FD(s), SHUT_RDWR);
+        shutdown(NET_FD(s), SHUT_WR);
 #endif
         NET_CLOSE(s);
     }

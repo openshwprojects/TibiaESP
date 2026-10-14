@@ -658,6 +658,19 @@ void http_server_client_readable(HttpServer* srv, int client_idx)
         return;
     }
 
+    /* For POST requests, ensure full body defined by Content-Length has arrived */
+    if (strncmp(client->buffer, "POST", 4) == 0) {
+        const char* cl_header = strstr(client->buffer, "Content-Length:");
+        if (!cl_header) cl_header = strstr(client->buffer, "content-length:");
+        if (cl_header) {
+            int cl = atoi(cl_header + 15);
+            int body_received = (int)(client->used - (uint16_t)(body - client->buffer));
+            if (body_received < cl) {
+                return; /* Wait for complete body */
+            }
+        }
+    }
+
     /* Parse request method and path */
     char method[16];
     char path[128];

@@ -227,7 +227,7 @@ struct GameSession {
     uint8_t  dir;                   /* 0 north, 1 east, 2 south, 3 west */
     uint8_t  known_players;         /* player descriptions known by identity */
     uint32_t known_monsters[MAX_MONSTERS]; /* id last described for each slot */
-    uint32_t known_npcs;            /* stable source NPC identities by slot */
+    uint64_t known_npcs;            /* stable source NPC identities by slot */
     uint16_t looktype;
     uint8_t  look_head;
     uint8_t  look_body;
@@ -353,6 +353,7 @@ struct GameWorld {
     uint32_t next_monster_id;
     uint32_t rng_state;
     uint32_t next_item_decay_ms;    /* earliest movable-item deadline */
+    uint32_t next_raid_ms;          /* next scheduled world raid trigger */
 };
 
 /* Returns zero when the required original human race metadata is unavailable
@@ -389,5 +390,6 @@ int  player_has_magic_shield(const GameSession* s);
 int  player_is_paralyzed(const GameSession* s);
 int  player_is_drunk(const GameSession* s);
 void broadcast_server_message(GameWorld* world, uint8_t type, const char* text);
+int  trigger_world_raid(GameWorld* world, const char* name, uint32_t now);
 
 #endif /* TIBIAESP_GAME_SESSION_H */

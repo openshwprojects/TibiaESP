@@ -44,6 +44,8 @@ struct NpcRuleAction {
     uint16_t teleport_y;
     uint8_t  teleport_z;
     uint8_t  effect_opp;
+    uint16_t quest_id;
+    uint8_t  quest_value;
 };
 
 static NpcDefinition g_definitions[NPC_CATALOG_MAX_NPCS];
@@ -411,8 +413,20 @@ static int add_definition(const char* file_name)
     if (!read_definition_header(file_name, &definition, &in_rookgaard)) {
         return 0;
     }
-    int is_captain = ascii_starts_with(definition.name, "Captain ");
-    if (!in_rookgaard && !is_captain) {
+    int is_transport = ascii_starts_with(definition.name, "Captain ") ||
+                       ascii_equal(definition.name, "Petros") ||
+                       ascii_equal(definition.name, "Brodrosch") ||
+                       ascii_equal(definition.name, "Chemar") ||
+                       ascii_equal(definition.name, "Pemaret") ||
+                       ascii_equal(definition.name, "Pino") ||
+                       ascii_equal(definition.name, "Uzon");
+    int is_blessing = ascii_equal(definition.name, "Norf") ||
+                      ascii_equal(definition.name, "Humphrey") ||
+                      ascii_equal(definition.name, "Edala") ||
+                      ascii_equal(definition.name, "Eremo") ||
+                      ascii_equal(definition.name, "Kawill") ||
+                      ascii_equal(definition.name, "Pydar");
+    if (!in_rookgaard && !is_transport && !is_blessing) {
         return 1;
     }
     if (g_count >= NPC_CATALOG_MAX_NPCS) {
@@ -783,6 +797,14 @@ static int match_rule(char* lhs, uint8_t situation,
             if (end == clean + 5 || (uint8_t)d != context->data) return 0;
         } else if (ascii_equal(clean, "CountMoney>=Price")) {
             if (context->player_money < context->trade_price) return 0;
+        } else if (ascii_equal(clean, "CountMoney<Price")) {
+            if (context->player_money >= context->trade_price) return 0;
+        } else if (ascii_equal(clean, "CountMoney<=Price")) {
+            if (context->player_money > context->trade_price) return 0;
+        } else if (ascii_equal(clean, "CountMoney>Price")) {
+            if (context->player_money <= context->trade_price) return 0;
+        } else if (ascii_equal(clean, "CountMoney=Price")) {
+            if (context->player_money != context->trade_price) return 0;
         } else if (ascii_equal(clean, "Count(Type)>=Amount")) {
             if (context->item_count < context->trade_amount) return 0;
         } else if (ascii_starts_with(clean, "Count(") && strchr(clean, ')')) {
@@ -805,6 +827,32 @@ static int match_rule(char* lhs, uint8_t situation,
             if (op == 1 && actual < req) return 0;
             if (op == 2 && actual <= req) return 0;
             if (op == 3 && actual != req) return 0;
+        } else if (ascii_starts_with(clean, "QuestValue(") && strchr(clean, ')')) {
+            const char* close = strchr(clean, ')');
+            char* end = 0;
+            unsigned long qid = strtoul(clean + 11, &end, 10);
+            if (end != close) return 0;
+            const char* op_ptr = close + 1;
+            while (*op_ptr == ' ') ++op_ptr;
+            int op = 0;
+            if (*op_ptr == '>' && op_ptr[1] == '=') { op = 1; op_ptr += 2; }
+            else if (*op_ptr == '>') { op = 2; ++op_ptr; }
+            else if (*op_ptr == '<' && op_ptr[1] == '=') { op = 3; op_ptr += 2; }
+            else if (*op_ptr == '<') { op = 4; ++op_ptr; }
+            else if (*op_ptr == '=') { op = 5; ++op_ptr; }
+            else return 0;
+            while (*op_ptr == ' ') ++op_ptr;
+            unsigned long req = strtoul(op_ptr, &end, 10);
+            if (end == op_ptr) return 0;
+            uint32_t actual = 0;
+            if (context->get_quest_callback) {
+                actual = context->get_quest_callback(context->user_data, (uint16_t)qid);
+            }
+            if (op == 1 && actual < req) return 0;
+            if (op == 2 && actual <= req) return 0;
+            if (op == 3 && actual > req) return 0;
+            if (op == 4 && actual >= req) return 0;
+            if (op == 5 && actual != req) return 0;
         } else if (ascii_starts_with(clean, "Amount>")) {
             char* end = 0;
             unsigned long thresh = strtoul(clean + 7, &end, 10);
@@ -981,6 +1029,13 @@ static int parse_rule_action(const char* rhs,
         } else if (ascii_starts_with(token, "EffectOpp(")) {
             action->action_flags |= NPC_ACTION_EFFECT_OPP;
             action->effect_opp = (uint8_t)strtoul(token + 10, 0, 10);
+        } else if (ascii_starts_with(token, "SetQuestValue(")) {
+            action->action_flags |= NPC_ACTION_SET_QUEST;
+            unsigned int qid = 0, qval = 0;
+            if (sscanf(token + 14, "%u,%u", &qid, &qval) >= 2) {
+                action->quest_id = (uint16_t)qid;
+                action->quest_value = (uint8_t)qval;
+            }
         }
     }
     return 1;
@@ -1148,6 +1203,8 @@ int npc_catalog_reply(const NpcDefinition* definition,
         result->teleport_y = best.teleport_y;
         result->teleport_z = best.teleport_z;
         result->effect_opp = best.effect_opp;
+        result->quest_id = best.quest_id;
+        result->quest_value = best.quest_value;
     }
     return 1;
 }

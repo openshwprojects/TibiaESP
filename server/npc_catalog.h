@@ -13,7 +13,7 @@
 
 #include "config.h"
 
-#define NPC_CATALOG_MAX_NPCS       32
+#define NPC_CATALOG_MAX_NPCS       64
 #define NPC_CATALOG_NAME_CAPACITY  32
 #define NPC_CATALOG_FILE_CAPACITY  64
 
@@ -67,7 +67,8 @@ enum NpcActionKind {
     NPC_ACTION_PROFESSION   = 1 << 4,
     NPC_ACTION_START_POS    = 1 << 5,
     NPC_ACTION_TELEPORT     = 1 << 6,
-    NPC_ACTION_EFFECT_OPP   = 1 << 7
+    NPC_ACTION_EFFECT_OPP   = 1 << 7,
+    NPC_ACTION_SET_QUEST    = 1 << 8
 };
 
 struct NpcReplyResult {
@@ -92,6 +93,8 @@ struct NpcReplyResult {
     uint16_t teleport_y;
     uint8_t  teleport_z;
     uint8_t  effect_opp;
+    uint16_t quest_id;
+    uint8_t  quest_value;
 };
 
 struct NpcReplyContext {
@@ -108,13 +111,15 @@ struct NpcReplyContext {
     uint32_t player_money;
     uint32_t item_count;
     uint32_t (*count_item_callback)(void* user_data, uint16_t item_type);
+    uint32_t (*get_quest_callback)(void* user_data, uint16_t quest_id);
+    uint8_t blessings;
     void* user_data;
 
     NpcReplyContext()
         : player_name(0), level(0), sex(0), premium(0), pz_block(0),
           topic(0), data(0), trade_type(0), trade_amount(0), trade_price(0),
           player_money(0), item_count(0),
-          count_item_callback(0), user_data(0)
+          count_item_callback(0), get_quest_callback(0), blessings(0), user_data(0)
     {
     }
 };

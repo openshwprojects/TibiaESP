@@ -320,6 +320,16 @@ static int tile_is_walkable(const GameWorld* world, int x, int y, int z)
             return 0;
         }
     }
+    if (world) {
+        for (int i = 0; i < world->floor_count; ++i) {
+            const FloorItem* fi = &world->floor_items[i];
+            if (fi->x == x && fi->y == y && fi->z == z) {
+                if (world_map_item_type_flags(fi->item.type) & WORLD_MAP_ITEM_BLOCKS) {
+                    return 0;
+                }
+            }
+        }
+    }
     return 1;
 }
 
@@ -569,7 +579,7 @@ static void add_npc(NetMsgWriter* w, GameSession* viewer,
                     const Npc* npc, uint8_t npc_slot)
 {
     const NpcDefinition* type = npc->definition;
-    uint32_t mask = 1u << npc_slot;
+    uint64_t mask = static_cast<uint64_t>(1) << npc_slot;
     if (viewer->known_npcs & mask) {
         nmw_u16(w, CREATURE_KNOWN);
         nmw_u32(w, npc->id);
@@ -2338,8 +2348,7 @@ static void broadcast_npc_speech(GameWorld* world, const Npc* npc,
     uint32_t statement_id = ++g_statement_id;
     for (int i = 0; i < world->session_count; ++i) {
         GameSession* viewer = &world->sessions[i];
-        if (!viewer->active || !position_visible(viewer, npc->x, npc->y,
-                                                  npc->z)) {
+        if (!viewer->active || !position_visible(viewer, npc->x, npc->y, npc->z)) {
             continue;
         }
         NetMsgWriter w;
@@ -2477,6 +2486,23 @@ static uint32_t npc_count_item_cb(void* user_data, uint16_t item_type)
     return inventory_count_item(&s->inventory, item_type);
 }
 
+static uint32_t npc_get_quest_cb(void* user_data, uint16_t quest_id)
+{
+    const GameSession* s = (const GameSession*)user_data;
+    if (!s) return 0;
+    if (quest_id == 101) return (s->blessings & BLESSING_WISDOM_OF_SOLITUDE) ? 1 : 0;
+    if (quest_id == 102) return (s->blessings & BLESSING_SPARK_OF_PHOENIX) ? 1 : 0;
+    if (quest_id == 103) return (s->blessings & BLESSING_FIRE_OF_SUNS) ? 1 : 0;
+    if (quest_id == 104) return (s->blessings & BLESSING_SPIRITUAL_SHIELD) ? 1 : 0;
+    if (quest_id == 105) return (s->blessings & BLESSING_EMBRACE_OF_TIBIA) ? 1 : 0;
+    if (quest_id < 256) {
+        uint8_t byte_idx = (uint8_t)(quest_id / 8);
+        uint8_t bit_mask = (uint8_t)(1 << (quest_id % 8));
+        return (s->quests_completed[byte_idx] & bit_mask) ? 1 : 0;
+    }
+    return 0;
+}
+
 static void handle_npc_speech(GameSession* speaker, const char* text,
                               uint32_t now)
 {
@@ -2527,6 +2553,8 @@ static void handle_npc_speech(GameSession* speaker, const char* text,
         context.player_money = inventory_count_money(&speaker->inventory);
         context.item_count = npc->trade_type ? inventory_count_item(&speaker->inventory, npc->trade_type) : 0;
         context.count_item_callback = npc_count_item_cb;
+        context.get_quest_callback = npc_get_quest_cb;
+        context.blessings = speaker->blessings;
         context.user_data = speaker;
 
         char response[256];
@@ -2617,6 +2645,42 @@ static void handle_npc_speech(GameSession* speaker, const char* text,
                     if (result.action_flags & NPC_ACTION_EFFECT_OPP) {
                         broadcast_magic_effect(speaker, speaker->x, speaker->y, speaker->z,
                                                result.effect_opp ? result.effect_opp : EFFECT_TELEPORT);
+                    }
+                }
+                if (result.action_flags & NPC_ACTION_SET_QUEST) {
+                    uint16_t qid = result.quest_id;
+                    uint8_t qval = result.quest_value;
+                    if (qid < 256) {
+                        uint8_t byte_idx = (uint8_t)(qid / 8);
+                        uint8_t bit_mask = (uint8_t)(1 << (qid % 8));
+                        if (qval > 0) {
+                            speaker->quests_completed[byte_idx] |= bit_mask;
+                            if (speaker->player_index < ACCOUNT_COUNT &&
+                                speaker->world->characters[speaker->player_index].initialized) {
+                                speaker->world->characters[speaker->player_index].quests_completed[byte_idx] |= bit_mask;
+                            }
+                        } else {
+                            speaker->quests_completed[byte_idx] &= ~bit_mask;
+                            if (speaker->player_index < ACCOUNT_COUNT &&
+                                speaker->world->characters[speaker->player_index].initialized) {
+                                speaker->world->characters[speaker->player_index].quests_completed[byte_idx] &= ~bit_mask;
+                            }
+                        }
+                    }
+                    if (qid == 101 && qval > 0) {
+                        speaker->blessings |= BLESSING_WISDOM_OF_SOLITUDE;
+                    } else if (qid == 102 && qval > 0) {
+                        speaker->blessings |= BLESSING_SPARK_OF_PHOENIX;
+                    } else if (qid == 103 && qval > 0) {
+                        speaker->blessings |= BLESSING_FIRE_OF_SUNS;
+                    } else if (qid == 104 && qval > 0) {
+                        speaker->blessings |= BLESSING_SPIRITUAL_SHIELD;
+                    } else if (qid == 105 && qval > 0) {
+                        speaker->blessings |= BLESSING_EMBRACE_OF_TIBIA;
+                    }
+                    if (speaker->player_index < ACCOUNT_COUNT &&
+                        speaker->world->characters[speaker->player_index].initialized) {
+                        speaker->world->characters[speaker->player_index].blessings = speaker->blessings;
                     }
                 }
                 if (inventory_mutated) {
@@ -3436,7 +3500,8 @@ static InventoryItem* find_inventory_item_to_label(InventoryState* state)
     for (uint8_t slot = INVENTORY_FIRST_SLOT; slot <= INVENTORY_LAST_SLOT; ++slot) {
         InventoryItem* item = &state->slots[slot];
         if (item->type == ITEM_LABEL || item->type == ITEM_LETTER_UNSTAMPED ||
-            item->type == ITEM_LETTER_STAMPED) {
+            item->type == ITEM_LETTER_STAMPED || item->type == ITEM_PARCEL_STAMPED ||
+            item->type == ITEM_PARCEL_UNSTAMPED) {
             return item;
         }
     }
@@ -3448,16 +3513,12 @@ static InventoryItem* find_inventory_item_to_label(InventoryState* state)
             for (uint8_t i = 0; i < c->size; ++i) {
                 if (c->items[i].type == ITEM_LABEL ||
                     c->items[i].type == ITEM_LETTER_UNSTAMPED ||
-                    c->items[i].type == ITEM_LETTER_STAMPED) {
+                    c->items[i].type == ITEM_LETTER_STAMPED ||
+                    c->items[i].type == ITEM_PARCEL_STAMPED ||
+                    c->items[i].type == ITEM_PARCEL_UNSTAMPED) {
                     return &c->items[i];
                 }
             }
-        }
-    }
-    for (uint8_t slot = INVENTORY_FIRST_SLOT; slot <= INVENTORY_LAST_SLOT; ++slot) {
-        InventoryItem* item = &state->slots[slot];
-        if (item->type == ITEM_PARCEL_STAMPED || item->type == ITEM_PARCEL_UNSTAMPED) {
-            return item;
         }
     }
     return NULL;
@@ -3715,6 +3776,17 @@ static int handle_house_command(GameSession* s, const char* text)
     return 0;
 }
 
+static uint8_t count_blessings(uint8_t blessings)
+{
+    uint8_t count = 0;
+    if (blessings & BLESSING_SPIRITUAL_SHIELD) count++;
+    if (blessings & BLESSING_EMBRACE_OF_TIBIA) count++;
+    if (blessings & BLESSING_FIRE_OF_SUNS) count++;
+    if (blessings & BLESSING_WISDOM_OF_SOLITUDE) count++;
+    if (blessings & BLESSING_SPARK_OF_PHOENIX) count++;
+    return count;
+}
+
 static int handle_slash_command(GameSession* s, const char* text)
 {
     char extra;
@@ -3752,6 +3824,14 @@ static int handle_slash_command(GameSession* s, const char* text)
         send_text(s, MESSAGE_EVENT_DEFAULT, "A mailbox has been placed.");
         return 1;
     }
+    if (strcmp(text, "/clearfight") == 0 || strcmp(text, "/unskull") == 0) {
+        s->skull = SKULL_NONE;
+        s->infight_deadline_ms = 0;
+        send_icons(s);
+        broadcast_creature_skull(s);
+        send_text(s, MESSAGE_EVENT_DEFAULT, "Combat status and skulls cleared.");
+        return 1;
+    }
     if (strcmp(text, "/bless") == 0) {
         s->blessings = BLESSING_ALL;
         if (s->player_index < ACCOUNT_COUNT &&
@@ -3760,6 +3840,47 @@ static int handle_slash_command(GameSession* s, const char* text)
         }
         broadcast_magic_effect(s, s->x, s->y, s->z, EFFECT_YELLOW_RINGS);
         send_text(s, MESSAGE_EVENT_DEFAULT, "You have been blessed with all 5 sacred blessings.");
+        return 1;
+    }
+    if (strcmp(text, "/unbless") == 0) {
+        s->blessings = BLESSING_NONE;
+        if (s->player_index < ACCOUNT_COUNT &&
+            s->world->characters[s->player_index].initialized) {
+            s->world->characters[s->player_index].blessings = BLESSING_NONE;
+        }
+        send_text(s, MESSAGE_EVENT_DEFAULT, "All blessings removed.");
+        return 1;
+    }
+    if (strcmp(text, "/bless check") == 0 || strcmp(text, "/bless info") == 0 || strcmp(text, "/blessings") == 0) {
+        char buf[160];
+        uint8_t count = count_blessings(s->blessings);
+        snprintf(buf, sizeof(buf), "Blessings: %u/5 [Shield:%c, Embrace:%c, Suns:%c, Solitude:%c, Phoenix:%c]",
+                 (unsigned)count,
+                 (s->blessings & BLESSING_SPIRITUAL_SHIELD) ? 'Y' : 'N',
+                 (s->blessings & BLESSING_EMBRACE_OF_TIBIA) ? 'Y' : 'N',
+                 (s->blessings & BLESSING_FIRE_OF_SUNS) ? 'Y' : 'N',
+                 (s->blessings & BLESSING_WISDOM_OF_SOLITUDE) ? 'Y' : 'N',
+                 (s->blessings & BLESSING_SPARK_OF_PHOENIX) ? 'Y' : 'N');
+        buf[sizeof(buf) - 1] = 0;
+        send_text(s, MESSAGE_EVENT_DEFAULT, buf);
+        return 1;
+    }
+    if (strncmp(text, "/raid", 5) == 0 &&
+        (text[5] == 0 || text[5] == ' ' || text[5] == '\t')) {
+        const char* rname = text + 5;
+        while (*rname == ' ' || *rname == '\t') rname++;
+        if (!*rname || strcmp(rname, "list") == 0 || strcmp(rname, "help") == 0) {
+            send_text(s, MESSAGE_EVENT_DEFAULT, "Available raids: rats, orcs, undead, demodras, orshabaal (or 'random')");
+            return 1;
+        }
+        if (trigger_world_raid(s->world, rname, net_now_ms())) {
+            char buf[64];
+            snprintf(buf, sizeof(buf), "Raid '%s' triggered successfully!", rname);
+            buf[sizeof(buf) - 1] = 0;
+            send_text(s, MESSAGE_EVENT_DEFAULT, buf);
+        } else {
+            send_text(s, MESSAGE_FAILURE, "Failed to trigger raid (unknown raid name or no room).");
+        }
         return 1;
     }
     if (strncmp(text, "/label", 6) == 0 &&
@@ -4230,8 +4351,9 @@ static int handle_slash_command(GameSession* s, const char* text)
             for (char* p = name_buf; *p; ++p) {
                 if (*p >= 'A' && *p <= 'Z') *p = (char)(*p - 'A' + 'a');
             }
-            if (strcmp(name_buf, "gold") == 0 || strcmp(name_buf, "crystal") == 0) item_id = 3031;
+            if (strcmp(name_buf, "gold") == 0) item_id = 3031;
             else if (strcmp(name_buf, "platinum") == 0) item_id = 3035;
+            else if (strcmp(name_buf, "crystal") == 0) item_id = 3043;
             else if (strcmp(name_buf, "rope") == 0) item_id = 3003;
             else if (strcmp(name_buf, "shovel") == 0) item_id = 3457;
             else if (strcmp(name_buf, "pick") == 0) item_id = 3456;
@@ -4272,9 +4394,17 @@ static int handle_slash_command(GameSession* s, const char* text)
             else if (strcmp(name_buf, "sd") == 0) item_id = 3155;
             else if (strcmp(name_buf, "gfb") == 0) item_id = 3191;
             else if (strcmp(name_buf, "explo") == 0 || strcmp(name_buf, "explosion") == 0) item_id = 3200;
-            else if (strcmp(name_buf, "destroyfield") == 0) item_id = 3148;
+            else if (strcmp(name_buf, "destroyfield") == 0 || strcmp(name_buf, "df") == 0) item_id = 3148;
             else if (strcmp(name_buf, "lmm") == 0) item_id = 3174;
-            else if (strcmp(name_buf, "fireball") == 0) item_id = 3192;
+            else if (strcmp(name_buf, "fireball") == 0) item_id = 3189;
+            else if (strcmp(name_buf, "mwall") == 0 || strcmp(name_buf, "magicwall") == 0) item_id = 3180;
+            else if (strcmp(name_buf, "wild") == 0 || strcmp(name_buf, "wildgrowth") == 0) item_id = 3156;
+            else if (strcmp(name_buf, "firebomb") == 0) item_id = 3192;
+            else if (strcmp(name_buf, "poisonbomb") == 0) item_id = 3173;
+            else if (strcmp(name_buf, "energybomb") == 0) item_id = 3149;
+            else if (strcmp(name_buf, "firefield") == 0) item_id = 3188;
+            else if (strcmp(name_buf, "poisonfield") == 0) item_id = 3172;
+            else if (strcmp(name_buf, "energyfield") == 0) item_id = 3164;
             else if (strcmp(name_buf, "parcel") == 0) item_id = ITEM_PARCEL_STAMPED;
             else if (strcmp(name_buf, "label") == 0) item_id = ITEM_LABEL;
             else if (strcmp(name_buf, "letter") == 0) item_id = ITEM_LETTER_STAMPED;
@@ -4405,6 +4535,77 @@ static int handle_debug_command(GameSession* s, const char* text)
 
 static int handle_spell(GameSession* s, const char* text, uint32_t now)
 {
+    /* Summon Creature: utevo res "creature" or utevo res creature */
+    if (strncasecmp(text, "utevo res", 9) == 0 &&
+        (text[9] == ' ' || text[9] == '\t' || text[9] == '"')) {
+        const char* p = text + 9;
+        while (*p == ' ' || *p == '\t') ++p;
+        char mname[64];
+        mname[0] = 0;
+        if (*p == '"') {
+            ++p;
+            size_t len = 0;
+            while (*p && *p != '"' && len + 1 < sizeof(mname)) {
+                mname[len++] = *p++;
+            }
+            mname[len] = 0;
+        } else {
+            size_t len = 0;
+            while (*p && *p != ' ' && *p != '\t' && len + 1 < sizeof(mname)) {
+                mname[len++] = *p++;
+            }
+            mname[len] = 0;
+        }
+        if (mname[0] == 0) {
+            return 0;
+        }
+        if ((int32_t)(now - s->next_spell_ms) < 0) {
+            send_text(s, MESSAGE_EVENT_DEFAULT, "You are exhausted.");
+            broadcast_magic_effect(s, s->x, s->y, s->z, EFFECT_PUFF);
+            return 1;
+        }
+        const MonsterDefinition* mdef = monster_catalog_find_name(mname);
+        if (!mdef && (strcasecmp(mname, "rat") == 0)) {
+            mdef = monster_catalog_fallback();
+        }
+        if (!mdef || mdef->summon_cost == 0) {
+            send_text(s, MESSAGE_EVENT_DEFAULT, "You cannot summon this creature.");
+            broadcast_magic_effect(s, s->x, s->y, s->z, EFFECT_PUFF);
+            return 1;
+        }
+        if (s->mana < mdef->summon_cost) {
+            send_text(s, MESSAGE_EVENT_DEFAULT, "You do not have enough mana.");
+            broadcast_magic_effect(s, s->x, s->y, s->z, EFFECT_PUFF);
+            return 1;
+        }
+        uint8_t master_summons = 0;
+        for (int i = 0; i < MAX_MONSTERS; ++i) {
+            if (s->world->monsters[i].active && s->world->monsters[i].master_slot == s->slot) {
+                master_summons++;
+            }
+        }
+        if (master_summons >= 2) {
+            send_text(s, MESSAGE_EVENT_DEFAULT, "You cannot summon more creatures.");
+            broadcast_magic_effect(s, s->x, s->y, s->z, EFFECT_PUFF);
+            return 1;
+        }
+        uint8_t spawned = 0;
+        if (!spawn_monsters_ext(s, mdef, 1, &spawned, now, s->slot)) {
+            send_text(s, MESSAGE_EVENT_DEFAULT, "There is not enough room.");
+            broadcast_magic_effect(s, s->x, s->y, s->z, EFFECT_PUFF);
+            return 1;
+        }
+        s->mana = (uint16_t)(s->mana - mdef->summon_cost);
+        s->next_spell_ms = now + SPELL_EXHAUSTION_MS;
+        send_spatial_speech(s, TALKTYPE_SAY, text);
+        broadcast_magic_effect(s, s->x, s->y, s->z, EFFECT_MAGIC_ENERGY);
+        send_stats(s);
+        send_icons(s);
+        printf("[%s] %s casts %s (%u mana)\n", s->peer_ip, s->name,
+               text, (unsigned)mdef->summon_cost);
+        return 1;
+    }
+
     const SpellDefinition* spell = spell_find(text);
     if (!spell) {
         return 0;
@@ -6693,6 +6894,105 @@ static void apply_combat_damage_at(GameSession* attacker, int x, int y, int z,
     }
 }
 
+static int is_rune_item(uint16_t id)
+{
+    return (id >= 3148 && id <= 3203);
+}
+
+static int create_ground_field(GameSession* caster, uint16_t x, uint16_t y, uint8_t z, uint16_t field_id, uint32_t now)
+{
+    if (!caster || !caster->world) return 0;
+    GameWorld* world = caster->world;
+    if (tile_is_protection_zone(world, x, y, z)) {
+        return 0;
+    }
+    WorldMapTile tile;
+    if (!get_tile(world, x, y, z, &tile)) {
+        return 0;
+    }
+    for (int i = 0; i < tile.count; ++i) {
+        if (tile.items[i].flags & WORLD_MAP_ITEM_BLOCKS) {
+            return 0;
+        }
+    }
+    /* Magic wall (2128) and wild growth (2130) cannot be placed on top of creatures */
+    if (field_id == 2128 || field_id == 2129 || field_id == 2130) {
+        if (tile_has_creature_at(world, x, y, z)) {
+            return 0;
+        }
+    }
+    /* Replace any existing field on this tile */
+    for (int i = 0; i < world->floor_count; ++i) {
+        FloorItem* fi = &world->floor_items[i];
+        if (fi->x == x && fi->y == y && fi->z == z) {
+            uint16_t tid = fi->item.type;
+            if ((tid >= 2118 && tid <= 2130) || (tid >= 1487 && tid <= 1510)) {
+                floor_remove_world(world, i);
+                break;
+            }
+        }
+    }
+    InventoryItem field_item;
+    if (!inventory_make_item(field_id, 0, &field_item)) {
+        return 0;
+    }
+    inventory_start_decay(&field_item, now);
+    if (!floor_add(world, x, y, z, field_item)) {
+        return 0;
+    }
+    consider_item_decay(field_item.expires_at_ms, &world->next_item_decay_ms);
+    broadcast_tile_refresh(world, x, y, z, 0);
+
+    /* If placed on a creature, apply combat damage/conditions */
+    if (field_id == 2118) { /* fire field */
+        apply_combat_damage_at(caster, x, y, z, 20, now);
+        GameSession* p = find_player_at(world, x, y, z);
+        if (p) {
+            p->burn_ticks = 5;
+            p->burn_damage = 10;
+            p->next_burn_ms = now + 3000;
+        }
+        int mslot = -1;
+        Monster* m = find_monster_at(world, x, y, z, &mslot);
+        if (m) {
+            m->burn_ticks = 5;
+            m->burn_damage = 10;
+            m->next_burn_ms = now + 3000;
+        }
+    } else if (field_id == 2121) { /* poison field */
+        apply_combat_damage_at(caster, x, y, z, 20, now);
+        GameSession* p = find_player_at(world, x, y, z);
+        if (p) {
+            p->poison_ticks = 8;
+            p->poison_damage = 5;
+            p->next_poison_ms = now + 4000;
+        }
+        int mslot = -1;
+        Monster* m = find_monster_at(world, x, y, z, &mslot);
+        if (m) {
+            m->poison_ticks = 8;
+            m->poison_damage = 5;
+            m->next_poison_ms = now + 4000;
+        }
+    } else if (field_id == 2122) { /* energy field */
+        apply_combat_damage_at(caster, x, y, z, 30, now);
+        GameSession* p = find_player_at(world, x, y, z);
+        if (p) {
+            p->energy_ticks = 4;
+            p->energy_damage = 25;
+            p->next_energy_ms = now + 2500;
+        }
+        int mslot = -1;
+        Monster* m = find_monster_at(world, x, y, z, &mslot);
+        if (m) {
+            m->energy_ticks = 4;
+            m->energy_damage = 25;
+            m->next_energy_ms = now + 2500;
+        }
+    }
+    return 1;
+}
+
 static void handle_use_item_ex(GameSession* s, NetMsgReader* r, uint32_t now)
 {
     uint16_t from_x = nmr_u16(r);
@@ -6715,10 +7015,7 @@ static void handle_use_item_ex(GameSession* s, NetMsgReader* r, uint32_t now)
     int max_dist = 1;
     if (source_id == 3483) {
         max_dist = 4;
-    } else if (source_id == 3160 || source_id == 3198 || source_id == 3155 ||
-               source_id == 3191 || source_id == 3200 || source_id == 3148 ||
-               source_id == 3174 || source_id == 3192 || source_id == 3165 ||
-               source_id == 3152 || source_id == 3153) {
+    } else if (is_rune_item(source_id)) {
         max_dist = 7;
     }
     int tdx = to_x > s->x ? to_x - s->x : s->x - to_x;
@@ -6745,11 +7042,8 @@ static void handle_use_item_ex(GameSession* s, NetMsgReader* r, uint32_t now)
         return;
     }
 
-    /* Rune Casting: UH (3160), HMM (3198), SD (3155), GFB (3191), Explosion (3200), Destroy Field (3148), LMM (3174), Fireball (3192), Paralyze (3165), IH (3152), Antidote (3153) */
-    if (source_id == 3160 || source_id == 3198 || source_id == 3155 ||
-        source_id == 3191 || source_id == 3200 || source_id == 3148 ||
-        source_id == 3174 || source_id == 3192 || source_id == 3165 ||
-        source_id == 3152 || source_id == 3153) {
+    /* Rune Casting */
+    if (is_rune_item(source_id)) {
 
         if ((int32_t)(now - s->next_spell_ms) < 0) {
             send_text(s, MESSAGE_EVENT_DEFAULT, "You are exhausted.");
@@ -6804,8 +7098,8 @@ static void handle_use_item_ex(GameSession* s, NetMsgReader* r, uint32_t now)
             uint32_t dmg = 200 + (rand() % 150) + s->level * 2;
             apply_combat_damage_at(s, to_x, to_y, to_z, dmg, now);
         }
-        /* 4. Great Fireball (GFB - 3191) / Fireball (3192) */
-        else if (source_id == 3191 || source_id == 3192) {
+        /* 4. Great Fireball (GFB - 3191) / Fireball (3189) */
+        else if (source_id == 3191 || source_id == 3189) {
             broadcast_distance_shoot(s, s->x, s->y, s->z, to_x, to_y, to_z, MISSILE_FIRE);
             broadcast_magic_effect(s, to_x, to_y, to_z, EFFECT_FIRE_AREA);
             int radius = (source_id == 3191) ? 1 : 0;
@@ -6835,7 +7129,7 @@ static void handle_use_item_ex(GameSession* s, NetMsgReader* r, uint32_t now)
             if (get_tile(s->world, to_x, to_y, to_z, &tile)) {
                 for (int i = 0; i < tile.count; ++i) {
                     uint16_t tid = tile.items[i].id;
-                    if ((tid >= 1487 && tid <= 1510) || (tid >= 2118 && tid <= 2127) || tid == 1497) {
+                    if ((tid >= 1487 && tid <= 1510) || (tid >= 2118 && tid <= 2135) || tid == 1497) {
                         transform_world_item(s->world, to_x, to_y, to_z, (uint8_t)i, tid, 0, now);
                         removed = 1;
                         break;
@@ -6846,7 +7140,7 @@ static void handle_use_item_ex(GameSession* s, NetMsgReader* r, uint32_t now)
                 for (int fi = 0; fi < s->world->floor_count; ++fi) {
                     if (floor_item_at(&s->world->floor_items[fi], to_x, to_y, to_z)) {
                         uint16_t tid = s->world->floor_items[fi].item.type;
-                        if ((tid >= 1487 && tid <= 1510) || (tid >= 2118 && tid <= 2127) || tid == 1497) {
+                        if ((tid >= 1487 && tid <= 1510) || (tid >= 2118 && tid <= 2135) || tid == 1497) {
                             floor_remove(s, fi);
                             removed = 1;
                             break;
@@ -6942,6 +7236,84 @@ static void handle_use_item_ex(GameSession* s, NetMsgReader* r, uint32_t now)
             }
             send_icons(target_player);
             broadcast_magic_effect(s, target_player->x, target_player->y, target_player->z, 12);
+        }
+        /* 10. Fire Field (3188) */
+        else if (source_id == 3188) {
+            broadcast_distance_shoot(s, s->x, s->y, s->z, to_x, to_y, to_z, MISSILE_FIRE);
+            broadcast_magic_effect(s, to_x, to_y, to_z, EFFECT_FIRE_AREA);
+            if (!create_ground_field(s, to_x, to_y, to_z, 2118, now)) {
+                send_text(s, MESSAGE_EVENT_DEFAULT, "Sorry, not possible.");
+                return;
+            }
+        }
+        /* 11. Poison Field (3172) */
+        else if (source_id == 3172) {
+            broadcast_distance_shoot(s, s->x, s->y, s->z, to_x, to_y, to_z, 10);
+            broadcast_magic_effect(s, to_x, to_y, to_z, 14);
+            if (!create_ground_field(s, to_x, to_y, to_z, 2121, now)) {
+                send_text(s, MESSAGE_EVENT_DEFAULT, "Sorry, not possible.");
+                return;
+            }
+        }
+        /* 12. Energy Field (3164) */
+        else if (source_id == 3164) {
+            broadcast_distance_shoot(s, s->x, s->y, s->z, to_x, to_y, to_z, MISSILE_ENERGY);
+            broadcast_magic_effect(s, to_x, to_y, to_z, 11);
+            if (!create_ground_field(s, to_x, to_y, to_z, 2122, now)) {
+                send_text(s, MESSAGE_EVENT_DEFAULT, "Sorry, not possible.");
+                return;
+            }
+        }
+        /* 13. Fire Bomb (3192) */
+        else if (source_id == 3192) {
+            broadcast_distance_shoot(s, s->x, s->y, s->z, to_x, to_y, to_z, MISSILE_FIRE);
+            broadcast_magic_effect(s, to_x, to_y, to_z, EFFECT_FIRE_AREA);
+            for (int dy = -1; dy <= 1; ++dy) {
+                for (int dx = -1; dx <= 1; ++dx) {
+                    create_ground_field(s, to_x + dx, to_y + dy, to_z, 2118, now);
+                }
+            }
+        }
+        /* 14. Poison Bomb (3173) */
+        else if (source_id == 3173) {
+            broadcast_distance_shoot(s, s->x, s->y, s->z, to_x, to_y, to_z, 10);
+            broadcast_magic_effect(s, to_x, to_y, to_z, 14);
+            for (int dy = -1; dy <= 1; ++dy) {
+                for (int dx = -1; dx <= 1; ++dx) {
+                    create_ground_field(s, to_x + dx, to_y + dy, to_z, 2121, now);
+                }
+            }
+        }
+        /* 15. Energy Bomb (3149) */
+        else if (source_id == 3149) {
+            broadcast_distance_shoot(s, s->x, s->y, s->z, to_x, to_y, to_z, MISSILE_ENERGY);
+            broadcast_magic_effect(s, to_x, to_y, to_z, 11);
+            for (int dy = -1; dy <= 1; ++dy) {
+                for (int dx = -1; dx <= 1; ++dx) {
+                    create_ground_field(s, to_x + dx, to_y + dy, to_z, 2122, now);
+                }
+            }
+        }
+        /* 16. Magic Wall (3180) */
+        else if (source_id == 3180) {
+            if (tile_has_creature_at(s->world, to_x, to_y, to_z) ||
+                !create_ground_field(s, to_x, to_y, to_z, 2128, now)) {
+                send_text(s, MESSAGE_EVENT_DEFAULT, "Sorry, not possible.");
+                return;
+            }
+            broadcast_magic_effect(s, to_x, to_y, to_z, 11);
+        }
+        /* 17. Wild Growth (3156) */
+        else if (source_id == 3156) {
+            if (tile_has_creature_at(s->world, to_x, to_y, to_z) ||
+                !create_ground_field(s, to_x, to_y, to_z, 2130, now)) {
+                send_text(s, MESSAGE_EVENT_DEFAULT, "Sorry, not possible.");
+                return;
+            }
+            broadcast_magic_effect(s, to_x, to_y, to_z, 14);
+        }
+        else {
+            broadcast_magic_effect(s, to_x, to_y, to_z, EFFECT_PUFF);
         }
 
         /* Decrement rune charges or consume */
@@ -8678,17 +9050,6 @@ static void award_experience(GameSession* player, uint32_t amount)
         player->mana = player->max_mana;
     }
     send_stats(player);
-}
-
-static uint8_t count_blessings(uint8_t blessings)
-{
-    uint8_t count = 0;
-    if (blessings & BLESSING_SPIRITUAL_SHIELD) count++;
-    if (blessings & BLESSING_EMBRACE_OF_TIBIA) count++;
-    if (blessings & BLESSING_FIRE_OF_SUNS) count++;
-    if (blessings & BLESSING_WISDOM_OF_SOLITUDE) count++;
-    if (blessings & BLESSING_SPARK_OF_PHOENIX) count++;
-    return count;
 }
 
 static void apply_player_death_penalty(GameSession* player)
@@ -10993,10 +11354,166 @@ static void monster_act(GameWorld* world, Monster* monster,
     }
 }
 
+struct RaidMonsterSpawn {
+    const char* name;
+    int count;
+};
+
+struct RaidDefinition {
+    const char* name;
+    const char* warning_text;
+    uint16_t center_x;
+    uint16_t center_y;
+    uint8_t center_z;
+    RaidMonsterSpawn spawns[6];
+};
+
+static const RaidDefinition g_world_raids[] = {
+    {
+        "rats",
+        "Rat Plague! The sewers and streets are overrun with hungry rats!",
+        32360, 32215, 7,
+        {
+            {"cave rat", 4},
+            {"rat", 4},
+            {0, 0},
+            {0, 0},
+            {0, 0},
+            {0, 0}
+        }
+    },
+    {
+        "orcs",
+        "Orc Invasion! War horns echo as the orc horde advances!",
+        32390, 32280, 7,
+        {
+            {"orc", 2},
+            {"orc spearman", 2},
+            {"orc warrior", 2},
+            {"orc berserker", 1},
+            {"orc shaman", 1},
+            {"orc warlord", 1}
+        }
+    },
+    {
+        "undead",
+        "The Undead Army arises! Restless bones stir in the shadows!",
+        32420, 32080, 7,
+        {
+            {"skeleton", 3},
+            {"ghoul", 2},
+            {"crypt shambler", 1},
+            {"mummy", 1},
+            {"demon skeleton", 1},
+            {0, 0}
+        }
+    },
+    {
+        "demodras",
+        "The ancient dragon Demodras has awakened!",
+        32750, 32250, 7,
+        {
+            {"demodras", 1},
+            {"dragon", 2},
+            {0, 0},
+            {0, 0},
+            {0, 0},
+            {0, 0}
+        }
+    },
+    {
+        "orshabaal",
+        "Orshabaal has been summoned from the dark depths!",
+        32780, 32280, 7,
+        {
+            {"orshabaal", 1},
+            {"demon", 2},
+            {0, 0},
+            {0, 0},
+            {0, 0},
+            {0, 0}
+        }
+    }
+};
+
+int trigger_world_raid(GameWorld* world, const char* name, uint32_t now)
+{
+    if (!world) return 0;
+    const RaidDefinition* raid = 0;
+    if (!name || strcmp(name, "random") == 0) {
+        size_t count = sizeof(g_world_raids) / sizeof(g_world_raids[0]);
+        raid = &g_world_raids[world_random(world) % count];
+    } else {
+        for (size_t i = 0; i < sizeof(g_world_raids) / sizeof(g_world_raids[0]); ++i) {
+            if (strcasecmp(g_world_raids[i].name, name) == 0) {
+                raid = &g_world_raids[i];
+                break;
+            }
+        }
+    }
+    if (!raid) return 0;
+
+    uint16_t cx = raid->center_x;
+    uint16_t cy = raid->center_y;
+    uint8_t cz = raid->center_z;
+
+    broadcast_server_message(world, 0x12, raid->warning_text);
+
+    int spawned_total = 0;
+    for (size_t s = 0; s < 6; ++s) {
+        if (!raid->spawns[s].name) break;
+        const MonsterDefinition* mdef = monster_catalog_find_name(raid->spawns[s].name);
+        if (!mdef && (strcasecmp(raid->spawns[s].name, "rat") == 0 ||
+                      strcasecmp(raid->spawns[s].name, "cave rat") == 0)) {
+            mdef = monster_catalog_fallback();
+        }
+        if (!mdef) continue;
+
+        for (int c = 0; c < raid->spawns[s].count; ++c) {
+            int free_slot = -1;
+            for (int m = 0; m < MAX_MONSTERS; ++m) {
+                if (!world->monsters[m].active) {
+                    free_slot = m;
+                    break;
+                }
+            }
+            if (free_slot < 0) break;
+
+            uint16_t sx = cx, sy = cy;
+            int found_pos = 0;
+            for (int attempt = 0; attempt < 32; ++attempt) {
+                int dx = (int)(world_random(world) % 15) - 7;
+                int dy = (int)(world_random(world) % 15) - 7;
+                int tx = (int)cx + dx;
+                int ty = (int)cy + dy;
+                if (tx >= 0 && tx <= 65535 && ty >= 0 && ty <= 65535 &&
+                    tile_is_walkable(world, tx, ty, cz) &&
+                    !tile_has_creature_at(world, tx, ty, cz) &&
+                    !tile_is_protection_zone(world, tx, ty, cz)) {
+                    sx = (uint16_t)tx;
+                    sy = (uint16_t)ty;
+                    found_pos = 1;
+                    break;
+                }
+            }
+            if (found_pos) {
+                initialize_monster_at(world, (uint8_t)free_slot, mdef, sx, sy, cz, MONSTER_HOME_NONE, now);
+                broadcast_magic_effect_world(world, sx, sy, cz, EFFECT_PUFF);
+                spawned_total++;
+            }
+        }
+    }
+    return spawned_total > 0;
+}
+
 void game_world_tick(GameWorld* world, uint32_t now)
 {
     if (!world) {
         return;
+    }
+    if (world->next_raid_ms && (int32_t)(now - world->next_raid_ms) >= 0) {
+        world->next_raid_ms = now + (30 * 60 * 1000);
+        trigger_world_raid(world, "random", now);
     }
     release_stale_npc_focus(world, now);
     process_item_decay(world, now);
