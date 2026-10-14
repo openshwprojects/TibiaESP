@@ -152,4 +152,23 @@ int world_map_save_all_dirty(void);
 /* Check if world.pak archive is active. */
 int world_map_pak_enabled(void);
 
+/* O(log N) lookup of coordinate-based teleporters from dat/moveuse.dat. */
+int world_map_find_portal(int x, int y, int z,
+                          uint16_t* dst_x, uint16_t* dst_y, uint8_t* dst_z,
+                          uint8_t* set_start);
+
+/* On-demand .sec tile parser for ChestQuestNumber and reward Content={...}. */
+int world_map_get_quest_chest(int x, int y, int z,
+                              uint16_t* out_quest_id,
+                              uint16_t out_items[4],
+                              uint8_t out_counts[4],
+                              uint16_t out_actions[4],
+                              int* out_item_count);
+
+/* On-demand .sec tile parser for KeyholeNumber, DoorLevel, and DoorQuestNumber. */
+int world_map_get_door_info(int x, int y, int z,
+                            uint16_t* out_key_hole,
+                            uint16_t* out_level,
+                            uint16_t* out_quest);
+
 #endif /* TIBIAESP_WORLD_MAP_H */

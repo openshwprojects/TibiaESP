@@ -485,6 +485,69 @@ def test_9_web_dashboard_2_0(host, http_port):
     print(f"  9.3 OK: POST /api/player updated character 'Test': {pl_res}")
 
 
+def test_10_realots_parsers_and_spatial_structures(host, http_port, server_logs):
+    print("\n--- [TEST 10] RealOTS Parsers & O(log N) Spatial Structures (337 NPCs, 864 Houses, Portals, .evt Raids) ---")
+    # 10.1 Verify server logs confirm all 337 NPCs and 864 houses (39585 field tiles)
+    npc_log = [l.strip() for l in server_logs if "NPC catalogue indexed" in l]
+    house_log = [l.strip() for l in server_logs if "Houses system initialized" in l or "House system indexed" in l]
+    print(f"  10.1 Server Startup Catalogs: {npc_log} | {house_log}")
+    require(any("337 " in l for l in npc_log), f"Expected 337 NPC definitions loaded, got {npc_log}")
+    require(any("864 houses" in l for l in house_log), f"Expected 864 houses loaded, got {house_log}")
+
+    s1 = ProtocolClient(host, 1235, "1235", "Test2", 0x10000002)
+    s1.connect()
+    wait_for_spawn(s1)
+    if 3 in s1.inventory and 0 not in s1.containers:
+        s1.send(use_item((0xFFFF, 3, 0), 2854, 0, 0))
+        drain_session(s1, 0.3)
+
+    # 10.2 Test non-whitelisted Mainland NPC & @"gen-bank.ndb" expansion (Rokyn in Kazordoon)
+    print("  10.2 Testing previously un-whitelisted NPC 'Rokyn' (Kazordoon banker using @\"gen-bank.ndb\")...")
+    send_words(s1, "/warpto Rokyn")
+    drain_session(s1, 0.4)
+    s1.speech.clear()
+    send_words(s1, "hi")
+    wait_for_speech(s1, "Rokyn", "Hiho")
+    s1.speech.clear()
+    send_words(s1, "change gold")
+    wait_for_speech(s1, "Rokyn", "platinum")
+    print("      OK: Non-whitelisted NPC 'Rokyn' responded using expanded @\"gen-bank.ndb\" rules!")
+
+    # 10.3 Test RealOTS House from houses.dat ("Sunset Homes, Flat 01", ID=10101, Exit=[32333,32232,7], Door=[32332,32232,7])
+    print("  10.3 Buying RealOTS Mainland House 'Sunset Homes, Flat 01' (ID=10101 from houses.dat)...")
+    send_words(s1, "/give crystal 5")
+    send_words(s1, "/tp 32333 32232 7")
+    drain_session(s1, 0.3)
+    s1.send(b"\x72")  # Turn West toward door at (32332, 32232, 7)
+    drain_session(s1, 0.2)
+    send_words(s1, "/house buy")
+    wait_for_message(s1, "You have successfully bought Sunset Homes, Flat 01")
+    print("      OK: Purchased RealOTS house 'Sunset Homes, Flat 01' via O(log N) spatial door index!")
+
+    # 10.4 Test moveuse.dat Collision portal ([32369,32246,6] -> [32369,32241,7] "Home Thais (1)")
+    print("  10.4 Stepping onto moveuse.dat Collision Portal at (32369, 32246, 6)...")
+    send_words(s1, "/tp 32369 32245 6")
+    drain_session(s1, 0.3)
+    s1.send(b"\x67")  # Walk South onto (32369, 32246, 6)
+    drain_session(s1, 0.5)
+    require(s1.pos == (32369, 32241, 7), f"Expected portal teleport to Thais Temple (32369, 32241, 7), got {s1.pos}")
+    print("      OK: moveuse.dat citizenship portal teleported player to Thais Temple (32369, 32241, 7)!")
+
+    # 10.5 Test .evt raid parser (data/realots-map/mon/abdendrielbadgers.evt)
+    print("  10.5 Triggering RealOTS .evt raid ('abdendrielbadgers') via POST /api/raid...")
+    req = urllib.request.Request(
+        f"http://{host}:{http_port}/api/raid",
+        data=json.dumps({"raid": "abdendrielbadgers"}).encode("utf-8"),
+        headers={"Content-Type": "application/json", "Accept": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=2.0) as resp:
+        evt_res = json.loads(resp.read().decode("utf-8"))
+    require(evt_res.get("triggered") is True, f"Expected .evt raid 'abdendrielbadgers' to trigger, got {evt_res}")
+    print(f"      OK: RealOTS .evt raid triggered: {evt_res}")
+    safe_logout(s1)
+
+
 def main():
     print("==================================================")
     print("   TIBIAESP BATCH 6 AUTOMATED VERIFICATION SUITE  ")
@@ -544,8 +607,10 @@ def main():
         test_8_rotatable_instruments_and_writable_books(HOST)
         time.sleep(0.4)
         test_9_web_dashboard_2_0(HOST, http_port)
+        time.sleep(0.4)
+        test_10_realots_parsers_and_spatial_structures(HOST, http_port, server_logs)
         print("\n==================================================")
-        print("   ALL BATCH 6 TESTS PASSED CLEANLY (100%)!       ")
+        print("   ALL BATCH 6 + REALOTS PARSER TESTS PASSED!     ")
         print("==================================================")
         return 0
     except Exception as e:

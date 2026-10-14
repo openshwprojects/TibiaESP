@@ -411,9 +411,34 @@ static int load_object_types(void)
     return 1;
 }
 
-/* Only collision rules whose first action is MoveTopRel are relevant here.
- * This includes classic holes, trapdoors and every directional stair/ramp,
- * while deliberately excluding coordinate-specific quest side effects. */
+#define MAX_MOVEUSE_PORTALS 256
+
+struct MoveUsePortal {
+    uint16_t src_x;
+    uint16_t src_y;
+    uint8_t  src_z;
+    uint8_t  set_start;
+    uint16_t dst_x;
+    uint16_t dst_y;
+    uint8_t  dst_z;
+    uint8_t  pad;
+};
+
+static MoveUsePortal g_portals[MAX_MOVEUSE_PORTALS];
+static uint16_t g_portal_count;
+
+static int compare_portal(const void* a, const void* b)
+{
+    const MoveUsePortal* pa = (const MoveUsePortal*)a;
+    const MoveUsePortal* pb = (const MoveUsePortal*)b;
+    if (pa->src_z != pb->src_z) return (int)pa->src_z - (int)pb->src_z;
+    if (pa->src_x != pb->src_x) return (int)pa->src_x - (int)pb->src_x;
+    return (int)pa->src_y - (int)pb->src_y;
+}
+
+/* Parse both relative collision displacements (holes, trapdoors, stairs/ramps)
+ * and coordinate-specific collision portals (magic forcefields, citizenship
+ * portals, dungeon entrances/exits) from dat/moveuse.dat. */
 static int load_collision_moves(void)
 {
     FILE* file = fopen(g_moveuse_path, "rb");
@@ -422,6 +447,7 @@ static int load_collision_moves(void)
     }
 
     memset(g_type_collision_moves, 0, sizeof(g_type_collision_moves));
+    g_portal_count = 0;
     char line[1024];
     while (fgets(line, sizeof(line), file)) {
         const char* rule = line;
@@ -441,6 +467,51 @@ static int load_collision_moves(void)
         char* type_end = 0;
         unsigned long type_id = strtoul(type_text, &type_end, 10);
         if (type_end == type_text || type_id >= WORLD_ITEM_TYPE_COUNT) {
+            continue;
+        }
+
+        const char* pos_text = strstr(rule, "IsPosition (Obj1,[");
+        if (pos_text && pos_text < arrow) {
+            unsigned sx = 0, sy = 0, sz = 0;
+            if (sscanf(pos_text + 18, "%u,%u,%u]", &sx, &sy, &sz) == 3) {
+                unsigned dx = 0, dy = 0, dz = 0;
+                int got_dst = 0;
+                const char* mt = strstr(arrow, "MoveTop(Obj1,[");
+                if (mt && sscanf(mt + 14, "%u,%u,%u]", &dx, &dy, &dz) == 3) {
+                    got_dst = 1;
+                } else {
+                    const char* mtm = strstr(arrow, "MoveTopOnMap(");
+                    if (mtm) {
+                        const char* second_br = strchr(mtm + 13, '[');
+                        if (second_br) second_br = strchr(second_br + 1, '[');
+                        if (second_br && sscanf(second_br, "[%u,%u,%u]", &dx, &dy, &dz) == 3) {
+                            got_dst = 1;
+                        }
+                    }
+                }
+                if (got_dst && g_portal_count < MAX_MOVEUSE_PORTALS) {
+                    int dup = 0;
+                    for (uint16_t i = 0; i < g_portal_count; ++i) {
+                        if (g_portals[i].src_x == (uint16_t)sx &&
+                            g_portals[i].src_y == (uint16_t)sy &&
+                            g_portals[i].src_z == (uint8_t)sz) {
+                            dup = 1;
+                            break;
+                        }
+                    }
+                    if (!dup) {
+                        MoveUsePortal* p = &g_portals[g_portal_count++];
+                        p->src_x = (uint16_t)sx;
+                        p->src_y = (uint16_t)sy;
+                        p->src_z = (uint8_t)sz;
+                        p->set_start = strstr(arrow, "SetStart(Obj2,[") ? 1 : 0;
+                        p->dst_x = (uint16_t)dx;
+                        p->dst_y = (uint16_t)dy;
+                        p->dst_z = (uint8_t)dz;
+                        p->pad = 0;
+                    }
+                }
+            }
             continue;
         }
 
@@ -470,6 +541,9 @@ static int load_collision_moves(void)
     }
     const int read_failed = ferror(file);
     fclose(file);
+    if (g_portal_count > 1) {
+        qsort(g_portals, g_portal_count, sizeof(MoveUsePortal), compare_portal);
+    }
     return !read_failed;
 }
 
@@ -1800,3 +1874,179 @@ int world_map_pak_enabled(void)
 {
     return (g_pak_entry_count > 0);
 }
+
+int world_map_find_portal(int x, int y, int z,
+                          uint16_t* dst_x, uint16_t* dst_y, uint8_t* dst_z,
+                          uint8_t* set_start)
+{
+    if (!g_metadata_loaded || g_portal_count == 0 || x < 0 || y < 0 || z < 0 || z > 15) {
+        return 0;
+    }
+    uint16_t ux = (uint16_t)x;
+    uint16_t uy = (uint16_t)y;
+    uint8_t uz = (uint8_t)z;
+    int lo = 0;
+    int hi = (int)g_portal_count;
+    while (lo < hi) {
+        int mid = (lo + hi) >> 1;
+        const MoveUsePortal* p = &g_portals[mid];
+        if (p->src_z < uz || (p->src_z == uz && (p->src_x < ux || (p->src_x == ux && p->src_y < uy)))) {
+            lo = mid + 1;
+        } else if (p->src_z > uz || (p->src_z == uz && (p->src_x > ux || (p->src_x == ux && p->src_y > uy)))) {
+            hi = mid;
+        } else {
+            if (dst_x) *dst_x = p->dst_x;
+            if (dst_y) *dst_y = p->dst_y;
+            if (dst_z) *dst_z = p->dst_z;
+            if (set_start) *set_start = p->set_start;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int read_sector_tile_line(int x, int y, int z)
+{
+    if (!g_enabled || x < 0 || y < 0 || z < 0 || z > 15) {
+        return 0;
+    }
+    const PakSectorEntry* pak_entry = find_pak_entry(x / SECTOR_SIZE, y / SECTOR_SIZE, z);
+    if (pak_entry) {
+        size_t uncomp_len = 0;
+        if (load_pak_sector_content(pak_entry, g_uncomp_buf, sizeof(g_uncomp_buf), &uncomp_len)) {
+            const char* p = g_uncomp_buf;
+            const char* end = g_uncomp_buf + uncomp_len;
+            while (p < end) {
+                const char* line_start = p;
+                while (p < end && *p != '\n' && *p != '\r') ++p;
+                size_t line_len = (size_t)(p - line_start);
+                if (p < end && *p == '\r') ++p;
+                if (p < end && *p == '\n') ++p;
+                if (line_len >= sizeof(g_sector_line)) line_len = sizeof(g_sector_line) - 1;
+                memcpy(g_sector_line, line_start, line_len);
+                g_sector_line[line_len] = '\0';
+                int local_x, local_y;
+                if (sscanf(g_sector_line, "%d-%d:", &local_x, &local_y) == 2 &&
+                    local_x == x % SECTOR_SIZE && local_y == y % SECTOR_SIZE) {
+                    return 1;
+                }
+            }
+        }
+    }
+    char filename[WORLD_PATH_CAPACITY];
+    int n = snprintf(filename, sizeof(filename), "%s/%04d-%04d-%02d.sec",
+                     g_sector_path, x / SECTOR_SIZE, y / SECTOR_SIZE, z);
+    if (n <= 0 || n >= (int)sizeof(filename)) {
+        return 0;
+    }
+    FILE* file = fopen(filename, "rb");
+    if (!file) {
+        return 0;
+    }
+    int matched = 0;
+    while (fgets(g_sector_line, sizeof(g_sector_line), file)) {
+        int local_x, local_y;
+        if (sscanf(g_sector_line, "%d-%d:", &local_x, &local_y) == 2 &&
+            local_x == x % SECTOR_SIZE && local_y == y % SECTOR_SIZE) {
+            matched = 1;
+            break;
+        }
+    }
+    fclose(file);
+    return matched;
+}
+
+int world_map_get_quest_chest(int x, int y, int z,
+                              uint16_t* out_quest_id,
+                              uint16_t out_items[4],
+                              uint8_t out_counts[4],
+                              uint16_t out_actions[4],
+                              int* out_item_count)
+{
+    if (out_quest_id) *out_quest_id = 0;
+    if (out_item_count) *out_item_count = 0;
+    for (int i = 0; i < 4; ++i) {
+        if (out_items) out_items[i] = 0;
+        if (out_counts) out_counts[i] = 0;
+        if (out_actions) out_actions[i] = 0;
+    }
+    if (!read_sector_tile_line(x, y, z)) {
+        return 0;
+    }
+    const char* qptr = strstr(g_sector_line, "ChestQuestNumber=");
+    if (!qptr) {
+        return 0;
+    }
+    unsigned qid = (unsigned)strtoul(qptr + 17, 0, 10);
+    if (out_quest_id) *out_quest_id = (uint16_t)qid;
+
+    const char* cptr = strstr(qptr, "Content={");
+    if (!cptr) {
+        return 1;
+    }
+    cptr += 9;
+    /* If first object inside ChestQuestNumber Content={...} is a container with nested Content={...},
+     * descend into the nested Content={...} so players receive the items inside! */
+    const char* nested = strstr(cptr, "Content={");
+    const char* close_brace = strchr(cptr, '}');
+    if (nested && (!close_brace || nested < close_brace)) {
+        cptr = nested + 9;
+    }
+
+    int count = 0;
+    const char* p = cptr;
+    while (*p && count < 4) {
+        while (*p == ' ' || *p == '\t' || *p == ',') ++p;
+        if (*p == '}' || *p == '\r' || *p == '\n' || *p == 0) break;
+        if (*p < '0' || *p > '9') { ++p; continue; }
+        char* after_id = 0;
+        unsigned long item_id = strtoul(p, &after_id, 10);
+        if (after_id == p) break;
+        const char* obj_end = find_object_end(after_id);
+        if (item_id >= 100 && item_id < WORLD_ITEM_TYPE_COUNT) {
+            int amt = object_attribute(after_id, obj_end, "Amount", 1);
+            int key = object_attribute(after_id, obj_end, "KeyNumber", 0);
+            if (amt < 1) amt = 1;
+            if (amt > 100) amt = 100;
+            if (out_items) out_items[count] = (uint16_t)item_id;
+            if (out_counts) out_counts[count] = (uint8_t)amt;
+            if (out_actions) out_actions[count] = (uint16_t)(key > 0 ? key : 0);
+            ++count;
+        }
+        if (*obj_end != ',') break;
+        p = obj_end + 1;
+    }
+    if (out_item_count) *out_item_count = count;
+    return 1;
+}
+
+int world_map_get_door_info(int x, int y, int z,
+                            uint16_t* out_key_hole,
+                            uint16_t* out_level,
+                            uint16_t* out_quest)
+{
+    if (out_key_hole) *out_key_hole = 0;
+    if (out_level) *out_level = 0;
+    if (out_quest) *out_quest = 0;
+    if (!read_sector_tile_line(x, y, z)) {
+        return 0;
+    }
+    int found = 0;
+    const char* kh = strstr(g_sector_line, "KeyholeNumber=");
+    if (kh) {
+        if (out_key_hole) *out_key_hole = (uint16_t)strtoul(kh + 14, 0, 10);
+        found = 1;
+    }
+    const char* dl = strstr(g_sector_line, "DoorLevel=");
+    if (dl) {
+        if (out_level) *out_level = (uint16_t)strtoul(dl + 10, 0, 10);
+        found = 1;
+    }
+    const char* dq = strstr(g_sector_line, "DoorQuestNumber=");
+    if (dq) {
+        if (out_quest) *out_quest = (uint16_t)strtoul(dq + 16, 0, 10);
+        found = 1;
+    }
+    return found;
+}
+

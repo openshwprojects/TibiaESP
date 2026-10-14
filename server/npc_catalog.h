@@ -13,7 +13,7 @@
 
 #include "config.h"
 
-#define NPC_CATALOG_MAX_NPCS       64
+#define NPC_CATALOG_MAX_NPCS       360
 #define NPC_CATALOG_NAME_CAPACITY  32
 #define NPC_CATALOG_FILE_CAPACITY  64
 
@@ -59,6 +59,7 @@ struct NpcDefinition {
     uint32_t script_offset;
     uint32_t script_length;
     uint8_t script_cached;
+    uint8_t is_banker;
 };
 
 enum NpcActionKind {

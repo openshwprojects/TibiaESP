@@ -10,11 +10,23 @@
 #if defined(ESP_PLATFORM)
 #include <esp_heap_caps.h>
 static House* g_houses = NULL;
+static HouseFieldEntry* g_house_fields = NULL;
+static char* g_house_line_buf = NULL;
 #else
 static House g_houses[MAX_HOUSES];
+static HouseFieldEntry g_house_fields[MAX_HOUSE_FIELDS];
+static char g_house_line_buf[12288];
 #endif
-static int   g_house_count = 0;
-static char  g_owners_file[256];
+static int      g_house_count = 0;
+static uint32_t g_house_field_count = 0;
+static uint32_t g_house_field_z_start[16];
+static uint32_t g_house_field_z_end[16];
+static char     g_owners_file[256];
+
+struct HouseAreaPrice {
+    uint16_t area_id;
+    uint16_t sqm_price;
+};
 
 static int name_equals_ci(const char* a, const char* b)
 {
@@ -49,9 +61,9 @@ static void trim_string(char* str)
     }
 }
 
-static void add_house_tile(House* h, uint16_t x, uint16_t y, uint8_t z)
+static void add_house_tile(House* h, uint16_t house_index, uint16_t x, uint16_t y, uint8_t z)
 {
-    if (!h || h->tile_count >= MAX_HOUSE_TILES) return;
+    if (!h) return;
     if (h->tile_count == 0) {
         h->min_x = x;
         h->max_x = x;
@@ -67,17 +79,54 @@ static void add_house_tile(House* h, uint16_t x, uint16_t y, uint8_t z)
         if (z < h->min_z) h->min_z = z;
         if (z > h->max_z) h->max_z = z;
     }
-    h->tiles[h->tile_count].x = x;
-    h->tiles[h->tile_count].y = y;
-    h->tiles[h->tile_count].z = z;
     h->tile_count++;
+    if (g_house_field_count < MAX_HOUSE_FIELDS) {
+        HouseFieldEntry* fe = &g_house_fields[g_house_field_count++];
+        fe->x = x;
+        fe->y = y;
+        fe->z = z;
+        fe->pad = 0;
+        fe->house_index = house_index;
+    }
+}
+
+static int compare_house_field(const void* a, const void* b)
+{
+    const HouseFieldEntry* fa = (const HouseFieldEntry*)a;
+    const HouseFieldEntry* fb = (const HouseFieldEntry*)b;
+    if (fa->z != fb->z) return (int)fa->z - (int)fb->z;
+    if (fa->x != fb->x) return (int)fa->x - (int)fb->x;
+    if (fa->y != fb->y) return (int)fa->y - (int)fb->y;
+    return (int)fa->house_index - (int)fb->house_index;
+}
+
+static void build_house_spatial_index(void)
+{
+    for (int z = 0; z < 16; ++z) {
+        g_house_field_z_start[z] = g_house_field_count;
+        g_house_field_z_end[z] = g_house_field_count;
+    }
+    if (g_house_field_count > 1) {
+        qsort(g_house_fields, g_house_field_count, sizeof(HouseFieldEntry), compare_house_field);
+    }
+    for (uint32_t i = 0; i < g_house_field_count; ++i) {
+        uint8_t z = g_house_fields[i].z;
+        if (z < 16) {
+            if (g_house_field_z_start[z] == g_house_field_count) {
+                g_house_field_z_start[z] = i;
+            }
+            g_house_field_z_end[z] = i + 1;
+        }
+    }
 }
 
 static void setup_default_houses(void)
 {
     g_house_count = 0;
+    g_house_field_count = 0;
 
-    /* House 1: Seaside Cottage */
+    /* House 1: Seaside Cottage (Rookgaard) */
+    uint16_t idx1 = (uint16_t)g_house_count;
     House* h1 = &g_houses[g_house_count++];
     memset(h1, 0, sizeof(House));
     h1->id = 1001;
@@ -95,11 +144,12 @@ static void setup_default_houses(void)
     h1->doors[0].open_id = ITEM_HOUSE_DOOR_OPEN;
     for (uint16_t x = 32104; x <= 32107; ++x) {
         for (uint16_t y = 32211; y <= 32213; ++y) {
-            add_house_tile(h1, x, y, 7);
+            add_house_tile(h1, idx1, x, y, 7);
         }
     }
 
-    /* House 2: Meadow Villa */
+    /* House 2: Meadow Villa (Rookgaard) */
+    uint16_t idx2 = (uint16_t)g_house_count;
     House* h2 = &g_houses[g_house_count++];
     memset(h2, 0, sizeof(House));
     h2->id = 1002;
@@ -117,11 +167,12 @@ static void setup_default_houses(void)
     h2->doors[0].open_id = ITEM_HOUSE_DOOR_OPEN;
     for (uint16_t x = 32096; x <= 32099; ++x) {
         for (uint16_t y = 32211; y <= 32213; ++y) {
-            add_house_tile(h2, x, y, 7);
+            add_house_tile(h2, idx2, x, y, 7);
         }
     }
 
-    /* House 3: Harbour Haven */
+    /* House 3: Harbour Haven (Rookgaard) */
+    uint16_t idx3 = (uint16_t)g_house_count;
     House* h3 = &g_houses[g_house_count++];
     memset(h3, 0, sizeof(House));
     h3->id = 1003;
@@ -139,9 +190,136 @@ static void setup_default_houses(void)
     h3->doors[0].open_id = ITEM_HOUSE_DOOR_OPEN;
     for (uint16_t x = 32096; x <= 32099; ++x) {
         for (uint16_t y = 32215; y <= 32217; ++y) {
-            add_house_tile(h3, x, y, 7);
+            add_house_tile(h3, idx3, x, y, 7);
         }
     }
+}
+
+static void load_realots_houses(const char* data_dir)
+{
+    if (!data_dir || !data_dir[0]) return;
+
+    HouseAreaPrice areas[128];
+    int area_count = 0;
+    char path[256];
+    snprintf(path, sizeof(path), "%s/dat/houseareas.dat", data_dir);
+    FILE* af = fopen(path, "rb");
+    if (af) {
+        char line[256];
+        while (fgets(line, sizeof(line), af)) {
+            char* p = line;
+            while (*p && isspace((unsigned char)*p)) ++p;
+            if (strncmp(p, "Area", 4) == 0) {
+                char* paren = strchr(p, '(');
+                char* quote2 = paren ? strrchr(paren, '"') : 0;
+                if (paren && quote2 && area_count < 128) {
+                    unsigned aid = (unsigned)strtoul(paren + 1, 0, 10);
+                    char* comma = strchr(quote2 + 1, ',');
+                    unsigned sqm = comma ? (unsigned)strtoul(comma + 1, 0, 10) : 45u;
+                    areas[area_count].area_id = (uint16_t)aid;
+                    areas[area_count].sqm_price = (uint16_t)(sqm ? sqm : 45u);
+                    ++area_count;
+                }
+            }
+        }
+        fclose(af);
+    }
+
+    snprintf(path, sizeof(path), "%s/dat/houses.dat", data_dir);
+    FILE* hf = fopen(path, "rb");
+    if (!hf) return;
+
+    House* curr = 0;
+    uint16_t curr_idx = 0;
+    uint32_t curr_rent_offset = 0;
+    uint16_t curr_area = 0;
+
+    while (fgets(g_house_line_buf, 12288, hf)) {
+        char* p = g_house_line_buf;
+        while (*p && isspace((unsigned char)*p)) ++p;
+        if (!*p || *p == '#') continue;
+
+        if (strncmp(p, "ID", 2) == 0 && (isspace((unsigned char)p[2]) || p[2] == '=')) {
+            char* eq = strchr(p, '=');
+            if (eq && g_house_count < MAX_HOUSES) {
+                curr_idx = (uint16_t)g_house_count;
+                curr = &g_houses[g_house_count++];
+                memset(curr, 0, sizeof(House));
+                curr->id = (uint32_t)strtoul(eq + 1, 0, 10);
+                curr_rent_offset = 0;
+                curr_area = 0;
+            }
+        } else if (curr && strncmp(p, "Name", 4) == 0 && (isspace((unsigned char)p[4]) || p[4] == '=')) {
+            char* eq = strchr(p, '=');
+            if (eq) {
+                char val[64];
+                strncpy(val, eq + 1, sizeof(val) - 1);
+                val[sizeof(val) - 1] = '\0';
+                trim_string(val);
+                strncpy(curr->name, val, sizeof(curr->name) - 1);
+                curr->name[sizeof(curr->name) - 1] = '\0';
+            }
+        } else if (curr && strncmp(p, "RentOffset", 10) == 0) {
+            char* eq = strchr(p, '=');
+            if (eq) {
+                curr_rent_offset = (uint32_t)strtoul(eq + 1, 0, 10);
+            }
+        } else if (curr && strncmp(p, "Area", 4) == 0 && (isspace((unsigned char)p[4]) || p[4] == '=')) {
+            char* eq = strchr(p, '=');
+            if (eq) {
+                curr_area = (uint16_t)strtoul(eq + 1, 0, 10);
+            }
+        } else if (curr && strncmp(p, "Exit", 4) == 0 && (isspace((unsigned char)p[4]) || p[4] == '=')) {
+            char* br = strchr(p, '[');
+            unsigned ex = 0, ey = 0, ez = 0;
+            if (br && sscanf(br, "[%u,%u,%u]", &ex, &ey, &ez) == 3) {
+                curr->exit_x = (uint16_t)ex;
+                curr->exit_y = (uint16_t)ey;
+                curr->exit_z = (uint8_t)ez;
+            }
+        } else if (curr && strncmp(p, "Fields", 6) == 0) {
+            char* cur_br = strchr(p, '{');
+            int best_dist = 999;
+            uint16_t door_x = 0, door_y = 0;
+            while (cur_br && (cur_br = strchr(cur_br, '[')) != 0) {
+                unsigned fx = 0, fy = 0, fz = 0;
+                if (sscanf(cur_br, "[%u,%u,%u]", &fx, &fy, &fz) == 3) {
+                    add_house_tile(curr, curr_idx, (uint16_t)fx, (uint16_t)fy, (uint8_t)fz);
+                    if ((uint8_t)fz == curr->exit_z) {
+                        int dx = (int)fx - (int)curr->exit_x;
+                        int dy = (int)fy - (int)curr->exit_y;
+                        if (dx < 0) dx = -dx;
+                        if (dy < 0) dy = -dy;
+                        int dist = dx + dy;
+                        if (dist > 0 && dist < best_dist) {
+                            best_dist = dist;
+                            door_x = (uint16_t)fx;
+                            door_y = (uint16_t)fy;
+                        }
+                    }
+                }
+                ++cur_br;
+            }
+            if (door_x != 0 && curr->door_count < MAX_HOUSE_DOORS) {
+                curr->doors[curr->door_count].x = door_x;
+                curr->doors[curr->door_count].y = door_y;
+                curr->doors[curr->door_count].z = curr->exit_z;
+                curr->doors[curr->door_count].closed_id = 0;
+                curr->doors[curr->door_count].open_id = 0;
+                curr->door_count++;
+            }
+            uint16_t sqm_price = 45;
+            for (int a = 0; a < area_count; ++a) {
+                if (areas[a].area_id == curr_area) {
+                    sqm_price = areas[a].sqm_price;
+                    break;
+                }
+            }
+            curr->rent = curr_rent_offset + (uint32_t)curr->tile_count * (uint32_t)sqm_price;
+            curr->price = curr->rent;
+        }
+    }
+    fclose(hf);
 }
 
 void houses_init(const char* data_dir)
@@ -155,9 +333,26 @@ void houses_init(const char* data_dir)
             g_houses = (House*)calloc(MAX_HOUSES, sizeof(House));
         }
     }
-    if (!g_houses) return;
+    if (!g_house_fields) {
+        g_house_fields = (HouseFieldEntry*)heap_caps_calloc(
+            MAX_HOUSE_FIELDS, sizeof(HouseFieldEntry),
+            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!g_house_fields) {
+            g_house_fields = (HouseFieldEntry*)calloc(MAX_HOUSE_FIELDS, sizeof(HouseFieldEntry));
+        }
+    }
+    if (!g_house_line_buf) {
+        g_house_line_buf = (char*)heap_caps_calloc(
+            12288, 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!g_house_line_buf) {
+            g_house_line_buf = (char*)calloc(12288, 1);
+        }
+    }
+    if (!g_houses || !g_house_fields || !g_house_line_buf) return;
 #endif
     setup_default_houses();
+    load_realots_houses(data_dir);
+    build_house_spatial_index();
     if (data_dir && data_dir[0]) {
         snprintf(g_owners_file, sizeof(g_owners_file), "%s/owners.dat", data_dir);
     } else {
@@ -189,23 +384,20 @@ House* house_find_by_id(uint32_t id)
 
 House* house_find_by_tile(int x, int y, int z)
 {
+    if (z < 0 || z >= 16) return 0;
     uint16_t ux = (uint16_t)x;
     uint16_t uy = (uint16_t)y;
-    uint8_t uz = (uint8_t)z;
-    for (int i = 0; i < g_house_count; ++i) {
-        House* h = &g_houses[i];
-        if (h->tile_count == 0 ||
-            ux < h->min_x || ux > h->max_x ||
-            uy < h->min_y || uy > h->max_y ||
-            uz < h->min_z || uz > h->max_z) {
-            continue;
-        }
-        for (uint16_t t = 0; t < h->tile_count; ++t) {
-            if (h->tiles[t].x == ux &&
-                h->tiles[t].y == uy &&
-                h->tiles[t].z == uz) {
-                return h;
-            }
+    uint32_t lo = g_house_field_z_start[z];
+    uint32_t hi = g_house_field_z_end[z];
+    while (lo < hi) {
+        uint32_t mid = (lo + hi) >> 1;
+        const HouseFieldEntry* fe = &g_house_fields[mid];
+        if (fe->x < ux || (fe->x == ux && fe->y < uy)) {
+            lo = mid + 1;
+        } else if (fe->x > ux || (fe->x == ux && fe->y > uy)) {
+            hi = mid;
+        } else {
+            return &g_houses[fe->house_index];
         }
     }
     return 0;
@@ -213,7 +405,20 @@ House* house_find_by_tile(int x, int y, int z)
 
 House* house_find_by_door(int x, int y, int z, int* door_index)
 {
-    for (int i = 0; i < g_house_count; ++i) {
+    House* th = house_find_by_tile(x, y, z);
+    if (th) {
+        for (uint8_t d = 0; d < th->door_count; ++d) {
+            if (th->doors[d].x == (uint16_t)x &&
+                th->doors[d].y == (uint16_t)y &&
+                th->doors[d].z == (uint8_t)z) {
+                if (door_index) *door_index = (int)d;
+                return th;
+            }
+        }
+    }
+    /* Check Rookgaard starter houses (indices 0..2) */
+    int limit = g_house_count < 3 ? g_house_count : 3;
+    for (int i = 0; i < limit; ++i) {
         House* h = &g_houses[i];
         for (uint8_t d = 0; d < h->door_count; ++d) {
             if (h->doors[d].x == (uint16_t)x &&
@@ -237,6 +442,9 @@ House* house_find_facing(int player_x, int player_y, int player_z, uint8_t playe
 
     int door_idx = -1;
     House* h = house_find_by_door(player_x + dx, player_y + dy, player_z, &door_idx);
+    if (h) return h;
+
+    h = house_find_by_tile(player_x + dx, player_y + dy, player_z);
     if (h) return h;
 
     for (int i = 0; i < g_house_count; ++i) {
@@ -450,6 +658,9 @@ int houses_save(void)
 
     for (int i = 0; i < g_house_count; ++i) {
         const House* h = &g_houses[i];
+        if (i >= 3 && !h->owner[0] && h->guest_count == 0 && h->subowner_count == 0) {
+            continue;
+        }
         fprintf(f, "ID = %u\n", (unsigned)h->id);
         fprintf(f, "Owner = \"%s\"\n", h->owner);
         fprintf(f, "PaidUntil = %u\n", (unsigned)h->paid_until);

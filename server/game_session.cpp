@@ -593,11 +593,11 @@ static void add_monster(NetMsgWriter* w, GameSession* viewer,
 }
 
 static void add_npc(NetMsgWriter* w, GameSession* viewer,
-                    const Npc* npc, uint8_t npc_slot)
+                    const Npc* npc, uint16_t npc_slot)
 {
     const NpcDefinition* type = npc->definition;
-    uint64_t mask = static_cast<uint64_t>(1) << npc_slot;
-    if (viewer->known_npcs & mask) {
+    uint64_t mask = static_cast<uint64_t>(1) << (npc_slot & 63);
+    if (viewer->known_npcs[npc_slot >> 6] & mask) {
         nmw_u16(w, CREATURE_KNOWN);
         nmw_u32(w, npc->id);
     } else {
@@ -605,7 +605,7 @@ static void add_npc(NetMsgWriter* w, GameSession* viewer,
         nmw_u32(w, 0);                      /* stable NPC slot forgets nobody */
         nmw_u32(w, npc->id);
         nmw_string(w, type->name);
-        viewer->known_npcs |= mask;
+        viewer->known_npcs[npc_slot >> 6] |= mask;
     }
     nmw_u8(w, 100);                         /* NPCs are not combat targets */
     nmw_u8(w, npc->dir);
@@ -649,8 +649,47 @@ enum TileThingKind {
 
 struct TileThing {
     uint8_t kind;
-    uint8_t index;
+    uint16_t index;
 };
+
+static void get_npc_x_range(const GameWorld* world, int z,
+                            int min_x, int max_x,
+                            int* out_start, int* out_end)
+{
+    if (!world || world->npc_count == 0 || z < 0 || z >= 16) {
+        *out_start = 0;
+        *out_end = 0;
+        return;
+    }
+    if (world->npc_moved) {
+        *out_start = 0;
+        *out_end = (int)world->npc_count;
+        return;
+    }
+    int lo = (int)world->npc_z_start[z];
+    int hi = (int)world->npc_z_end[z];
+    int left = lo, right = hi;
+    while (left < right) {
+        int mid = (left + right) >> 1;
+        if ((int)world->npcs[mid].x < min_x) {
+            left = mid + 1;
+        } else {
+            right = mid;
+        }
+    }
+    int s_idx = left;
+    right = hi;
+    while (left < right) {
+        int mid = (left + right) >> 1;
+        if ((int)world->npcs[mid].x <= max_x) {
+            left = mid + 1;
+        } else {
+            right = mid;
+        }
+    }
+    *out_start = s_idx;
+    *out_end = left;
+}
 
 static int compose_tile(const GameWorld* world, int x, int y, int z,
                         const WorldMapTile* tile, TileThing things[WORLD_MAP_TILE_ITEMS])
@@ -660,21 +699,23 @@ static int compose_tile(const GameWorld* world, int x, int y, int z,
         if (tile->items[i].id != 0 &&
             (tile->items[i].flags & WORLD_MAP_ITEM_BEFORE_CREATURE)) {
             things[count].kind = TILE_THING_WORLD;
-            things[count++].index = (uint8_t)i;
+            things[count++].index = (uint16_t)i;
         }
     }
     for (int i = 0; i < world->session_count && count < WORLD_MAP_TILE_ITEMS; ++i) {
         const GameSession* player = &world->sessions[i];
         if (player->logged_in && player->x == x && player->y == y && player->z == z) {
             things[count].kind = TILE_THING_PLAYER;
-            things[count++].index = (uint8_t)i;
+            things[count++].index = (uint16_t)i;
         }
     }
-    for (int i = 0; i < world->npc_count && count < WORLD_MAP_TILE_ITEMS; ++i) {
+    int npc_start = 0, npc_end = 0;
+    get_npc_x_range(world, z, x, x, &npc_start, &npc_end);
+    for (int i = npc_start; i < npc_end && count < WORLD_MAP_TILE_ITEMS; ++i) {
         const Npc* npc = &world->npcs[i];
         if (npc->active && npc->x == x && npc->y == y && npc->z == z) {
             things[count].kind = TILE_THING_NPC;
-            things[count++].index = (uint8_t)i;
+            things[count++].index = (uint16_t)i;
         }
     }
     for (int i = 0; i < MAX_MONSTERS && count < WORLD_MAP_TILE_ITEMS; ++i) {
@@ -682,21 +723,21 @@ static int compose_tile(const GameWorld* world, int x, int y, int z,
         if (monster->active && monster->x == x && monster->y == y &&
             monster->z == z) {
             things[count].kind = TILE_THING_MONSTER;
-            things[count++].index = (uint8_t)i;
+            things[count++].index = (uint16_t)i;
         }
     }
     for (int i = world->floor_count - 1;
          i >= 0 && count < WORLD_MAP_TILE_ITEMS; --i) {
         if (floor_item_at(&world->floor_items[i], x, y, z)) {
             things[count].kind = TILE_THING_FLOOR;
-            things[count++].index = (uint8_t)i;
+            things[count++].index = (uint16_t)i;
         }
     }
     for (int i = 0; i < tile->count && count < WORLD_MAP_TILE_ITEMS; ++i) {
         if (tile->items[i].id != 0 &&
             !(tile->items[i].flags & WORLD_MAP_ITEM_BEFORE_CREATURE)) {
             things[count].kind = TILE_THING_WORLD;
-            things[count++].index = (uint8_t)i;
+            things[count++].index = (uint16_t)i;
         }
     }
     return count;
@@ -718,7 +759,7 @@ static void add_tile(NetMsgWriter* w, GameSession* viewer, int x, int y, int z,
                     thing->index);
         } else if (thing->kind == TILE_THING_MONSTER) {
             add_monster(w, viewer, &viewer->world->monsters[thing->index],
-                        thing->index);
+                        (uint8_t)thing->index);
         } else {
             inventory_write_item(w, &viewer->world->floor_items[thing->index].item);
         }
@@ -763,7 +804,7 @@ static void broadcast_tile_refresh(GameWorld* world, int x, int y, int z,
 }
 
 static int tile_stack_position(const GameWorld* world, int x, int y, int z,
-                               uint8_t kind, uint8_t index)
+                               uint8_t kind, uint16_t index)
 {
     WorldMapTile tile;
     if (!get_tile(world, x, y, z, &tile)) {
@@ -1394,7 +1435,9 @@ static int tile_has_creature(const GameWorld* world, int x, int y, int z)
             return 1;
         }
     }
-    for (int i = 0; i < world->npc_count; ++i) {
+    int npc_start = 0, npc_end = 0;
+    get_npc_x_range(world, z, x, x, &npc_start, &npc_end);
+    for (int i = npc_start; i < npc_end; ++i) {
         const Npc* npc = &world->npcs[i];
         if (npc->active && npc->x == x && npc->y == y && npc->z == z) {
             return 1;
@@ -2085,8 +2128,21 @@ static void do_step(GameSession* s, uint8_t dir, uint32_t now)
                 s->next_energy_ms = now + 2500;
                 break;
             }
-            /* Magic Forcefield / Teleporter (1949 or 1387) */
-            if (tid == 1949 || tid == 1387) {
+            /* Magic Forcefield / Teleporter (1949, 1387, 452, 430) */
+            if (tid == 1949 || tid == 1387 || tid == 452 || tid == 430) {
+                uint16_t pdx = 0, pdy = 0;
+                uint8_t pdz = 0, pset_start = 0;
+                if (world_map_find_portal(nx, ny, z, &pdx, &pdy, &pdz, &pset_start)) {
+                    if (pset_start) {
+                        s->temple_x = pdx;
+                        s->temple_y = pdy;
+                        s->temple_z = pdz;
+                    }
+                    broadcast_magic_effect(s, nx, ny, z, 11);
+                    teleport_player(s, pdx, pdy, pdz);
+                    broadcast_magic_effect(s, pdx, pdy, pdz, 11);
+                    return;
+                }
                 for (size_t tp = 0; tp < sizeof(g_teleport_portals)/sizeof(g_teleport_portals[0]); ++tp) {
                     if (g_teleport_portals[tp].src_x == nx &&
                         g_teleport_portals[tp].src_y == ny &&
@@ -2372,7 +2428,7 @@ static void broadcast_npc_turn(GameWorld* world, int slot, uint8_t dir)
 {
     Npc* npc = &world->npcs[slot];
     int stack = tile_stack_position(world, npc->x, npc->y, npc->z,
-                                    TILE_THING_NPC, (uint8_t)slot);
+                                    TILE_THING_NPC, (uint16_t)slot);
     if (stack < 0) {
         return;
     }
@@ -2538,7 +2594,10 @@ static void handle_npc_speech(GameSession* speaker, const char* text,
 {
     GameWorld* world = speaker->world;
     release_stale_npc_focus(world, now);
-    for (int i = 0; i < world->npc_count; ++i) {
+    int npc_start = 0, npc_end = 0;
+    get_npc_x_range(world, speaker->z, (int)speaker->x - 3, (int)speaker->x + 3,
+                    &npc_start, &npc_end);
+    for (int i = npc_start; i < npc_end; ++i) {
         Npc* npc = &world->npcs[i];
         if (!npc->active || npc->z != speaker->z) {
             continue;
@@ -2562,7 +2621,7 @@ static void handle_npc_speech(GameSession* speaker, const char* text,
         }
 
         if (situation != NPC_SITUATION_BUSY && npc->definition &&
-            is_banker_npc(npc->definition->name)) {
+            (npc->definition->is_banker || is_banker_npc(npc->definition->name))) {
             int handled_bank = 0;
             char bank_reply[256];
             bank_reply[0] = 0;
@@ -3550,7 +3609,7 @@ static int teleport_npc(GameWorld* world, int slot, int nx, int ny, int nz)
         return 0;
     }
     int old_stack = tile_stack_position(world, npc->x, npc->y, npc->z,
-                                        TILE_THING_NPC, (uint8_t)slot);
+                                        TILE_THING_NPC, (uint16_t)slot);
     uint16_t ox = npc->x, oy = npc->y, oz = npc->z;
     if (old_stack >= 0) {
         for (int i = 0; i < world->session_count; ++i) {
@@ -3571,6 +3630,7 @@ static int teleport_npc(GameWorld* world, int slot, int nx, int ny, int nz)
     npc->x = (uint16_t)nx;
     npc->y = (uint16_t)ny;
     npc->z = (uint8_t)nz;
+    world->npc_moved = 1;
 
     broadcast_magic_effect_world(world, nx, ny, nz, EFFECT_PUFF);
     broadcast_tile_refresh(world, nx, ny, nz, 0);
@@ -5387,7 +5447,9 @@ static int floor_can_add(const GameSession* s, int x, int y, int z,
             ++visible_prefix;
         }
     }
-    for (int i = 0; i < world->npc_count; ++i) {
+    int npc_start = 0, npc_end = 0;
+    get_npc_x_range(world, z, x, x, &npc_start, &npc_end);
+    for (int i = npc_start; i < npc_end; ++i) {
         const Npc* npc = &world->npcs[i];
         if (npc->active && npc->x == x && npc->y == y && npc->z == z) {
             ++visible_prefix;
@@ -6623,7 +6685,9 @@ static int tile_has_creature_at(const GameWorld* world, int x, int y, int z)
             return 1;
         }
     }
-    for (int i = 0; i < world->npc_count; ++i) {
+    int npc_start = 0, npc_end = 0;
+    get_npc_x_range(world, z, x, x, &npc_start, &npc_end);
+    for (int i = npc_start; i < npc_end; ++i) {
         const Npc* npc = &world->npcs[i];
         if (npc->active && npc->x == x && npc->y == y && npc->z == z) {
             return 1;
@@ -6757,6 +6821,46 @@ static int use_quest_chest(GameSession* s, int x, int y, int z)
             send_text(s, MESSAGE_EVENT_DEFAULT, msg);
             return 1;
         }
+    }
+
+    uint16_t sec_quest_id = 0;
+    uint16_t sec_items[8];
+    uint8_t sec_counts[8];
+    uint16_t sec_actions[8];
+    int sec_n = 0;
+    if (world_map_get_quest_chest(x, y, z, &sec_quest_id, sec_items, sec_counts, sec_actions, &sec_n) &&
+        sec_n > 0 && sec_quest_id > 0) {
+        uint8_t qid8 = (uint8_t)(sec_quest_id & 0xFFu);
+        uint8_t byte_idx = qid8 / 8;
+        uint8_t bit_mask = (uint8_t)(1u << (qid8 % 8));
+        if (s->quests_completed[byte_idx] & bit_mask) {
+            send_text(s, MESSAGE_EVENT_DEFAULT, "It is empty.");
+            return 1;
+        }
+        s->quests_completed[byte_idx] |= bit_mask;
+        if (s->player_index < ACCOUNT_COUNT && s->world->characters[s->player_index].initialized) {
+            s->world->characters[s->player_index].quests_completed[byte_idx] |= bit_mask;
+        }
+        for (int ri = 0; ri < sec_n; ++ri) {
+            player_give_or_drop_item_with_action(s, sec_items[ri], sec_counts[ri] ? sec_counts[ri] : 1, sec_actions[ri]);
+        }
+        NetMsgWriter inv_w;
+        out_begin(&inv_w);
+        append_container_window_sync(s, &inv_w, 1);
+        inventory_write_state(&s->inventory, &inv_w);
+        add_stats(&inv_w, s);
+        out_send(s, &inv_w);
+
+        char reward_name[64] = "a reward";
+        world_map_item_name(sec_items[0], reward_name, sizeof(reward_name));
+        char msg[128];
+        if (sec_counts[0] > 1) {
+            snprintf(msg, sizeof(msg), "You have found %u %ss.", (unsigned)sec_counts[0], reward_name);
+        } else {
+            snprintf(msg, sizeof(msg), "You have found a %s.", reward_name);
+        }
+        send_text(s, MESSAGE_EVENT_DEFAULT, msg);
+        return 1;
     }
     return 0;
 }
@@ -7062,13 +7166,18 @@ static int use_world_item(GameSession* s, int x, int y, int z,
 
     /* Level doors (Gates of Expertise) */
     if (is_level_door(item.id)) {
-        uint16_t req_level = 8;
-        for (size_t ld = 0; ld < sizeof(g_level_door_defs)/sizeof(g_level_door_defs[0]); ++ld) {
-            if (g_level_door_defs[ld].x == x &&
-                g_level_door_defs[ld].y == y &&
-                g_level_door_defs[ld].z == z) {
-                req_level = g_level_door_defs[ld].req_level;
-                break;
+        uint16_t req_level = 0;
+        uint16_t req_quest = 0;
+        world_map_get_door_info(x, y, z, 0, &req_level, &req_quest);
+        if (req_level == 0) {
+            req_level = 8;
+            for (size_t ld = 0; ld < sizeof(g_level_door_defs)/sizeof(g_level_door_defs[0]); ++ld) {
+                if (g_level_door_defs[ld].x == x &&
+                    g_level_door_defs[ld].y == y &&
+                    g_level_door_defs[ld].z == z) {
+                    req_level = g_level_door_defs[ld].req_level;
+                    break;
+                }
             }
         }
         int is_closed = (item.id % 2 == 0) || (item.id == 1687) || (item.id == 1696);
@@ -7087,14 +7196,23 @@ static int use_world_item(GameSession* s, int x, int y, int z,
     /* House Doors */
     int house_door_idx = -1;
     House* house = house_find_by_door(x, y, z, &house_door_idx);
-    if (house) {
+    if (house && (house->doors[house_door_idx].closed_id != 0 ||
+                  world_map_keydoor_target(item.id) != 0 ||
+                  world_map_change_target(item.id) != 0)) {
         int is_closed = (item.id == house->doors[house_door_idx].closed_id || (item.flags & WORLD_MAP_ITEM_BLOCKS));
         if (is_closed) {
             if (!house_can_open_door(house, house_door_idx, s->name)) {
                 send_text(s, MESSAGE_EVENT_DEFAULT, "The door seems to be sealed against unwanted intruders.");
                 return 1;
             }
-            uint16_t open_id = house->doors[house_door_idx].open_id ? house->doors[house_door_idx].open_id : (item.id + 1);
+            uint16_t open_id = house->doors[house_door_idx].open_id;
+            if (!open_id) open_id = world_map_change_target(item.id);
+            if (!open_id) {
+                uint16_t kd = world_map_keydoor_target(item.id);
+                if (kd) open_id = world_map_change_target(kd);
+                if (!open_id) open_id = kd;
+            }
+            if (!open_id) open_id = (uint16_t)(item.id + 1);
             if (transform_world_item(s->world, x, y, z, item_index, item.id, open_id, now)) {
                 broadcast_tile_refresh(s->world, x, y, z, 0);
                 return 1;
@@ -7104,7 +7222,10 @@ static int use_world_item(GameSession* s, int x, int y, int z,
                 send_text(s, MESSAGE_EVENT_DEFAULT, "An obstacle is in the way.");
                 return 1;
             }
-            uint16_t closed_id = house->doors[house_door_idx].closed_id ? house->doors[house_door_idx].closed_id : (item.id - 1);
+            uint16_t closed_id = house->doors[house_door_idx].closed_id;
+            if (!closed_id) closed_id = world_map_change_target(item.id);
+            if (!closed_id) closed_id = world_map_keydoor_target(item.id);
+            if (!closed_id) closed_id = (uint16_t)(item.id - 1);
             if (transform_world_item(s->world, x, y, z, item_index, item.id, closed_id, now)) {
                 broadcast_tile_refresh(s->world, x, y, z, 0);
                 return 1;
@@ -8322,12 +8443,15 @@ static void handle_use_item_ex(GameSession* s, NetMsgReader* r, uint32_t now)
             }
 
             uint16_t required_key = 0;
-            for (size_t km = 0; km < sizeof(g_key_door_mappings)/sizeof(g_key_door_mappings[0]); ++km) {
-                if (g_key_door_mappings[km].x == to_x &&
-                    g_key_door_mappings[km].y == to_y &&
-                    g_key_door_mappings[km].z == to_z) {
-                    required_key = g_key_door_mappings[km].key_number;
-                    break;
+            world_map_get_door_info(to_x, to_y, to_z, &required_key, 0, 0);
+            if (required_key == 0) {
+                for (size_t km = 0; km < sizeof(g_key_door_mappings)/sizeof(g_key_door_mappings[0]); ++km) {
+                    if (g_key_door_mappings[km].x == to_x &&
+                        g_key_door_mappings[km].y == to_y &&
+                        g_key_door_mappings[km].z == to_z) {
+                        required_key = g_key_door_mappings[km].key_number;
+                        break;
+                    }
                 }
             }
 
@@ -10801,8 +10925,12 @@ int game_world_init(GameWorld* world, GameSession* sessions,
     if (!npc_catalog_ready() || npc_catalog_count() > MAX_NPCS) {
         return 0;
     }
-    world->npc_count = (uint8_t)npc_catalog_count();
-    for (uint8_t i = 0; i < world->npc_count; ++i) {
+    world->npc_count = (uint16_t)npc_catalog_count();
+    for (int z = 0; z < 16; ++z) {
+        world->npc_z_start[z] = world->npc_count;
+        world->npc_z_end[z] = world->npc_count;
+    }
+    for (uint16_t i = 0; i < world->npc_count; ++i) {
         const NpcDefinition* definition = npc_catalog_at(i);
         int in_rook = definition &&
                       definition->home_x >= ROOKGAARD_MIN_X &&
@@ -10829,6 +10957,12 @@ int game_world_init(GameWorld* world, GameSession* sessions,
         npc->x = definition->home_x;
         npc->y = definition->home_y;
         npc->z = definition->home_z;
+        if (npc->z < 16) {
+            if (world->npc_z_start[npc->z] == world->npc_count) {
+                world->npc_z_start[npc->z] = i;
+            }
+            world->npc_z_end[npc->z] = (uint16_t)(i + 1);
+        }
     }
     for (uint8_t i = 0; i < world->session_count; ++i) {
         game_session_init(&sessions[i], world, i);
@@ -10837,6 +10971,7 @@ int game_world_init(GameWorld* world, GameSession* sessions,
         House* house = house_get_by_index(h);
         if (!house) continue;
         for (int d = 0; d < house->door_count; ++d) {
+            if (house->doors[d].closed_id == 0) continue;
             WorldMapTile tile;
             int found_door = 0;
             if (get_tile(world, house->doors[d].x, house->doors[d].y, house->doors[d].z, &tile)) {
@@ -12318,6 +12453,124 @@ static const RaidDefinition g_world_raids[] = {
     }
 };
 
+static int trigger_evt_raid(GameWorld* world, const char* name, uint32_t now)
+{
+    if (!name || !name[0]) return 0;
+    for (const char* p = name; *p; ++p) {
+        if (*p == '/' || *p == '\\' || *p == '.') return 0;
+    }
+    char path[256];
+    snprintf(path, sizeof(path), "data/realots-map/mon/%s.evt", name);
+    FILE* f = fopen(path, "rb");
+    if (!f) {
+        snprintf(path, sizeof(path), "../data/realots-map/mon/%s.evt", name);
+        f = fopen(path, "rb");
+    }
+    if (!f) return 0;
+
+    char line[512];
+    uint16_t cur_x = 0, cur_y = 0;
+    uint8_t cur_z = 7;
+    int spread = 6;
+    int cur_race = 0;
+    int broadcast_sent = 0;
+    int spawned_total = 0;
+
+    while (fgets(line, sizeof(line), f)) {
+        char* p = line;
+        while (*p == ' ' || *p == '\t') ++p;
+        if (*p == '#' || *p == '\r' || *p == '\n' || *p == 0) continue;
+
+        if (strncmp(p, "Message", 7) == 0) {
+            const char* q1 = strchr(p, '"');
+            if (q1) {
+                ++q1;
+                const char* q2 = strchr(q1, '"');
+                if (q2 && q2 > q1) {
+                    char msg[256];
+                    size_t len = (size_t)(q2 - q1);
+                    if (len >= sizeof(msg)) len = sizeof(msg) - 1;
+                    memcpy(msg, q1, len);
+                    msg[len] = 0;
+                    broadcast_server_message(world, 0x12, msg);
+                    broadcast_sent = 1;
+                }
+            }
+        } else if (strncmp(p, "Position", 8) == 0) {
+            const char* br = strchr(p, '[');
+            unsigned px = 0, py = 0, pz = 7;
+            if (br && sscanf(br, "[%u,%u,%u]", &px, &py, &pz) == 3) {
+                cur_x = (uint16_t)px;
+                cur_y = (uint16_t)py;
+                cur_z = (uint8_t)pz;
+            }
+        } else if (strncmp(p, "Spread", 6) == 0) {
+            const char* eq = strchr(p, '=');
+            if (eq) {
+                spread = atoi(eq + 1);
+                if (spread < 1) spread = 1;
+                if (spread > 15) spread = 15;
+            }
+        } else if (strncmp(p, "Race", 4) == 0) {
+            const char* eq = strchr(p, '=');
+            if (eq) cur_race = atoi(eq + 1);
+        } else if (strncmp(p, "Count", 5) == 0) {
+            const char* eq = strchr(p, '=');
+            int cmin = 1, cmax = 1;
+            if (eq) {
+                const char* par = strchr(eq, '(');
+                if (par && sscanf(par, "(%d,%d)", &cmin, &cmax) == 2) {
+                    if (cmax < cmin) cmax = cmin;
+                } else {
+                    cmin = cmax = atoi(eq + 1);
+                }
+            }
+            if (cur_race > 0 && cur_x > 0 && cur_y > 0) {
+                const MonsterDefinition* mdef = monster_catalog_find_race((uint16_t)cur_race);
+                if (mdef) {
+                    int count = cmin;
+                    if (cmax > cmin) {
+                        count = cmin + (int)(world_random(world) % (uint32_t)(cmax - cmin + 1));
+                    }
+                    if (count > 8) count = 8;
+                    for (int c = 0; c < count; ++c) {
+                        int free_slot = -1;
+                        for (int m = 0; m < MAX_MONSTERS; ++m) {
+                            if (!world->monsters[m].active) {
+                                free_slot = m;
+                                break;
+                            }
+                        }
+                        if (free_slot < 0) break;
+                        for (int attempt = 0; attempt < 24; ++attempt) {
+                            int dx = (int)(world_random(world) % (uint32_t)(spread * 2 + 1)) - spread;
+                            int dy = (int)(world_random(world) % (uint32_t)(spread * 2 + 1)) - spread;
+                            int tx = (int)cur_x + dx;
+                            int ty = (int)cur_y + dy;
+                            if (tx >= 0 && tx <= 65535 && ty >= 0 && ty <= 65535 &&
+                                tile_is_walkable(world, tx, ty, cur_z) &&
+                                !tile_has_creature_at(world, tx, ty, cur_z) &&
+                                !tile_is_protection_zone(world, tx, ty, cur_z)) {
+                                initialize_monster_at(world, (uint8_t)free_slot, mdef, (uint16_t)tx, (uint16_t)ty, cur_z, MONSTER_HOME_NONE, now);
+                                broadcast_magic_effect_world(world, (uint16_t)tx, (uint16_t)ty, cur_z, EFFECT_PUFF);
+                                spawned_total++;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    fclose(f);
+    if (spawned_total > 0 && !broadcast_sent) {
+        char msg[128];
+        snprintf(msg, sizeof(msg), "Raid event '%s' has begun!", name);
+        broadcast_server_message(world, 0x12, msg);
+    }
+    return spawned_total > 0;
+}
+
 int trigger_world_raid(GameWorld* world, const char* name, uint32_t now)
 {
     if (!world) return 0;
@@ -12331,6 +12584,9 @@ int trigger_world_raid(GameWorld* world, const char* name, uint32_t now)
                 raid = &g_world_raids[i];
                 break;
             }
+        }
+        if (!raid) {
+            return trigger_evt_raid(world, name, now);
         }
     }
     if (!raid) return 0;

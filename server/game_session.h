@@ -240,7 +240,7 @@ struct GameSession {
     uint8_t  dir;                   /* 0 north, 1 east, 2 south, 3 west */
     uint8_t  known_players;         /* player descriptions known by identity */
     uint32_t known_monsters[MAX_MONSTERS]; /* id last described for each slot */
-    uint64_t known_npcs;            /* stable source NPC identities by slot */
+    uint64_t known_npcs[(MAX_NPCS + 63) / 64]; /* stable source NPC identities by slot */
     uint16_t looktype;
     uint8_t  look_head;
     uint8_t  look_body;
@@ -366,7 +366,10 @@ struct GameWorld {
     uint16_t monster_home_count;
     uint32_t next_monster_home_tick_ms;
     Npc npcs[MAX_NPCS];
-    uint8_t npc_count;
+    uint16_t npc_count;
+    uint16_t npc_z_start[16];
+    uint16_t npc_z_end[16];
+    uint8_t npc_moved;
     WorldItemChange item_changes[WORLD_ITEM_CHANGE_CAPACITY];
     uint16_t item_change_limit;
     CharacterRuntimeState characters[ACCOUNT_COUNT];

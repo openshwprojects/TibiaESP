@@ -7,23 +7,25 @@
 #include <stdint.h>
 #include <stddef.h>
 
-#define MAX_HOUSES              32
+#define MAX_HOUSES              900
+#define MAX_HOUSE_FIELDS        40960
 #define MAX_HOUSE_NAME_LEN      32
 #define MAX_HOUSE_OWNER_LEN     32
-#define MAX_HOUSE_GUESTS        16
+#define MAX_HOUSE_GUESTS        8
 #define MAX_HOUSE_SUBOWNERS     4
-#define MAX_HOUSE_DOORS         4
-#define MAX_HOUSE_TILES         64
-#define MAX_DOOR_TEXT_LEN       256
+#define MAX_HOUSE_DOORS         2
+#define MAX_DOOR_TEXT_LEN       128
 
 /* NameDoor Item IDs in 7.72 */
 #define ITEM_HOUSE_DOOR_CLOSED  1640
 #define ITEM_HOUSE_DOOR_OPEN    1641
 
-struct HouseTile {
+struct HouseFieldEntry {
     uint16_t x;
     uint16_t y;
     uint8_t  z;
+    uint8_t  pad;
+    uint16_t house_index;
 };
 
 struct HouseDoor {
@@ -58,7 +60,6 @@ struct House {
     uint16_t max_y;
     uint8_t  min_z;
     uint8_t  max_z;
-    HouseTile tiles[MAX_HOUSE_TILES];
 };
 
 /* Lifecycle & persistence */

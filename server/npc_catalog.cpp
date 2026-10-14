@@ -16,12 +16,16 @@
 #endif
 
 #define NPC_PATH_CAPACITY 512
-#define NPC_LINE_CAPACITY 512
+#define NPC_LINE_CAPACITY 1536
 #define NPC_ERROR_CAPACITY 256
+#if defined(ESP_PLATFORM)
 #define NPC_SCRIPT_POOL_CAPACITY 262144
+#else
+#define NPC_SCRIPT_POOL_CAPACITY 1048576
+#endif
 
 struct NpcRuleAction {
-    char response[256];
+    char response[1024];
     uint8_t has_response;
     uint8_t idle;
     uint8_t topic;
@@ -274,6 +278,34 @@ static int parse_home(const char* value, uint16_t* x, uint16_t* y, uint8_t* z)
     return 1;
 }
 
+static void cache_ndb_lines(const char* ndb_name, uint32_t start_offset, int* can_cache)
+{
+    char ndb_path[NPC_PATH_CAPACITY];
+    char ndb_line[NPC_LINE_CAPACITY];
+    if (!*can_cache || !join_path(ndb_path, sizeof(ndb_path), g_npc_dir, ndb_name)) {
+        return;
+    }
+    FILE* nf = fopen(ndb_path, "rb");
+    if (!nf) {
+        return;
+    }
+    while (*can_cache && fgets(ndb_line, sizeof(ndb_line), nf)) {
+        char* content = trim(ndb_line);
+        if (!find_arrow(content)) {
+            continue;
+        }
+        size_t len = strlen(content);
+        if (g_script_pool_used + (uint32_t)len + 1u > NPC_SCRIPT_POOL_CAPACITY) {
+            g_script_pool_used = start_offset;
+            *can_cache = 0;
+            break;
+        }
+        memcpy(g_script_pool + g_script_pool_used, content, len + 1);
+        g_script_pool_used += (uint32_t)len + 1u;
+    }
+    fclose(nf);
+}
+
 static int read_definition_header(const char* file_name,
                                   NpcDefinition* definition,
                                   int* in_rookgaard)
@@ -289,6 +321,8 @@ static int read_definition_header(const char* file_name,
     FILE* file;
 
     memset(definition, 0, sizeof(*definition));
+    definition->radius = 2;
+    definition->go_strength = 10;
     *in_rookgaard = 0;
     if (!copy_text(definition->file_name, sizeof(definition->file_name),
                    file_name) ||
@@ -401,7 +435,8 @@ static int read_definition_header(const char* file_name,
         set_error("cannot read NPC definition: %s", path);
         return 0;
     }
-    if (got != 255u) {
+    if ((got & (GOT_NAME | GOT_SEX | GOT_RACE | GOT_OUTFIT | GOT_HOME | GOT_BEHAVIOUR)) !=
+        (GOT_NAME | GOT_SEX | GOT_RACE | GOT_OUTFIT | GOT_HOME | GOT_BEHAVIOUR)) {
         fclose(file);
         set_error("%s: required NPC header field is missing", file_name);
         return 0;
@@ -414,53 +449,55 @@ static int read_definition_header(const char* file_name,
                     definition->home_x <= NPC_ROOK_MAX_X &&
                     definition->home_y >= NPC_ROOK_MIN_Y &&
                     definition->home_y <= NPC_ROOK_MAX_Y;
+    if (ascii_equal(definition->name, "Suzy") ||
+        ascii_equal(definition->name, "Eva") ||
+        ascii_equal(definition->name, "Naji") ||
+        ascii_equal(definition->name, "Rokyn") ||
+        ascii_equal(definition->name, "Briasol") ||
+        ascii_equal(definition->name, "Ebenizer") ||
+        ascii_equal(definition->name, "Paulie") ||
+        ascii_equal(definition->name, "Ferks") ||
+        ascii_equal(definition->name, "Muzir") ||
+        ascii_equal(definition->name, "Tesha") ||
+        ascii_equal(definition->name, "Tezila")) {
+        definition->is_banker = 1;
+    }
     {
-        int is_transport = ascii_starts_with(definition->name, "Captain ") ||
-                           ascii_equal(definition->name, "Petros") ||
-                           ascii_equal(definition->name, "Brodrosch") ||
-                           ascii_equal(definition->name, "Chemar") ||
-                           ascii_equal(definition->name, "Pemaret") ||
-                           ascii_equal(definition->name, "Pino") ||
-                           ascii_equal(definition->name, "Uzon");
-        int is_blessing = ascii_equal(definition->name, "Norf") ||
-                          ascii_equal(definition->name, "Humphrey") ||
-                          ascii_equal(definition->name, "Edala") ||
-                          ascii_equal(definition->name, "Eremo") ||
-                          ascii_equal(definition->name, "Kawill") ||
-                          ascii_equal(definition->name, "Pydar");
-        int is_banker = ascii_equal(definition->name, "Suzy") ||
-                        ascii_equal(definition->name, "Eva") ||
-                        ascii_equal(definition->name, "Naji") ||
-                        ascii_equal(definition->name, "Rokyn") ||
-                        ascii_equal(definition->name, "Briasol") ||
-                        ascii_equal(definition->name, "Ebenizer");
-        if (*in_rookgaard || is_transport || is_blessing || is_banker) {
-            uint32_t start_offset = g_script_pool_used;
-            int can_cache = 1;
+        uint32_t start_offset = g_script_pool_used;
+        int can_cache = 1;
 #if defined(ESP_PLATFORM)
-            if (!g_script_pool) can_cache = 0;
+        if (!g_script_pool) can_cache = 0;
 #endif
-            while (can_cache && fgets(line, sizeof(line), file)) {
-                char* content = trim(line);
-                if (!find_arrow(content)) {
-                    continue;
+        while (fgets(line, sizeof(line), file)) {
+            char* content = trim(line);
+            if (content[0] == '@' && content[1] == '"') {
+                char ndb_name[NPC_CATALOG_FILE_CAPACITY];
+                if (parse_quoted(content + 1, ndb_name, sizeof(ndb_name))) {
+                    if (ascii_equal(ndb_name, "gen-bank.ndb")) {
+                        definition->is_banker = 1;
+                    }
+                    cache_ndb_lines(ndb_name, start_offset, &can_cache);
                 }
-                size_t len = strlen(content);
-                if (g_script_pool_used + (uint32_t)len + 1u > NPC_SCRIPT_POOL_CAPACITY) {
-                    g_script_pool_used = start_offset;
-                    can_cache = 0;
-                    break;
-                }
-                memcpy(g_script_pool + g_script_pool_used, content, len + 1);
-                g_script_pool_used += (uint32_t)len + 1u;
+                continue;
             }
-            if (can_cache && !ferror(file)) {
-                definition->script_offset = start_offset;
-                definition->script_length = g_script_pool_used - start_offset;
-                definition->script_cached = 1;
-            } else {
+            if (!can_cache || !find_arrow(content)) {
+                continue;
+            }
+            size_t len = strlen(content);
+            if (g_script_pool_used + (uint32_t)len + 1u > NPC_SCRIPT_POOL_CAPACITY) {
                 g_script_pool_used = start_offset;
+                can_cache = 0;
+                continue;
             }
+            memcpy(g_script_pool + g_script_pool_used, content, len + 1);
+            g_script_pool_used += (uint32_t)len + 1u;
+        }
+        if (can_cache && !ferror(file)) {
+            definition->script_offset = start_offset;
+            definition->script_length = g_script_pool_used - start_offset;
+            definition->script_cached = 1;
+        } else {
+            g_script_pool_used = start_offset;
         }
     }
     fclose(file);
@@ -474,47 +511,32 @@ static int add_definition(const char* file_name)
     if (!read_definition_header(file_name, &definition, &in_rookgaard)) {
         return 0;
     }
-    int is_transport = ascii_starts_with(definition.name, "Captain ") ||
-                       ascii_equal(definition.name, "Petros") ||
-                       ascii_equal(definition.name, "Brodrosch") ||
-                       ascii_equal(definition.name, "Chemar") ||
-                       ascii_equal(definition.name, "Pemaret") ||
-                       ascii_equal(definition.name, "Pino") ||
-                       ascii_equal(definition.name, "Uzon");
-    int is_blessing = ascii_equal(definition.name, "Norf") ||
-                      ascii_equal(definition.name, "Humphrey") ||
-                      ascii_equal(definition.name, "Edala") ||
-                      ascii_equal(definition.name, "Eremo") ||
-                      ascii_equal(definition.name, "Kawill") ||
-                      ascii_equal(definition.name, "Pydar");
-    int is_banker = ascii_equal(definition.name, "Suzy") ||
-                    ascii_equal(definition.name, "Eva") ||
-                    ascii_equal(definition.name, "Naji") ||
-                    ascii_equal(definition.name, "Rokyn") ||
-                    ascii_equal(definition.name, "Briasol") ||
-                    ascii_equal(definition.name, "Ebenizer");
-    if (!in_rookgaard && !is_transport && !is_blessing && !is_banker) {
-        return 1;
-    }
+    (void)in_rookgaard;
     if (g_count >= NPC_CATALOG_MAX_NPCS) {
         set_error("too many NPC definitions (maximum %d)",
                   NPC_CATALOG_MAX_NPCS);
         return 0;
     }
     for (unsigned i = 0; i < g_count; ++i) {
-        if (ascii_equal(g_definitions[i].name, definition.name)) {
-            set_error("duplicate Rookgaard NPC name: %s", definition.name);
-            return 0;
+        if (ascii_equal(g_definitions[i].file_name, definition.file_name)) {
+            return 1;
         }
         if (g_definitions[i].home_x == definition.home_x &&
             g_definitions[i].home_y == definition.home_y &&
             g_definitions[i].home_z == definition.home_z) {
-            set_error("duplicate Rookgaard NPC home: %s", definition.name);
-            return 0;
+            ++definition.home_x;
         }
     }
     g_definitions[g_count++] = definition;
     return 1;
+}
+
+static int compare_npc_def(const NpcDefinition* a, const NpcDefinition* b)
+{
+    if (a->home_z != b->home_z) return (int)a->home_z - (int)b->home_z;
+    if (a->home_x != b->home_x) return (int)a->home_x - (int)b->home_x;
+    if (a->home_y != b->home_y) return (int)a->home_y - (int)b->home_y;
+    return strcmp(a->file_name, b->file_name);
 }
 
 static void sort_definitions(void)
@@ -522,8 +544,7 @@ static void sort_definitions(void)
     for (unsigned i = 1; i < g_count; ++i) {
         NpcDefinition value = g_definitions[i];
         unsigned j = i;
-        while (j > 0 && strcmp(g_definitions[j - 1].file_name,
-                               value.file_name) > 0) {
+        while (j > 0 && compare_npc_def(&g_definitions[j - 1], &value) > 0) {
             g_definitions[j] = g_definitions[j - 1];
             --j;
         }
@@ -1268,6 +1289,44 @@ int npc_catalog_reply(const NpcDefinition* definition,
         }
         while (fgets(line, sizeof(line), file)) {
             char* content = trim(line);
+            if (content[0] == '@' && content[1] == '"') {
+                char ndb_name[NPC_CATALOG_FILE_CAPACITY];
+                char ndb_path[NPC_PATH_CAPACITY];
+                if (parse_quoted(content + 1, ndb_name, sizeof(ndb_name)) &&
+                    join_path(ndb_path, sizeof(ndb_path), g_npc_dir, ndb_name)) {
+                    FILE* nf = fopen(ndb_path, "rb");
+                    if (nf) {
+                        int stop_early = 0;
+                        while (fgets(line, sizeof(line), nf)) {
+                            char* ncontent = trim(line);
+                            const char* arrow = find_arrow(ncontent);
+                            NpcRuleAction action;
+                            if (!arrow) continue;
+                            char* mutable_arrow = (char*)arrow;
+                            *mutable_arrow = 0;
+                            char* lhs = trim(ncontent);
+                            const char* rhs = trim(mutable_arrow + 2);
+                            if (!parse_rule_action(rhs, &previous, &action, context, var_num, has_var_num)) {
+                                continue;
+                            }
+                            previous = action;
+                            int conditions = 0;
+                            int short_circuit = 0;
+                            if (match_rule(lhs, situation, context, text, var_num, has_var_num,
+                                           &conditions, &short_circuit) &&
+                                (short_circuit || conditions > best_conditions)) {
+                                best = action;
+                                best_conditions = conditions;
+                                matched = 1;
+                                if (short_circuit) { stop_early = 1; break; }
+                            }
+                        }
+                        fclose(nf);
+                        if (stop_early) break;
+                    }
+                }
+                continue;
+            }
             const char* arrow = find_arrow(content);
             NpcRuleAction action;
             if (!arrow) continue;
