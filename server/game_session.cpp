@@ -283,7 +283,7 @@ static int get_tile(const GameWorld* world, int x, int y, int z,
             return 0;
         }
         if (world) {
-            for (int i = 0; i < WORLD_ITEM_CHANGE_CAPACITY; ++i) {
+            for (int i = 0; i < (int)world->item_change_limit; ++i) {
                 const WorldItemChange* change = &world->item_changes[i];
                 if (!change->active || change->x != x || change->y != y ||
                     change->z != z || change->item_index >= tile->count) {
@@ -5852,11 +5852,22 @@ static int world_item_resolve(const GameSession* s, int x, int y, int z,
     return 1;
 }
 
+static void recalc_item_change_limit(GameWorld* world)
+{
+    uint16_t limit = 0;
+    for (int i = 0; i < WORLD_ITEM_CHANGE_CAPACITY; ++i) {
+        if (world->item_changes[i].active) {
+            limit = (uint16_t)(i + 1);
+        }
+    }
+    world->item_change_limit = limit;
+}
+
 static WorldItemChange* find_world_item_change(GameWorld* world,
                                                 int x, int y, int z,
                                                 uint8_t item_index)
 {
-    for (int i = 0; i < WORLD_ITEM_CHANGE_CAPACITY; ++i) {
+    for (int i = 0; i < (int)world->item_change_limit; ++i) {
         WorldItemChange* change = &world->item_changes[i];
         if (change->active && change->x == x && change->y == y &&
             change->z == z && change->item_index == item_index) {
@@ -5888,6 +5899,7 @@ static int transform_world_item(GameWorld* world, int x, int y, int z,
     if (change && to_id == change->original_id &&
         world_map_total_expire_time(to_id) == 0) {
         memset(change, 0, sizeof(*change));
+        recalc_item_change_limit(world);
         return 1;
     }
     if (!change) {
@@ -5901,6 +5913,9 @@ static int transform_world_item(GameWorld* world, int x, int y, int z,
                 change->z = (uint8_t)z;
                 change->item_index = item_index;
                 change->original_id = from_id;
+                if ((uint16_t)(i + 1) > world->item_change_limit) {
+                    world->item_change_limit = (uint16_t)(i + 1);
+                }
                 break;
             }
         }
@@ -6014,7 +6029,7 @@ static int reserve_static_map_transforms(
 }
 
 static void apply_static_map_transforms(
-    const StaticMapTransform* transforms, int count,
+    GameWorld* world, const StaticMapTransform* transforms, int count,
     WorldItemChange* reserved[ROOKGAARD_RAT_BRIDGE_TRANSFORMS], uint32_t now)
 {
     for (int op = 0; op < count; ++op) {
@@ -6040,6 +6055,7 @@ static void apply_static_map_transforms(
         change->expires_at_ms = world_item_change_deadline(
             now, world_map_total_expire_time(transform->to_id));
     }
+    recalc_item_change_limit(world);
 }
 
 static int rookgaard_rat_bridge_tile(int x, int y, int z)
@@ -6164,7 +6180,7 @@ static int use_rookgaard_rat_bridge(GameSession* s, int x, int y, int z,
         evacuate_rookgaard_rat_bridge(s->world, moved, moved_count, now);
     }
     apply_static_map_transforms(
-        transforms, ROOKGAARD_RAT_BRIDGE_TRANSFORMS, reserved, now);
+        s->world, transforms, ROOKGAARD_RAT_BRIDGE_TRANSFORMS, reserved, now);
 
     for (int i = 0; i < moved_count; ++i) {
         send_rat_bridge_player_map(&moved[i]);
@@ -11517,7 +11533,8 @@ void game_world_tick(GameWorld* world, uint32_t now)
     }
     release_stale_npc_focus(world, now);
     process_item_decay(world, now);
-    for (int i = 0; i < WORLD_ITEM_CHANGE_CAPACITY; ++i) {
+    int item_change_cleared = 0;
+    for (int i = 0; i < (int)world->item_change_limit; ++i) {
         WorldItemChange* change = &world->item_changes[i];
         if (!change->active || change->expires_at_ms == 0 ||
             (int32_t)(now - change->expires_at_ms) < 0) {
@@ -11529,12 +11546,16 @@ void game_world_tick(GameWorld* world, uint32_t now)
         int z = change->z;
         if (!target || target == change->original_id) {
             memset(change, 0, sizeof(*change));
+            item_change_cleared = 1;
         } else {
             change->current_id = target;
             change->expires_at_ms = world_item_change_deadline(
                 now, world_map_total_expire_time(target));
         }
         broadcast_tile_refresh(world, x, y, z, 0);
+    }
+    if (item_change_cleared) {
+        recalc_item_change_limit(world);
     }
     process_monster_homes(world, now);
     for (int i = 0; i < MAX_MONSTERS; ++i) {
@@ -11701,7 +11722,7 @@ int game_world_timeout_ms(const GameWorld* world, uint32_t now)
         int32_t decay = (int32_t)(world->next_item_decay_ms - now);
         if (decay < wait) wait = decay;
     }
-    for (int i = 0; i < WORLD_ITEM_CHANGE_CAPACITY; ++i) {
+    for (int i = 0; i < (int)world->item_change_limit; ++i) {
         const WorldItemChange* change = &world->item_changes[i];
         if (change->active && change->expires_at_ms != 0) {
             int32_t expire = (int32_t)(change->expires_at_ms - now);

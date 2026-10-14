@@ -349,6 +349,7 @@ struct GameWorld {
     Npc npcs[MAX_NPCS];
     uint8_t npc_count;
     WorldItemChange item_changes[WORLD_ITEM_CHANGE_CAPACITY];
+    uint16_t item_change_limit;
     CharacterRuntimeState characters[ACCOUNT_COUNT];
     uint32_t next_monster_id;
     uint32_t rng_state;

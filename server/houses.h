@@ -52,6 +52,12 @@ struct House {
     uint8_t  guest_count;
     char     guests[MAX_HOUSE_GUESTS][MAX_HOUSE_OWNER_LEN];
     uint16_t tile_count;
+    uint16_t min_x;
+    uint16_t max_x;
+    uint16_t min_y;
+    uint16_t max_y;
+    uint8_t  min_z;
+    uint8_t  max_z;
     HouseTile tiles[MAX_HOUSE_TILES];
 };
 

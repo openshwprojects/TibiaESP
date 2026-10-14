@@ -676,7 +676,12 @@ def main():
     )
     t_reader = threading.Thread(target=log_reader, args=(proc.stdout,), daemon=True)
     t_reader.start()
-    time.sleep(1.0)
+    start_wait = time.time()
+    while time.time() - start_wait < 8.0:
+        if any("Press Ctrl+C" in line for line in server_logs):
+            break
+        time.sleep(0.05)
+    time.sleep(0.1)
 
     try:
         test_blessings_and_death_penalty(HOST)

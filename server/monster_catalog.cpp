@@ -66,14 +66,15 @@ struct MonsterIndexEntry {
 static MonsterIndexEntry* g_index = NULL;
 static MonsterDefinition* g_definitions = NULL;
 static MonsterHomeDefinition* g_homes = NULL;
+static char* g_file_buffer = NULL;
 #else
 static MonsterIndexEntry g_index[MONSTER_CATALOG_MAX_MONSTERS];
 static MonsterDefinition g_definitions[MONSTER_CATALOG_MAX_MONSTERS];
 static MonsterHomeDefinition g_homes[MONSTER_HOME_CATALOG_MAX_HOMES];
+static char g_file_buffer[MONSTER_FILE_CAPACITY];
 #endif
 static MonsterDefinition g_fallback;
 static char g_monster_dir[MONSTER_PATH_CAPACITY];
-static char g_file_buffer[MONSTER_FILE_CAPACITY];
 static char g_last_error[MONSTER_ERROR_CAPACITY];
 static unsigned g_index_count;
 static unsigned g_loaded_count;
@@ -376,6 +377,14 @@ static void invalidate_catalog(void)
         if (!g_definitions) {
             g_definitions = (MonsterDefinition*)calloc(
                 MONSTER_CATALOG_MAX_MONSTERS, sizeof(MonsterDefinition));
+        }
+    }
+    if (!g_file_buffer) {
+        g_file_buffer = (char*)heap_caps_calloc(
+            MONSTER_FILE_CAPACITY, 1,
+            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!g_file_buffer) {
+            g_file_buffer = (char*)calloc(MONSTER_FILE_CAPACITY, 1);
         }
     }
 #endif
@@ -1443,13 +1452,13 @@ static const MonsterDefinition* load_entry(unsigned index)
         set_error("cannot open monster definition: %s", path);
         return 0;
     }
-    length = fread(g_file_buffer, 1, sizeof(g_file_buffer) - 1, file);
+    length = fread(g_file_buffer, 1, MONSTER_FILE_CAPACITY - 1, file);
     if (ferror(file)) {
         fclose(file);
         set_error("cannot read monster definition: %s", path);
         return 0;
     }
-    if (length == sizeof(g_file_buffer) - 1 && fgetc(file) != EOF) {
+    if (length == MONSTER_FILE_CAPACITY - 1 && fgetc(file) != EOF) {
         fclose(file);
         set_error("monster definition is too large: %s", path);
         return 0;

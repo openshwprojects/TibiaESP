@@ -7,7 +7,12 @@
 #include <stdlib.h>
 #include <ctype.h>
 
+#if defined(ESP_PLATFORM)
+#include <esp_heap_caps.h>
+static House* g_houses = NULL;
+#else
 static House g_houses[MAX_HOUSES];
+#endif
 static int   g_house_count = 0;
 static char  g_owners_file[256];
 
@@ -47,6 +52,21 @@ static void trim_string(char* str)
 static void add_house_tile(House* h, uint16_t x, uint16_t y, uint8_t z)
 {
     if (!h || h->tile_count >= MAX_HOUSE_TILES) return;
+    if (h->tile_count == 0) {
+        h->min_x = x;
+        h->max_x = x;
+        h->min_y = y;
+        h->max_y = y;
+        h->min_z = z;
+        h->max_z = z;
+    } else {
+        if (x < h->min_x) h->min_x = x;
+        if (x > h->max_x) h->max_x = x;
+        if (y < h->min_y) h->min_y = y;
+        if (y > h->max_y) h->max_y = y;
+        if (z < h->min_z) h->min_z = z;
+        if (z > h->max_z) h->max_z = z;
+    }
     h->tiles[h->tile_count].x = x;
     h->tiles[h->tile_count].y = y;
     h->tiles[h->tile_count].z = z;
@@ -126,6 +146,17 @@ static void setup_default_houses(void)
 
 void houses_init(const char* data_dir)
 {
+#if defined(ESP_PLATFORM)
+    if (!g_houses) {
+        g_houses = (House*)heap_caps_calloc(
+            MAX_HOUSES, sizeof(House),
+            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!g_houses) {
+            g_houses = (House*)calloc(MAX_HOUSES, sizeof(House));
+        }
+    }
+    if (!g_houses) return;
+#endif
     setup_default_houses();
     if (data_dir && data_dir[0]) {
         snprintf(g_owners_file, sizeof(g_owners_file), "%s/owners.dat", data_dir);
@@ -158,12 +189,21 @@ House* house_find_by_id(uint32_t id)
 
 House* house_find_by_tile(int x, int y, int z)
 {
+    uint16_t ux = (uint16_t)x;
+    uint16_t uy = (uint16_t)y;
+    uint8_t uz = (uint8_t)z;
     for (int i = 0; i < g_house_count; ++i) {
         House* h = &g_houses[i];
+        if (h->tile_count == 0 ||
+            ux < h->min_x || ux > h->max_x ||
+            uy < h->min_y || uy > h->max_y ||
+            uz < h->min_z || uz > h->max_z) {
+            continue;
+        }
         for (uint16_t t = 0; t < h->tile_count; ++t) {
-            if (h->tiles[t].x == (uint16_t)x &&
-                h->tiles[t].y == (uint16_t)y &&
-                h->tiles[t].z == (uint8_t)z) {
+            if (h->tiles[t].x == ux &&
+                h->tiles[t].y == uy &&
+                h->tiles[t].z == uz) {
                 return h;
             }
         }

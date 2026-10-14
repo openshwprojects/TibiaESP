@@ -18,6 +18,7 @@
 #define NPC_PATH_CAPACITY 512
 #define NPC_LINE_CAPACITY 512
 #define NPC_ERROR_CAPACITY 256
+#define NPC_SCRIPT_POOL_CAPACITY 262144
 
 struct NpcRuleAction {
     char response[256];
@@ -48,11 +49,21 @@ struct NpcRuleAction {
     uint8_t  quest_value;
 };
 
+#if defined(ESP_PLATFORM)
+#include <esp_heap_caps.h>
+static NpcDefinition* g_definitions = NULL;
+static char* g_script_pool = NULL;
+#else
 static NpcDefinition g_definitions[NPC_CATALOG_MAX_NPCS];
+static char g_script_pool[NPC_SCRIPT_POOL_CAPACITY];
+#endif
+static uint32_t g_script_pool_used;
 static char g_npc_dir[NPC_PATH_CAPACITY];
 static char g_last_error[NPC_ERROR_CAPACITY];
 static unsigned g_count;
 static int g_ready;
+
+static const char* find_arrow(char* line);
 
 static char ascii_lower(char c)
 {
@@ -390,8 +401,8 @@ static int read_definition_header(const char* file_name,
         set_error("cannot read NPC definition: %s", path);
         return 0;
     }
-    fclose(file);
     if (got != 255u) {
+        fclose(file);
         set_error("%s: required NPC header field is missing", file_name);
         return 0;
     }
@@ -403,6 +414,50 @@ static int read_definition_header(const char* file_name,
                     definition->home_x <= NPC_ROOK_MAX_X &&
                     definition->home_y >= NPC_ROOK_MIN_Y &&
                     definition->home_y <= NPC_ROOK_MAX_Y;
+    {
+        int is_transport = ascii_starts_with(definition->name, "Captain ") ||
+                           ascii_equal(definition->name, "Petros") ||
+                           ascii_equal(definition->name, "Brodrosch") ||
+                           ascii_equal(definition->name, "Chemar") ||
+                           ascii_equal(definition->name, "Pemaret") ||
+                           ascii_equal(definition->name, "Pino") ||
+                           ascii_equal(definition->name, "Uzon");
+        int is_blessing = ascii_equal(definition->name, "Norf") ||
+                          ascii_equal(definition->name, "Humphrey") ||
+                          ascii_equal(definition->name, "Edala") ||
+                          ascii_equal(definition->name, "Eremo") ||
+                          ascii_equal(definition->name, "Kawill") ||
+                          ascii_equal(definition->name, "Pydar");
+        if (*in_rookgaard || is_transport || is_blessing) {
+            uint32_t start_offset = g_script_pool_used;
+            int can_cache = 1;
+#if defined(ESP_PLATFORM)
+            if (!g_script_pool) can_cache = 0;
+#endif
+            while (can_cache && fgets(line, sizeof(line), file)) {
+                char* content = trim(line);
+                if (!find_arrow(content)) {
+                    continue;
+                }
+                size_t len = strlen(content);
+                if (g_script_pool_used + (uint32_t)len + 1u > NPC_SCRIPT_POOL_CAPACITY) {
+                    g_script_pool_used = start_offset;
+                    can_cache = 0;
+                    break;
+                }
+                memcpy(g_script_pool + g_script_pool_used, content, len + 1);
+                g_script_pool_used += (uint32_t)len + 1u;
+            }
+            if (can_cache && !ferror(file)) {
+                definition->script_offset = start_offset;
+                definition->script_length = g_script_pool_used - start_offset;
+                definition->script_cached = 1;
+            } else {
+                g_script_pool_used = start_offset;
+            }
+        }
+    }
+    fclose(file);
     return 1;
 }
 
@@ -466,7 +521,30 @@ static void sort_definitions(void)
 
 static void invalidate_catalog(void)
 {
-    memset(g_definitions, 0, sizeof(g_definitions));
+#if defined(ESP_PLATFORM)
+    if (!g_definitions) {
+        g_definitions = (NpcDefinition*)heap_caps_calloc(
+            NPC_CATALOG_MAX_NPCS, sizeof(NpcDefinition),
+            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!g_definitions) {
+            g_definitions = (NpcDefinition*)calloc(
+                NPC_CATALOG_MAX_NPCS, sizeof(NpcDefinition));
+        }
+    }
+    if (!g_script_pool) {
+        g_script_pool = (char*)heap_caps_calloc(
+            NPC_SCRIPT_POOL_CAPACITY, 1,
+            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!g_script_pool) {
+            g_script_pool = (char*)calloc(NPC_SCRIPT_POOL_CAPACITY, 1);
+        }
+    }
+    if (g_definitions)
+#endif
+    {
+        memset(g_definitions, 0, sizeof(NpcDefinition) * NPC_CATALOG_MAX_NPCS);
+    }
+    g_script_pool_used = 0;
     g_npc_dir[0] = 0;
     g_count = 0;
     g_ready = 0;
@@ -1126,52 +1204,91 @@ int npc_catalog_reply(const NpcDefinition* definition,
         set_error("invalid NPC reply request");
         return 0;
     }
-    if (!join_path(path, sizeof(path), g_npc_dir, definition->file_name)) {
-        set_error("NPC definition path is too long");
-        return 0;
-    }
-    file = fopen(path, "rb");
-    if (!file) {
-        set_error("cannot open NPC definition: %s", path);
-        return 0;
-    }
     memset(&previous, 0, sizeof(previous));
     memset(&best, 0, sizeof(best));
 
-    while (fgets(line, sizeof(line), file)) {
-        char* content = trim(line);
-        const char* arrow = find_arrow(content);
-        NpcRuleAction action;
-        if (!arrow) continue;
-        char* mutable_arrow = (char*)arrow;
-        *mutable_arrow = 0;
-        char* lhs = trim(content);
-        const char* rhs = trim(mutable_arrow + 2);
-        if (!parse_rule_action(rhs, &previous, &action, context, var_num, has_var_num)) {
-            fclose(file);
-            set_error("invalid or overlong NPC action in %s",
-                      definition->file_name);
+    if (definition->script_cached) {
+        const char* cursor = g_script_pool + definition->script_offset;
+        const char* end = cursor + definition->script_length;
+        while (cursor < end) {
+            size_t rule_len = strlen(cursor);
+            if (rule_len < sizeof(line)) {
+                memcpy(line, cursor, rule_len + 1);
+            } else {
+                memcpy(line, cursor, sizeof(line) - 1);
+                line[sizeof(line) - 1] = 0;
+            }
+            cursor += rule_len + 1;
+            const char* arrow = find_arrow(line);
+            NpcRuleAction action;
+            if (!arrow) continue;
+            char* mutable_arrow = (char*)arrow;
+            *mutable_arrow = 0;
+            char* lhs = trim(line);
+            const char* rhs = trim(mutable_arrow + 2);
+            if (!parse_rule_action(rhs, &previous, &action, context, var_num, has_var_num)) {
+                set_error("invalid or overlong NPC action in %s",
+                          definition->file_name);
+                return 0;
+            }
+            previous = action;
+
+            int conditions = 0;
+            int short_circuit = 0;
+            if (match_rule(lhs, situation, context, text, var_num, has_var_num,
+                           &conditions, &short_circuit) &&
+                (short_circuit || conditions > best_conditions)) {
+                best = action;
+                best_conditions = conditions;
+                matched = 1;
+                if (short_circuit) break;
+            }
+        }
+    } else {
+        if (!join_path(path, sizeof(path), g_npc_dir, definition->file_name)) {
+            set_error("NPC definition path is too long");
             return 0;
         }
-        previous = action;
-
-        int conditions = 0;
-        int short_circuit = 0;
-        if (match_rule(lhs, situation, context, text, var_num, has_var_num,
-                       &conditions, &short_circuit) &&
-            (short_circuit || conditions > best_conditions)) {
-            best = action;
-            best_conditions = conditions;
-            matched = 1;
-            if (short_circuit) break;
+        file = fopen(path, "rb");
+        if (!file) {
+            set_error("cannot open NPC definition: %s", path);
+            return 0;
         }
-    }
-    if (ferror(file)) {
+        while (fgets(line, sizeof(line), file)) {
+            char* content = trim(line);
+            const char* arrow = find_arrow(content);
+            NpcRuleAction action;
+            if (!arrow) continue;
+            char* mutable_arrow = (char*)arrow;
+            *mutable_arrow = 0;
+            char* lhs = trim(content);
+            const char* rhs = trim(mutable_arrow + 2);
+            if (!parse_rule_action(rhs, &previous, &action, context, var_num, has_var_num)) {
+                fclose(file);
+                set_error("invalid or overlong NPC action in %s",
+                          definition->file_name);
+                return 0;
+            }
+            previous = action;
+
+            int conditions = 0;
+            int short_circuit = 0;
+            if (match_rule(lhs, situation, context, text, var_num, has_var_num,
+                           &conditions, &short_circuit) &&
+                (short_circuit || conditions > best_conditions)) {
+                best = action;
+                best_conditions = conditions;
+                matched = 1;
+                if (short_circuit) break;
+            }
+        }
+        if (ferror(file)) {
+            fclose(file);
+            set_error("cannot read NPC definition: %s", path);
+            return 0;
+        }
         fclose(file);
-        set_error("cannot read NPC definition: %s", path);
-        return 0;
     }
-    fclose(file);
     clear_error();
     if (!matched) return 0;
     *idle = best.idle;

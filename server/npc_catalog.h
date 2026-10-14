@@ -56,6 +56,9 @@ struct NpcDefinition {
     uint8_t radius;
     uint16_t go_strength;
     uint16_t speed;                /* classic GoStrength * 2 + 80 */
+    uint32_t script_offset;
+    uint32_t script_length;
+    uint8_t script_cached;
 };
 
 enum NpcActionKind {

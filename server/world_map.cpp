@@ -18,7 +18,7 @@
 #define WORLD_ITEM_TYPE_COUNT   6000
 #define WORLD_PATH_CAPACITY     512
 #define SECTOR_LINE_CAPACITY    9216
-#define SECTOR_CACHE_COUNT      2
+#define SECTOR_CACHE_COUNT      8
 #define OBJECT_ACTION_CACHE_COUNT 32
 #define OBJECT_NAME_CACHE_COUNT    8
 #define OBJECT_NAME_CACHE_CAPACITY 32
@@ -124,6 +124,7 @@ struct WorldMapData {
     char pak_path[WORLD_PATH_CAPACITY];
     char uncomp_buf[98304];
     unsigned char comp_buf[32768];
+    char sector_line[SECTOR_LINE_CAPACITY];
 };
 
 #if defined(ESP_PLATFORM)
@@ -155,6 +156,7 @@ static WorldMapData* g_map_data = &g_map_data_storage;
 #define g_pak_path             (g_map_data->pak_path)
 #define g_uncomp_buf           (g_map_data->uncomp_buf)
 #define g_comp_buf             (g_map_data->comp_buf)
+#define g_sector_line          (g_map_data->sector_line)
 
 static int g_metadata_loaded;
 static uint32_t g_cache_age;
@@ -162,9 +164,6 @@ static ObjectActionCacheEntry g_object_action_cache[OBJECT_ACTION_CACHE_COUNT];
 static uint32_t g_object_action_cache_age;
 static ObjectNameCacheEntry g_object_name_cache[OBJECT_NAME_CACHE_COUNT];
 static uint8_t g_object_name_cache_next;
-/* The longest line in the supplied 7.7 map is 8,883 bytes. Keep this off
- * the task stack, since sector loads are infrequent and strictly serial. */
-static char g_sector_line[SECTOR_LINE_CAPACITY];
 
 static int parse_u32_attribute(const char* line, const char* name,
                                uint32_t* out);
