@@ -65,12 +65,21 @@ static void write_character_list(NetMsgWriter* w, const AccountRecord* account)
         memset(ip, 0, sizeof(ip));
     }
 
+    const AccountRecord* chars[16];
+    int char_count = account_list_by_number(account->number, chars, 16);
+    if (char_count <= 0) {
+        chars[0] = account;
+        char_count = 1;
+    }
+
     nmw_u8(w, SERVER_OPCODE_CHARACTER_LIST);
-    nmw_u8(w, 1);                           /* one character */
-    nmw_string(w, account->character);
-    nmw_string(w, GAME_WORLD_NAME);
-    nmw_bytes(w, ip, 4);                    /* network byte order */
-    nmw_u16(w, GAME_PORT);
+    nmw_u8(w, (uint8_t)char_count);
+    for (int i = 0; i < char_count; ++i) {
+        nmw_string(w, chars[i]->character);
+        nmw_string(w, GAME_WORLD_NAME);
+        nmw_bytes(w, ip, 4);                /* network byte order */
+        nmw_u16(w, GAME_PORT);
+    }
     nmw_u16(w, PREMIUM_DAYS);
 }
 

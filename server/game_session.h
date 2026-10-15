@@ -29,16 +29,22 @@
 #define WALK_QUEUE_SIZE 32
 #if defined(ESP_PLATFORM) || defined(ARDUINO) || defined(ESP32)
 #define MAX_GAME_SESSIONS 8
-#else
-#define MAX_GAME_SESSIONS 64
-#endif
 #define FLOOR_ITEM_CAPACITY 64
 #define MAX_MONSTERS 32
-#define MAX_NPCS NPC_CATALOG_MAX_NPCS
+#define MAX_NATURAL_MONSTERS 12
+#define MAX_ACTIVE_MONSTER_HOMES 128
 #define WORLD_ITEM_CHANGE_CAPACITY 256
+#else
+#define MAX_GAME_SESSIONS 64
+#define FLOOR_ITEM_CAPACITY 512
+#define MAX_MONSTERS 240
+#define MAX_NATURAL_MONSTERS 180
+#define MAX_ACTIVE_MONSTER_HOMES 512
+#define WORLD_ITEM_CHANGE_CAPACITY 1024
+#endif
+#define MAX_NPCS NPC_CATALOG_MAX_NPCS
 
 #define MONSTER_HOME_NONE 0xFFFFu
-#define MAX_NATURAL_MONSTERS 12
 
 /* Small fixed creature records keep the server deterministic and suitable
  * for the eventual ESP target.  Monster definitions themselves are immutable
@@ -74,8 +80,6 @@ struct Monster {
     uint32_t next_energy_ms;
     uint32_t paralyze_until_ms;
 };
-
-#define MAX_ACTIVE_MONSTER_HOMES 128
 
 struct MonsterHomeRuntime {
     uint8_t initialized;
@@ -217,6 +221,10 @@ struct CharacterRuntimeState {
     uint8_t vip_count;
     VipEntry vip_entries[MAX_VIP_ENTRIES];
     uint32_t bank_balance;
+    char guild_name[32];
+    char guild_rank[32];
+    char guild_nick[32];
+    char guild_invited_to[32];
 };
 
 struct GameWorld;
@@ -354,6 +362,12 @@ struct GameSession {
     uint8_t  vip_count;
     VipEntry vip_entries[MAX_VIP_ENTRIES];
 
+    /* Guild */
+    char     guild_name[32];
+    char     guild_rank[32];
+    char     guild_nick[32];
+    char     guild_invited_to[32];
+
     /* House / Book Text Window Context */
     uint32_t active_text_window_id;
     uint32_t text_window_house_id;
@@ -370,7 +384,7 @@ struct GameWorld {
     uint32_t player_capacity_per_level;
     uint16_t player_male_corpse;
     FloorItem floor_items[FLOOR_ITEM_CAPACITY];
-    uint8_t floor_count;
+    uint16_t floor_count;
     uint16_t floor_z_mask;
     uint64_t floor_hash_mask;
     uint8_t fast_floor_active;

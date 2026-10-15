@@ -1720,6 +1720,10 @@ static int load_character_state(GameSession* s, uint8_t player_index)
     memcpy(s->vip_entries, character->vip_entries, sizeof(s->vip_entries));
     s->blessings = character->blessings;
     s->bank_balance = character->bank_balance;
+    memcpy(s->guild_name, character->guild_name, sizeof(s->guild_name));
+    memcpy(s->guild_rank, character->guild_rank, sizeof(s->guild_rank));
+    memcpy(s->guild_nick, character->guild_nick, sizeof(s->guild_nick));
+    memcpy(s->guild_invited_to, character->guild_invited_to, sizeof(s->guild_invited_to));
     if (character->respawn_pending) {
         s->health = s->max_health;
         s->mana = s->max_mana;
@@ -1748,17 +1752,6 @@ static void save_character_state(GameSession* s)
     CharacterRuntimeState* character = &s->world->characters[s->player_index];
     if (!character->initialized) {
         return;
-    }
-
-    /* Pause slot 9 active ring before persisting to disk */
-    if (s->inventory.slots[9].type != 0) {
-        const RingDefinition* act = ring_definition_by_active(s->inventory.slots[9].type);
-        if (act) {
-            uint32_t now = net_now_ms();
-            int32_t rem = (int32_t)(s->inventory.slots[9].expires_at_ms - now);
-            s->inventory.slots[9].expires_at_ms = rem > 0 ? (uint32_t)rem : 0;
-            s->inventory.slots[9].type = act->inactive_id;
-        }
     }
 
     character->x = s->x;
@@ -1797,17 +1790,27 @@ static void save_character_state(GameSession* s)
     memcpy(character->vip_entries, s->vip_entries, sizeof(character->vip_entries));
     character->blessings = s->blessings;
     character->bank_balance = s->bank_balance;
+    memcpy(character->guild_name, s->guild_name, sizeof(character->guild_name));
+    memcpy(character->guild_rank, s->guild_rank, sizeof(character->guild_rank));
+    memcpy(character->guild_nick, s->guild_nick, sizeof(character->guild_nick));
+    memcpy(character->guild_invited_to, s->guild_invited_to, sizeof(character->guild_invited_to));
 
     if (s->inventory_ready) {
         character->inventory = s->inventory;
+        if (character->inventory.slots[9].type != 0) {
+            const RingDefinition* act = ring_definition_by_active(character->inventory.slots[9].type);
+            if (act) {
+                uint32_t now = net_now_ms();
+                int32_t rem = (int32_t)(character->inventory.slots[9].expires_at_ms - now);
+                character->inventory.slots[9].expires_at_ms = rem > 0 ? (uint32_t)rem : 0;
+                character->inventory.slots[9].type = act->inactive_id;
+            }
+        }
         for (int window = 0; window < INVENTORY_WINDOW_COUNT; ++window) {
             character->inventory.open[window] = INVENTORY_NO_CONTAINER;
             character->inventory.open_anchor[window] = INVENTORY_NO_CONTAINER;
         }
         character->inventory_ready = 1;
-        make_empty_inventory_state(&s->inventory,
-                                   &s->world->inventory_store);
-        s->inventory_ready = 0;
     }
     player_store_save(s->world, s->player_index);
     player_store_save_house_items(s->world);
@@ -1911,7 +1914,7 @@ static void handle_game_login(GameSession* s, const uint8_t* in, int inlen)
     for (int i = 0; i < s->world->session_count; ++i) {
         GameSession* other = &s->world->sessions[i];
         if (other != s && other->logged_in &&
-            other->account_number == record->number) {
+            other->player_index == record->player_index) {
             printf("[%s] -> rejected: character already online\n", s->peer_ip);
             send_login_error(s, "This character is already logged in.");
             game_session_close(s);
@@ -5189,6 +5192,150 @@ static int handle_debug_command(GameSession* s, const char* text)
         printf("[%s] %s cured of all conditions\n", s->peer_ip, s->name);
         return 1;
     }
+    if (strcmp(text, "!kills") == 0 || strcmp(text, "!frags") == 0) {
+        char msg[128];
+        snprintf(msg, sizeof(msg), "You currently have %u unjustified kill%s.%s",
+                 (unsigned)s->unjustified_kills,
+                 s->unjustified_kills == 1 ? "" : "s",
+                 s->skull == SKULL_RED ? " You have a red skull." : "");
+        send_text(s, MESSAGE_EVENT_DEFAULT, msg);
+        return 1;
+    }
+    if (strncasecmp(text, "!createguild ", 13) == 0 || strncasecmp(text, "/createguild ", 13) == 0) {
+        const char* gname = text + 13;
+        while (*gname == ' ' || *gname == '\t') ++gname;
+        if (!*gname || strlen(gname) < 2 || strlen(gname) > 28) {
+            send_text(s, MESSAGE_EVENT_DEFAULT, "Guild name must be between 2 and 28 characters.");
+            return 1;
+        }
+        snprintf(s->guild_name, sizeof(s->guild_name), "%s", gname);
+        snprintf(s->guild_rank, sizeof(s->guild_rank), "Leader");
+        s->guild_nick[0] = '\0';
+        s->guild_invited_to[0] = '\0';
+        save_character_state(s);
+        char msg[128];
+        snprintf(msg, sizeof(msg), "You have founded the guild '%s' as Leader.", s->guild_name);
+        send_text(s, MESSAGE_EVENT_DEFAULT, msg);
+        return 1;
+    }
+    if (strncasecmp(text, "!inviteguild ", 13) == 0 || strncasecmp(text, "!invite ", 8) == 0) {
+        if (!s->guild_name[0] || (strcasecmp(s->guild_rank, "Leader") != 0 && strcasecmp(s->guild_rank, "Vice-Leader") != 0)) {
+            send_text(s, MESSAGE_EVENT_DEFAULT, "Only a guild Leader or Vice-Leader can invite players.");
+            return 1;
+        }
+        const char* tname = strchr(text, ' ');
+        while (tname && (*tname == ' ' || *tname == '\t')) ++tname;
+        if (!tname || !*tname) {
+            send_text(s, MESSAGE_EVENT_DEFAULT, "Usage: !inviteguild <PlayerName>");
+            return 1;
+        }
+        const AccountRecord* acc = account_by_name(tname);
+        if (!acc || acc->player_index >= ACCOUNT_COUNT) {
+            send_text(s, MESSAGE_EVENT_DEFAULT, "A player with that name does not exist.");
+            return 1;
+        }
+        initialize_character(s->world, acc->player_index);
+        snprintf(s->world->characters[acc->player_index].guild_invited_to,
+                 sizeof(s->world->characters[acc->player_index].guild_invited_to),
+                 "%s", s->guild_name);
+        for (int i = 0; i < s->world->session_count; ++i) {
+            GameSession* p = &s->world->sessions[i];
+            if (p->active && p->logged_in && p->player_index == acc->player_index) {
+                snprintf(p->guild_invited_to, sizeof(p->guild_invited_to), "%s", s->guild_name);
+                char imsg[128];
+                snprintf(imsg, sizeof(imsg), "%s has invited you to join the guild '%s'. Say !joinguild to accept.",
+                         s->name, s->guild_name);
+                send_text(p, MESSAGE_EVENT_DEFAULT, imsg);
+                break;
+            }
+        }
+        char msg[128];
+        snprintf(msg, sizeof(msg), "%s has been invited to join %s.", acc->character, s->guild_name);
+        send_text(s, MESSAGE_EVENT_DEFAULT, msg);
+        return 1;
+    }
+    if (strncasecmp(text, "!joinguild", 10) == 0) {
+        if (!s->guild_invited_to[0]) {
+            send_text(s, MESSAGE_EVENT_DEFAULT, "You have not been invited to any guild.");
+            return 1;
+        }
+        snprintf(s->guild_name, sizeof(s->guild_name), "%s", s->guild_invited_to);
+        snprintf(s->guild_rank, sizeof(s->guild_rank), "Member");
+        s->guild_nick[0] = '\0';
+        s->guild_invited_to[0] = '\0';
+        save_character_state(s);
+        char msg[128];
+        snprintf(msg, sizeof(msg), "You have joined the guild '%s'!", s->guild_name);
+        send_text(s, MESSAGE_EVENT_DEFAULT, msg);
+        return 1;
+    }
+    if (strncasecmp(text, "!setguildrank ", 14) == 0) {
+        if (!s->guild_name[0] || strcasecmp(s->guild_rank, "Leader") != 0) {
+            send_text(s, MESSAGE_EVENT_DEFAULT, "Only a guild Leader can change member ranks.");
+            return 1;
+        }
+        const char* args = text + 14;
+        const char* comma = strchr(args, ',');
+        if (!comma) {
+            send_text(s, MESSAGE_EVENT_DEFAULT, "Usage: !setguildrank <PlayerName>, <RankName>");
+            return 1;
+        }
+        char tname[32];
+        size_t nlen = (size_t)(comma - args);
+        while (nlen > 0 && (args[0] == ' ' || args[0] == '\t')) { ++args; --nlen; }
+        while (nlen > 0 && (args[nlen - 1] == ' ' || args[nlen - 1] == '\t')) --nlen;
+        if (nlen == 0 || nlen >= sizeof(tname)) return 1;
+        memcpy(tname, args, nlen);
+        tname[nlen] = '\0';
+        const char* rname = comma + 1;
+        while (*rname == ' ' || *rname == '\t') ++rname;
+        if (!*rname || strlen(rname) > 28) return 1;
+
+        const AccountRecord* acc = account_by_name(tname);
+        if (!acc || acc->player_index >= ACCOUNT_COUNT) {
+            send_text(s, MESSAGE_EVENT_DEFAULT, "Player not found.");
+            return 1;
+        }
+        initialize_character(s->world, acc->player_index);
+        CharacterRuntimeState* ch = &s->world->characters[acc->player_index];
+        for (int i = 0; i < s->world->session_count; ++i) {
+            GameSession* p = &s->world->sessions[i];
+            if (p->active && p->logged_in && p->player_index == acc->player_index) {
+                if (strcasecmp(p->guild_name, s->guild_name) != 0) {
+                    send_text(s, MESSAGE_EVENT_DEFAULT, "That player is not in your guild.");
+                    return 1;
+                }
+                snprintf(p->guild_rank, sizeof(p->guild_rank), "%s", rname);
+                save_character_state(p);
+                char msg[128];
+                snprintf(msg, sizeof(msg), "%s's guild rank has been set to %s.", p->name, p->guild_rank);
+                send_text(s, MESSAGE_EVENT_DEFAULT, msg);
+                return 1;
+            }
+        }
+        if (strcasecmp(ch->guild_name, s->guild_name) != 0) {
+            send_text(s, MESSAGE_EVENT_DEFAULT, "That player is not in your guild.");
+            return 1;
+        }
+        snprintf(ch->guild_rank, sizeof(ch->guild_rank), "%s", rname);
+        player_store_save(s->world, acc->player_index);
+        char msg[128];
+        snprintf(msg, sizeof(msg), "%s's guild rank has been set to %s.", acc->character, ch->guild_rank);
+        send_text(s, MESSAGE_EVENT_DEFAULT, msg);
+        return 1;
+    }
+    if (strcmp(text, "!leaveguild") == 0) {
+        if (!s->guild_name[0]) {
+            send_text(s, MESSAGE_EVENT_DEFAULT, "You are not in a guild.");
+            return 1;
+        }
+        s->guild_name[0] = '\0';
+        s->guild_rank[0] = '\0';
+        s->guild_nick[0] = '\0';
+        save_character_state(s);
+        send_text(s, MESSAGE_EVENT_DEFAULT, "You have left your guild.");
+        return 1;
+    }
     return 0;
 }
 
@@ -5654,9 +5801,9 @@ static void open_player_depot(GameSession* s, uint16_t sprite_id, uint8_t window
 
 static uint8_t accessible_floor_container_roots(const GameSession* s,
                                                 uint16_t* roots,
-                                                uint8_t capacity)
+                                                uint16_t capacity)
 {
-    uint8_t count = 0;
+    uint16_t count = 0;
     for (int i = 0; i < s->world->floor_count && count < capacity; ++i) {
         const FloorItem* floor = &s->world->floor_items[i];
         if (inventory_item_is_container(&floor->item) &&
@@ -5667,15 +5814,14 @@ static uint8_t accessible_floor_container_roots(const GameSession* s,
     if (s->locker_container_id < INVENTORY_CONTAINER_COUNT && player_near_locker(s) && count < capacity) {
         roots[count++] = s->locker_container_id;
     }
-    return count;
+    return (uint8_t)(count > 64 ? 64 : count);
 }
 
 static int append_container_window_sync(GameSession* s, NetMsgWriter* w,
                                         int refresh)
 {
-    uint16_t roots[FLOOR_ITEM_CAPACITY];
-    uint8_t count = accessible_floor_container_roots(
-        s, roots, FLOOR_ITEM_CAPACITY);
+    uint16_t roots[64];
+    uint8_t count = accessible_floor_container_roots(s, roots, 64);
     return inventory_revalidate_windows(&s->inventory, w, roots, count,
                                         refresh);
 }
@@ -7123,9 +7269,9 @@ static int use_quest_chest(GameSession* s, int x, int y, int z)
     int sec_n = 0;
     if (world_map_get_quest_chest(x, y, z, &sec_quest_id, sec_items, sec_counts, sec_actions, &sec_n) &&
         sec_n > 0 && sec_quest_id > 0) {
-        uint8_t qid8 = (uint8_t)(sec_quest_id & 0xFFu);
-        uint8_t byte_idx = qid8 / 8;
-        uint8_t bit_mask = (uint8_t)(1u << (qid8 % 8));
+        uint16_t qid9 = (uint16_t)(sec_quest_id & 0x1FFu);
+        uint8_t byte_idx = (uint8_t)(qid9 / 8);
+        uint8_t bit_mask = (uint8_t)(1u << (qid9 % 8));
         if (s->quests_completed[byte_idx] & bit_mask) {
             send_text(s, MESSAGE_EVENT_DEFAULT, "It is empty.");
             return 1;
@@ -7381,7 +7527,10 @@ static int execute_moveuse_coord_rules(GameSession* s, int x, int y, int z,
                 if (comma && comma < args_end) {
                     uint16_t tid = (uint16_t)strtoul(comma + 1, 0, 10);
                     int ok = 0;
-                    if (item_id != 0) {
+                    if (strncmp(args_start, "Obj2", 4) == 0) {
+                        ok = (moveuse_count_item_at(s->world, x, y, z, tid) > 0);
+                        if (ok && !neg) matched_item_id = tid;
+                    } else if (item_id != 0) {
                         ok = (item_id == tid);
                     } else {
                         ok = (moveuse_count_item_at(s->world, x, y, z, tid) > 0);
@@ -9140,6 +9289,13 @@ static void handle_use_item_ex(GameSession* s, NetMsgReader* r, uint32_t now)
         return;
     }
 
+    /* Coordinate-bound MultiUse rules from moveuse.dat (Pickholes, Crowbar quests, etc.) */
+    if (to_x != 0xFFFF &&
+        execute_moveuse_coord_rules(s, to_x, to_y, to_z, source_id,
+                                    MOVEUSE_TRIGGER_MULTIUSE, now)) {
+        return;
+    }
+
     /* 1. Rope (3003) */
     if (source_id == 3003) {
         WorldMapItem target;
@@ -9174,6 +9330,32 @@ static void handle_use_item_ex(GameSession* s, NetMsgReader* r, uint32_t now)
             broadcast_magic_effect(s, to_x, to_y, to_z, EFFECT_PUFF);
             broadcast_tile_refresh(s->world, to_x, to_y, to_z, 0);
             send_text(s, MESSAGE_EVENT_DEFAULT, "You dig open the hole.");
+        } else if (target.id == 616) {
+            /* Desert sand digging (Ankrahmun / Darama desert) */
+            transform_world_item(s->world, to_x, to_y, to_z, item_index,
+                                 target.id, 617, now);
+            broadcast_magic_effect(s, to_x, to_y, to_z, EFFECT_PUFF);
+            uint32_t roll = world_random(s->world) % 100u;
+            if (roll < 5u) {
+                InventoryItem coin;
+                if (inventory_make_item(3042, 1, &coin)) {
+                    floor_add(s->world, to_x, to_y, to_z, coin);
+                }
+            } else if (roll < 15u) {
+                for (int sm = 0; sm < MAX_MONSTERS; ++sm) {
+                    if (!s->world->monsters[sm].active) {
+                        const MonsterDefinition* scarab = monster_catalog_find_race(83);
+                        if (scarab && tile_is_walkable(s->world, to_x, to_y, to_z) &&
+                            !tile_has_creature(s->world, to_x, to_y, to_z)) {
+                            initialize_monster_at(s->world, (uint8_t)sm, scarab,
+                                                  (uint16_t)to_x, (uint16_t)to_y, (uint8_t)to_z,
+                                                  MONSTER_HOME_NONE, now);
+                        }
+                        break;
+                    }
+                }
+            }
+            broadcast_tile_refresh(s->world, to_x, to_y, to_z, 0);
         } else {
             broadcast_magic_effect(s, to_x, to_y, to_z, EFFECT_PUFF);
             send_text(s, MESSAGE_EVENT_DEFAULT, "Sorry, not possible.");
@@ -9773,12 +9955,39 @@ static void handle_look(GameSession* s, NetMsgReader* r)
         char text[1400];
         if (thing->kind == TILE_THING_PLAYER) {
             const GameSession* subject = &s->world->sessions[thing->index];
+            const char* voc_str = "no vocation";
+            switch (subject->vocation) {
+            case 1:  voc_str = "a knight"; break;
+            case 2:  voc_str = "a paladin"; break;
+            case 3:  voc_str = "a sorcerer"; break;
+            case 4:  voc_str = "a druid"; break;
+            case 11: voc_str = "an elite knight"; break;
+            case 12: voc_str = "a royal paladin"; break;
+            case 13: voc_str = "a master sorcerer"; break;
+            case 14: voc_str = "an elder druid"; break;
+            default: break;
+            }
+            const char* subj_pronoun = (subject == s) ? "You are" :
+                ((subject->looktype >= 136 && subject->looktype <= 139) ? "She is" : "He is");
             if (subject == s) {
-                snprintf(text, sizeof(text), "You see yourself (Level %u).",
-                         (unsigned)subject->level);
+                snprintf(text, sizeof(text), "You see yourself (Level %u). %s %s.",
+                         (unsigned)subject->level, subj_pronoun, voc_str);
             } else {
-                snprintf(text, sizeof(text), "You see %s (Level %u).",
-                         subject->name, (unsigned)subject->level);
+                snprintf(text, sizeof(text), "You see %s (Level %u). %s %s.",
+                         subject->name, (unsigned)subject->level, subj_pronoun, voc_str);
+            }
+            if (subject->guild_name[0] != 0) {
+                size_t cur_len = strlen(text);
+                const char* rank_str = subject->guild_rank[0] ? subject->guild_rank : "Member";
+                if (subject->guild_nick[0] != 0) {
+                    snprintf(text + cur_len, sizeof(text) - cur_len,
+                             " %s %s of the %s (%s).",
+                             subj_pronoun, rank_str, subject->guild_name, subject->guild_nick);
+                } else {
+                    snprintf(text + cur_len, sizeof(text) - cur_len,
+                             " %s %s of the %s.",
+                             subj_pronoun, rank_str, subject->guild_name);
+                }
             }
         } else if (thing->kind == TILE_THING_NPC) {
             const Npc* npc = &s->world->npcs[thing->index];
@@ -10600,6 +10809,7 @@ static void handle_vip_add(GameSession* s, NetMsgReader* r)
 
     uint8_t is_online = is_player_online_by_creature_id(s->world, acc->creature_id) ? 1 : 0;
     send_vip_entry(s, acc->creature_id, acc->character, is_online);
+    save_character_state(s);
 }
 
 static void handle_vip_remove(GameSession* s, NetMsgReader* r)
@@ -10613,6 +10823,7 @@ static void handle_vip_remove(GameSession* s, NetMsgReader* r)
                 s->vip_entries[j] = s->vip_entries[j + 1];
             }
             s->vip_count--;
+            save_character_state(s);
             break;
         }
     }
@@ -11007,6 +11218,11 @@ static void leave_game_world(GameSession* player, int persist)
     if (persist) {
         save_character_state(player);
     }
+    if (player->inventory_ready) {
+        make_empty_inventory_state(&player->inventory,
+                                   &player->world->inventory_store);
+        player->inventory_ready = 0;
+    }
     player->logged_in = 0;
     for (int i = 0; i < player->world->session_count; ++i) {
         GameSession* other = &player->world->sessions[i];
@@ -11191,6 +11407,7 @@ static void on_player_killed_by_player(GameSession* attacker, GameSession* victi
             attacker->skull_deadline_ms = now + 15 * 60 * 1000;
         }
         broadcast_creature_skull(attacker);
+        save_character_state(attacker);
     }
 }
 
@@ -13012,6 +13229,40 @@ static void spawn_magic_field(GameWorld* world, int x, int y, int z, uint16_t fi
     }
 }
 
+static void apply_monster_spell_conditions_to_player(GameSession* target_p,
+                                                     const MonsterSpellDefinition* spell,
+                                                     uint32_t now)
+{
+    if (!target_p || !target_p->active || !target_p->logged_in || target_p->dead || !spell) {
+        return;
+    }
+    if (tile_is_protection_zone(target_p->world, target_p->x, target_p->y, target_p->z)) {
+        return;
+    }
+    uint32_t dur_ms = (uint32_t)(spell->duration_sec ? spell->duration_sec : 10u) * 1000u;
+    if (spell->speed_delta < 0) {
+        target_p->paralyze_until_ms = now + dur_ms;
+        target_p->haste_until_ms = 0;
+        target_p->haste_speed_bonus = 0;
+        target_p->speed = calculate_player_speed(target_p);
+        broadcast_speed(target_p);
+        send_icons(target_p);
+    }
+    if (spell->is_drunken) {
+        if (target_p->inventory.slots[9].type != ITEM_DWARVEN_RING_ACTIVE) {
+            target_p->drunk_until_ms = now + dur_ms;
+            send_icons(target_p);
+        }
+    }
+    if (spell->is_outfit && (spell->outfit_looktype != 0 || spell->outfit_lookitem != 0)) {
+        target_p->illusion_until_ms = now + dur_ms;
+        target_p->illusion_looktype = spell->outfit_looktype;
+        target_p->illusion_lookitem = spell->outfit_lookitem;
+        memset(target_p->illusion_colors, 0, sizeof(target_p->illusion_colors));
+        broadcast_outfit(target_p);
+    }
+}
+
 static void monster_act(GameWorld* world, Monster* monster,
                         GameSession* victim, uint32_t now, int fleeing)
 {
@@ -13022,11 +13273,11 @@ static void monster_act(GameWorld* world, Monster* monster,
         ? monster->definition : monster_catalog_fallback();
     int slot = (int)(monster - world->monsters);
 
-    /* 1. Self-healing (Actor spells) if monster is injured - works even while fleeing */
-    if (monster->health < (uint32_t)type->hit_points) {
-        for (int s = 0; s < type->spell_count; ++s) {
-            const MonsterSpellDefinition* spell = &type->spells[s];
-            if (spell->target_type == MONSTER_SPELL_TARGET_ACTOR && spell->is_healing) {
+    /* 1. Self-healing and Actor condition spells (haste/outfit/invisibility) */
+    for (int s = 0; s < type->spell_count; ++s) {
+        const MonsterSpellDefinition* spell = &type->spells[s];
+        if (spell->target_type == MONSTER_SPELL_TARGET_ACTOR) {
+            if (spell->is_healing && monster->health < (uint32_t)type->hit_points) {
                 if ((world_random(world) % (spell->chance > 0 ? spell->chance : 1u)) == 0) {
                     uint32_t heal = spell->min_value;
                     if (spell->max_value > spell->min_value) {
@@ -13040,6 +13291,14 @@ static void monster_act(GameWorld* world, Monster* monster,
                         broadcast_magic_effect_world(world, monster->x, monster->y, monster->z, spell->effect);
                     }
                     broadcast_monster_health(world, monster);
+                    monster->next_attack_ms = now + COMBAT_INTERVAL_MS;
+                    return;
+                }
+            } else if (!spell->is_healing && (spell->speed_delta > 0 || spell->is_outfit)) {
+                if ((world_random(world) % (spell->chance > 0 ? spell->chance : 1u)) == 0) {
+                    if (spell->effect != 0) {
+                        broadcast_magic_effect_world(world, monster->x, monster->y, monster->z, spell->effect);
+                    }
                     monster->next_attack_ms = now + COMBAT_INTERVAL_MS;
                     return;
                 }
@@ -13117,11 +13376,14 @@ static void monster_act(GameWorld* world, Monster* monster,
                     if (spell->effect != 0) {
                         broadcast_magic_effect_world(world, victim->x, victim->y, victim->z, spell->effect);
                     }
-                    uint32_t dmg = spell->min_value;
-                    if (spell->max_value > spell->min_value) {
-                        dmg += world_random(world) % (spell->max_value - spell->min_value + 1u);
+                    apply_monster_spell_conditions_to_player(victim, spell, now);
+                    if (spell->max_value > 0) {
+                        uint32_t dmg = spell->min_value;
+                        if (spell->max_value > spell->min_value) {
+                            dmg += world_random(world) % (spell->max_value - spell->min_value + 1u);
+                        }
+                        apply_monster_spell_damage_at(world, monster, victim->x, victim->y, victim->z, dmg, spell->damage_type, now);
                     }
-                    apply_monster_spell_damage_at(world, monster, victim->x, victim->y, victim->z, dmg, spell->damage_type, now);
                     return;
                 }
             }
@@ -13184,11 +13446,17 @@ static void monster_act(GameWorld* world, Monster* monster,
                         if (spell->effect != 0) {
                             broadcast_magic_effect_world(world, cx, cy, monster->z, spell->effect);
                         }
-                        uint32_t dmg = spell->min_value;
-                        if (spell->max_value > spell->min_value) {
-                            dmg += world_random(world) % (spell->max_value - spell->min_value + 1u);
+                        GameSession* vp = find_player_at(world, cx, cy, monster->z);
+                        if (vp) {
+                            apply_monster_spell_conditions_to_player(vp, spell, now);
                         }
-                        apply_monster_spell_damage_at(world, monster, cx, cy, monster->z, dmg, spell->damage_type, now);
+                        if (spell->max_value > 0) {
+                            uint32_t dmg = spell->min_value;
+                            if (spell->max_value > spell->min_value) {
+                                dmg += world_random(world) % (spell->max_value - spell->min_value + 1u);
+                            }
+                            apply_monster_spell_damage_at(world, monster, cx, cy, monster->z, dmg, spell->damage_type, now);
+                        }
 
                         if (step >= 2) {
                             for (int sign = -1; sign <= 1; sign += 2) {
@@ -13198,7 +13466,17 @@ static void monster_act(GameWorld* world, Monster* monster,
                                     if (spell->effect != 0) {
                                         broadcast_magic_effect_world(world, sx, sy, monster->z, spell->effect);
                                     }
-                                    apply_monster_spell_damage_at(world, monster, sx, sy, monster->z, dmg, spell->damage_type, now);
+                                    GameSession* svp = find_player_at(world, sx, sy, monster->z);
+                                    if (svp) {
+                                        apply_monster_spell_conditions_to_player(svp, spell, now);
+                                    }
+                                    if (spell->max_value > 0) {
+                                        uint32_t dmg = spell->min_value;
+                                        if (spell->max_value > spell->min_value) {
+                                            dmg += world_random(world) % (spell->max_value - spell->min_value + 1u);
+                                        }
+                                        apply_monster_spell_damage_at(world, monster, sx, sy, monster->z, dmg, spell->damage_type, now);
+                                    }
                                 }
                             }
                         }
@@ -13214,18 +13492,25 @@ static void monster_act(GameWorld* world, Monster* monster,
                     if (spell->effect != 0) {
                         broadcast_magic_effect_world(world, monster->x, monster->y, monster->z, spell->effect);
                     }
-                    uint32_t dmg = spell->min_value;
-                    if (spell->max_value > spell->min_value) {
-                        dmg += world_random(world) % (spell->max_value - spell->min_value + 1u);
-                    }
                     for (int dy = -rad; dy <= rad; ++dy) {
                         for (int dx = -rad; dx <= rad; ++dx) {
                             if (dx == 0 && dy == 0) continue;
                             int tx = monster->x + dx;
                             int ty = monster->y + dy;
-                            if (tile_is_walkable(world, tx, ty, monster->z)) {
-                                if (spell->effect != 0 && (dx * dx + dy * dy <= rad * rad)) {
+                            if (tile_is_walkable(world, tx, ty, monster->z) &&
+                                (dx * dx + dy * dy <= rad * rad)) {
+                                if (spell->effect != 0) {
                                     broadcast_magic_effect_world(world, tx, ty, monster->z, spell->effect);
+                                }
+                                GameSession* vp = find_player_at(world, tx, ty, monster->z);
+                                if (vp) {
+                                    apply_monster_spell_conditions_to_player(vp, spell, now);
+                                }
+                                if (spell->max_value > 0) {
+                                    uint32_t dmg = spell->min_value;
+                                    if (spell->max_value > spell->min_value) {
+                                        dmg += world_random(world) % (spell->max_value - spell->min_value + 1u);
+                                    }
                                     apply_monster_spell_damage_at(world, monster, tx, ty, monster->z, dmg, spell->damage_type, now);
                                 }
                             }

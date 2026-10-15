@@ -24,6 +24,9 @@ void accounts_init(const char* map_root);
 int  accounts_active_count(void);
 
 const AccountRecord* account_by_number(uint32_t number);
+int                  account_list_by_number(uint32_t number,
+                                            const AccountRecord** out_records,
+                                            int max_out);
 const AccountRecord* account_by_index(uint8_t index);
 const AccountRecord* account_by_name(const char* character);
 const AccountRecord* account_authenticate(uint32_t number,

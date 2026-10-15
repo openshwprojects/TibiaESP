@@ -20,7 +20,7 @@
 
 static const char PLAYER_STORE_MAGIC[8] = {'T', 'I', 'B', 'P', 'L', 'Y', '0', '1'};
 static const char HOUSE_ITEMS_MAGIC[8]  = {'T', 'I', 'B', 'H', 'S', 'E', '0', '1'};
-#define PLAYER_STORE_VERSION 3
+#define PLAYER_STORE_VERSION 4
 #define PATH_CAPACITY        512
 
 static char g_players_dir[PATH_CAPACITY] = {0};
@@ -35,14 +35,26 @@ static int make_account_path(char* out, size_t out_cap, uint32_t account_number,
     return n > 0 && (size_t)n < out_cap;
 }
 
+static int make_character_path(char* out, size_t out_cap, const AccountRecord* acc, const char* ext)
+{
+    if (!g_players_dir[0] || !acc) {
+        return 0;
+    }
+    const AccountRecord* primary = account_by_number(acc->number);
+    int n;
+    if (primary && primary->player_index != acc->player_index) {
+        n = snprintf(out, out_cap, "%s/%u_%u.%s",
+                     g_players_dir, (unsigned)acc->number, (unsigned)acc->player_index, ext);
+    } else {
+        n = snprintf(out, out_cap, "%s/%u.%s",
+                     g_players_dir, (unsigned)acc->number, ext);
+    }
+    return n > 0 && (size_t)n < out_cap;
+}
+
 static int make_path(char* out, size_t out_cap, uint32_t account_number)
 {
     return make_account_path(out, out_cap, account_number, "dat");
-}
-
-static int make_tmp_path(char* out, size_t out_cap, uint32_t account_number)
-{
-    return make_account_path(out, out_cap, account_number, "tmp");
 }
 
 int player_store_init(const char* base_dir)
@@ -197,8 +209,8 @@ int player_store_save(GameWorld* world, uint8_t player_index)
 
     char tmp_path[PATH_CAPACITY];
     char final_path[PATH_CAPACITY];
-    if (!make_tmp_path(tmp_path, sizeof(tmp_path), acc->number) ||
-        !make_path(final_path, sizeof(final_path), acc->number)) {
+    if (!make_character_path(tmp_path, sizeof(tmp_path), acc, "tmp") ||
+        !make_character_path(final_path, sizeof(final_path), acc, "dat")) {
         return 0;
     }
 
@@ -292,6 +304,13 @@ int player_store_save(GameWorld* world, uint8_t player_index)
     /* 9. Bank Balance (v3+) */
     if (fwrite(&ch->bank_balance, sizeof(uint32_t), 1, f) != 1) goto fail;
 
+    /* 10. Extended Quests, Spells Known, and Guild State (v4+) */
+    if (fwrite(ch->quests_completed + 32, sizeof(uint8_t), 32, f) != 32) goto fail;
+    if (fwrite(ch->spells_known, sizeof(uint8_t), 16, f) != 16) goto fail;
+    if (fwrite(ch->guild_name, 1, 32, f) != 32) goto fail;
+    if (fwrite(ch->guild_rank, 1, 32, f) != 32) goto fail;
+    if (fwrite(ch->guild_nick, 1, 32, f) != 32) goto fail;
+
     fclose(f);
     remove(final_path);
     if (rename(tmp_path, final_path) != 0) {
@@ -317,7 +336,7 @@ int player_store_load(GameWorld* world, uint8_t player_index)
 
     CharacterRuntimeState* ch = &world->characters[player_index];
     char path[PATH_CAPACITY];
-    if (!make_path(path, sizeof(path), acc->number)) {
+    if (!make_character_path(path, sizeof(path), acc, "dat")) {
         return 0;
     }
 
@@ -437,6 +456,16 @@ int player_store_load(GameWorld* world, uint8_t player_index)
                     ch->bank_balance = bal;
                 }
             }
+            if (version >= 4) {
+                fread(ch->quests_completed + 32, sizeof(uint8_t), 32, f);
+                fread(ch->spells_known, sizeof(uint8_t), 16, f);
+                fread(ch->guild_name, 1, 32, f);
+                fread(ch->guild_rank, 1, 32, f);
+                fread(ch->guild_nick, 1, 32, f);
+                ch->guild_name[31] = '\0';
+                ch->guild_rank[31] = '\0';
+                ch->guild_nick[31] = '\0';
+            }
         }
     }
 
@@ -469,7 +498,7 @@ int player_store_save_house_items(GameWorld* world)
     }
 
     uint16_t house_item_count = 0;
-    for (uint8_t i = 0; i < world->floor_count; ++i) {
+    for (uint16_t i = 0; i < world->floor_count; ++i) {
         const FloorItem* fi = &world->floor_items[i];
         if (fi->item.type != 0 && house_find_by_tile(fi->x, fi->y, fi->z) != 0) {
             ++house_item_count;
@@ -479,7 +508,7 @@ int player_store_save_house_items(GameWorld* world)
     if (fwrite(HOUSE_ITEMS_MAGIC, 1, 8, f) != 8) goto fail;
     if (fwrite(&house_item_count, sizeof(uint16_t), 1, f) != 1) goto fail;
 
-    for (uint8_t i = 0; i < world->floor_count; ++i) {
+    for (uint16_t i = 0; i < world->floor_count; ++i) {
         const FloorItem* fi = &world->floor_items[i];
         if (fi->item.type != 0 && house_find_by_tile(fi->x, fi->y, fi->z) != 0) {
             if (fwrite(&fi->x, sizeof(uint16_t), 1, f) != 1) goto fail;

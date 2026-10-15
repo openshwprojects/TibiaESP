@@ -96,6 +96,12 @@ struct MonsterSpellDefinition {
     uint8_t summon_max;
     uint8_t is_field;
     uint8_t field_type;
+    int16_t speed_delta;
+    uint8_t is_drunken;
+    uint8_t is_outfit;
+    uint16_t outfit_looktype;
+    uint16_t outfit_lookitem;
+    uint16_t duration_sec;
 };
 
 struct MonsterDefinition {

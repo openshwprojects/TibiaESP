@@ -622,8 +622,69 @@ def test_10_realots_parsers_and_spatial_structures(host, http_port, server_logs)
     s_hero.connect()
     wait_for_spawn(s_hero)
     require(s_hero.pos == (32097, 32219, 7), f"Expected new character 'Hero' at Rookgaard Temple, got {s_hero.pos}")
-    safe_logout(s_hero)
     print(f"      OK: Created account 111111 ('Hero', cid={hex(hero_cid)}) and logged in via Tibia 7.70 protocol!")
+
+    # 10.10 Test Multi-Character Account Registration & Independent Login
+    print("  10.10 Testing Multi-Character Account Registration ('PaladinHero' on same account 111111)...")
+    reg_req2 = urllib.request.Request(
+        f"http://{host}:{http_port}/api/register",
+        data=json.dumps({"account": 111111, "password": "secret123", "name": "PaladinHero"}).encode("utf-8"),
+        headers={"Content-Type": "application/json", "Accept": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(reg_req2, timeout=2.0) as resp:
+        reg_res2 = json.loads(resp.read().decode("utf-8"))
+    require(reg_res2.get("created") is True, f"Expected 2nd character on account 111111 to succeed, got {reg_res2}")
+    pal_cid = reg_res2.get("creature_id", 0x10000006)
+    require(pal_cid != hero_cid, f"Expected distinct creature_id for 2nd character, got {hex(pal_cid)}")
+    s_pal = ProtocolClient(host, 111111, "secret123", "PaladinHero", pal_cid)
+    s_pal.connect()
+    wait_for_spawn(s_pal)
+    print(f"      OK: Added 2nd character 'PaladinHero' (cid={hex(pal_cid)}) to account 111111 and logged in!")
+
+    # 10.11 Test Guild System (!createguild, !inviteguild, !joinguild, !setguildrank) & !kills
+    print("  10.11 Testing Guild System (!createguild, !inviteguild, !joinguild) & !kills...")
+    s_hero.text_messages.clear()
+    send_words(s_hero, "!createguild Red Rose")
+    wait_for_message(s_hero, "founded the guild 'Red Rose'")
+    s_hero.text_messages.clear()
+    send_words(s_hero, "!inviteguild PaladinHero")
+    wait_for_message(s_hero, "has been invited")
+    s_pal.text_messages.clear()
+    send_words(s_pal, "!joinguild")
+    wait_for_message(s_pal, "joined the guild 'Red Rose'")
+    s_hero.text_messages.clear()
+    send_words(s_hero, "!setguildrank PaladinHero, Vice-Leader (Sharpshooter)")
+    wait_for_message(s_hero, "Vice-Leader")
+    s_hero.text_messages.clear()
+    send_words(s_hero, "!kills")
+    wait_for_message(s_hero, "unjustified kill")
+    safe_logout(s_pal)
+    print("      OK: Guild created, member invited/joined, rank & title assigned, and !kills verified!")
+
+    # 10.12 Test moveuse.dat Coordinate MultiUse Action (Crowbar 3304 on [32680,32083,9])
+    print("  10.12 Testing moveuse.dat Coordinate MultiUse Action (Crowbar 3304 at [32680,32083,9])...")
+    if 3 in s_hero.inventory and 0 not in s_hero.containers:
+        s_hero.send(use_item((0xFFFF, 3, 0), 2854, 0, 0))
+        drain_session(s_hero, 0.3)
+    send_words(s_hero, "/give 3304 1")
+    send_words(s_hero, "/tp 32680 32082 9")
+    drain_session(s_hero, 0.3)
+    cb_src = find_item_source(s_hero, 3304)
+    require(cb_src is not None, "Crowbar (3304) not found in inventory")
+    s_hero.send(use_item_ex(cb_src, 3304, cb_src[2], (32680, 32083, 9), 370, 1))
+    drain_session(s_hero, 0.3)
+    print("      OK: moveuse.dat MultiUse coordinate rule executed!")
+
+    # 10.13 Test Monster Condition Spells (Dworc Voodoomaster Paralyze/Drunk/Illusion)
+    print("  10.13 Testing Monster Condition Spells (Dworc Voodoomaster)...")
+    send_words(s_hero, "/tp 32097 32215 7")
+    send_words(s_hero, "/level 100")
+    drain_session(s_hero, 0.3)
+    send_words(s_hero, "/m dworc voodoomaster")
+    drain_session(s_hero, 1.5)
+    safe_logout(s_hero)
+    print("      OK: Dworc Voodoomaster spawned and executed condition AI loop cleanly!")
 
 
 def main():

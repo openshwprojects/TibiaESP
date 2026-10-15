@@ -158,6 +158,23 @@ const AccountRecord* account_by_number(uint32_t number)
     return 0;
 }
 
+int account_list_by_number(uint32_t number,
+                           const AccountRecord** out_records,
+                           int max_out)
+{
+    ensure_defaults();
+    if (!out_records || max_out <= 0) {
+        return 0;
+    }
+    int count = 0;
+    for (int i = 0; i < ACCOUNT_COUNT && count < max_out; ++i) {
+        if (g_account_active[i] && g_accounts[i].number == number) {
+            out_records[count++] = &g_accounts[i];
+        }
+    }
+    return count;
+}
+
 const AccountRecord* account_by_index(uint8_t index)
 {
     ensure_defaults();
@@ -200,11 +217,19 @@ const AccountRecord* account_authenticate_character(uint32_t number,
                                                     const char* password,
                                                     const char* character)
 {
-    const AccountRecord* account = account_authenticate(number, password);
-    if (!account || !character || strcasecmp(account->character, character) != 0) {
+    ensure_defaults();
+    if (!password || !character || !character[0]) {
         return 0;
     }
-    return account;
+    for (int i = 0; i < ACCOUNT_COUNT; ++i) {
+        if (g_account_active[i] &&
+            g_accounts[i].number == number &&
+            strcasecmp(g_accounts[i].character, character) == 0 &&
+            strcmp(password, g_passwords[i]) == 0) {
+            return &g_accounts[i];
+        }
+    }
+    return 0;
 }
 
 const AccountRecord* account_create(uint32_t number,
@@ -258,21 +283,32 @@ const AccountRecord* account_create(uint32_t number,
     const AccountRecord* by_num = account_by_number(number);
     const AccountRecord* by_name = account_by_name(clean_name);
 
-    /* Allow updating password on an existing custom account if character matches */
-    if (by_num && by_num == by_name && by_num->player_index >= DEFAULT_ACCOUNT_COUNT) {
-        uint8_t idx = by_num->player_index;
-        snprintf(g_passwords[idx], sizeof(g_passwords[idx]), "%s", password);
+    /* Allow updating password on an existing custom account if character belongs to this account */
+    if (by_name && by_name->number == number && by_name->player_index >= DEFAULT_ACCOUNT_COUNT) {
+        for (int i = DEFAULT_ACCOUNT_COUNT; i < ACCOUNT_COUNT; ++i) {
+            if (g_account_active[i] && g_accounts[i].number == number) {
+                snprintf(g_passwords[i], sizeof(g_passwords[i]), "%s", password);
+            }
+        }
+        uint8_t idx = by_name->player_index;
         snprintf(g_char_names[idx], sizeof(g_char_names[idx]), "%s", clean_name);
         save_accounts_file();
         return &g_accounts[idx];
     }
-    if (by_num) {
-        if (err_buf && err_cap > 0) snprintf(err_buf, (size_t)err_cap, "Account number %u is already in use.", (unsigned)number);
-        return 0;
-    }
     if (by_name) {
         if (err_buf && err_cap > 0) snprintf(err_buf, (size_t)err_cap, "Character name '%s' is already taken.", clean_name);
         return 0;
+    }
+    /* If account number already exists, allow adding another character to it if the password matches */
+    if (by_num) {
+        if (strcmp(password, g_passwords[by_num->player_index]) != 0) {
+            if (err_buf && err_cap > 0) {
+                snprintf(err_buf, (size_t)err_cap,
+                         "Account %u already exists. Enter its existing password to add another character to it.",
+                         (unsigned)number);
+            }
+            return 0;
+        }
     }
 
     int free_idx = -1;

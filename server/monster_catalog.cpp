@@ -1189,7 +1189,7 @@ static int parse_parenthesized_args(MonsterParser* parser, int32_t* out_args, in
             if (!parser_advance(parser)) return 0;
             continue;
         }
-        if (depth == 1 && (parser->token.type == MONSTER_TOKEN_NUMBER ||
+        if (depth >= 1 && (parser->token.type == MONSTER_TOKEN_NUMBER ||
             (parser->token.type == MONSTER_TOKEN_SYMBOL && parser->token.symbol == '-'))) {
             int32_t val = 0;
             if (!parser_read_int32(parser, &val)) {
@@ -1224,8 +1224,8 @@ static int parse_spells(MonsterParser* parser, MonsterDefinition* definition)
     for (;;) {
         char target_name[MONSTER_TOKEN_CAPACITY];
         char action_name[MONSTER_TOKEN_CAPACITY];
-        int32_t target_args[4];
-        int32_t action_args[4];
+        int32_t target_args[8];
+        int32_t action_args[8];
         int target_arg_count = 0;
         int action_arg_count = 0;
         uint32_t chance = 0;
@@ -1237,7 +1237,7 @@ static int parse_spells(MonsterParser* parser, MonsterDefinition* definition)
             !parser_advance(parser)) {
             return parser_fail(parser, "spell target expected");
         }
-        if (!parse_parenthesized_args(parser, target_args, 4, &target_arg_count)) {
+        if (!parse_parenthesized_args(parser, target_args, 8, &target_arg_count)) {
             return 0;
         }
         if (!parser_expect_symbol(parser, '-') || !parser_expect_symbol(parser, '>')) {
@@ -1248,7 +1248,7 @@ static int parse_spells(MonsterParser* parser, MonsterDefinition* definition)
             !parser_advance(parser)) {
             return parser_fail(parser, "spell action expected");
         }
-        if (!parse_parenthesized_args(parser, action_args, 4, &action_arg_count)) {
+        if (!parse_parenthesized_args(parser, action_args, 8, &action_arg_count)) {
             return 0;
         }
         if (!parser_expect_symbol(parser, ':')) {
@@ -1301,6 +1301,19 @@ static int parse_spells(MonsterParser* parser, MonsterDefinition* definition)
             } else if (strcmp(action_name, "field") == 0) {
                 spell.is_field = 1;
                 spell.field_type = (uint8_t)action_args[0];
+            } else if (strcmp(action_name, "speed") == 0) {
+                spell.speed_delta = (int16_t)action_args[0];
+                spell.duration_sec = (uint16_t)(action_args[2] > 0 ? action_args[2] : 10);
+            } else if (strcmp(action_name, "drunken") == 0) {
+                spell.is_drunken = 1;
+                spell.duration_sec = (uint16_t)(action_args[2] > 0 ? action_args[2] : 15);
+            } else if (strcmp(action_name, "outfit") == 0) {
+                spell.is_outfit = 1;
+                spell.outfit_looktype = (uint16_t)(action_args[0] > 0 ? action_args[0] : 0);
+                spell.outfit_lookitem = (action_args[0] == 0 && action_arg_count >= 2 && action_args[1] > 0)
+                    ? (uint16_t)action_args[1] : 0;
+                spell.duration_sec = (uint16_t)((action_arg_count > 0 && action_args[action_arg_count - 1] > 0)
+                    ? action_args[action_arg_count - 1] : 10);
             }
 
             if (spell.target_type != MONSTER_SPELL_TARGET_NONE) {
