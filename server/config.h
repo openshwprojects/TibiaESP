@@ -36,7 +36,11 @@
  * populated 18x14 map description needs a larger game output buffer. */
 #define MAX_PACKET_IN           1024
 #define MAX_LOGIN_PACKET_OUT    2048
+#if defined(ESP_PLATFORM) || defined(ARDUINO) || defined(ESP32)
 #define MAX_GAME_PACKET_OUT     16384
+#else
+#define MAX_GAME_PACKET_OUT     32768
+#endif
 
 /* ---- account and character -------------------------------------------- */
 

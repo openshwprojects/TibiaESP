@@ -576,7 +576,11 @@ static void handle_get_root(HttpClient* client)
 
 static void handle_get_status(HttpServer* srv, HttpClient* client)
 {
-    static char json_body[2048];
+#if defined(ESP_PLATFORM) || defined(ARDUINO) || defined(ESP32)
+    static char json_body[4096];
+#else
+    static char json_body[16384];
+#endif
 
     uint32_t now = net_now_ms();
     uint32_t uptime_sec = (now - srv->start_time_ms) / 1000u;

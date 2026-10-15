@@ -7,6 +7,9 @@
 #include <string.h>
 
 #if defined(_WIN32)
+#  ifndef FD_SETSIZE
+#    define FD_SETSIZE 256
+#  endif
 #  ifndef _WIN32_WINNT
 #    define _WIN32_WINNT 0x0501
 #  endif
@@ -29,6 +32,7 @@
 #  include <sys/select.h>
 #  include <sys/time.h>
 #  include <netinet/in.h>
+#  include <netinet/tcp.h>
 #  include <arpa/inet.h>
 #  include <unistd.h>
 #  include <errno.h>
@@ -88,7 +92,11 @@ net_sock net_listen(uint16_t port)
         NET_CLOSE(s);
         return NET_INVALID_SOCK;
     }
-    if (listen(NET_FD(s), 4) != 0) {
+#if defined(ESP_PLATFORM)
+    if (listen(NET_FD(s), 8) != 0) {
+#else
+    if (listen(NET_FD(s), 128) != 0) {
+#endif
         fprintf(stderr, "listen() failed, error %d\n", NET_LAST_ERROR());
         NET_CLOSE(s);
         return NET_INVALID_SOCK;
@@ -107,6 +115,9 @@ net_sock net_accept(net_sock listener, char* peer_ip, int peer_ip_cap)
         fprintf(stderr, "accept() failed, error %d\n", NET_LAST_ERROR());
         return NET_INVALID_SOCK;
     }
+
+    int nodelay = 1;
+    setsockopt(NET_FD(s), IPPROTO_TCP, TCP_NODELAY, (const char*)&nodelay, sizeof(nodelay));
 
     if (peer_ip != 0 && peer_ip_cap > 0) {
         uint32_t a = ntohl(peer.sin_addr.s_addr);
@@ -180,8 +191,12 @@ void net_close(net_sock s)
     }
 }
 
-int net_select(const net_sock* socks, int count, int timeout_ms)
+int net_select_ex(const net_sock* socks, int count, int timeout_ms,
+                  uint8_t* ready_out)
 {
+    if (ready_out && count > 0) {
+        memset(ready_out, 0, (size_t)count);
+    }
     fd_set readfds;
     FD_ZERO(&readfds);
 
@@ -206,13 +221,31 @@ int net_select(const net_sock* socks, int count, int timeout_ms)
         return 0;
     }
 
-    int mask = 0;
     for (int i = 0; i < count; ++i) {
         if (FD_ISSET(NET_FD(socks[i]), &readfds)) {
-            mask |= 1 << i;
+            if (ready_out) {
+                ready_out[i] = 1;
+            }
         }
     }
-    return mask;
+    return r;
+}
+
+int net_select(const net_sock* socks, int count, int timeout_ms)
+{
+    uint8_t ready_flags[256];
+    int cap = count < 256 ? count : 256;
+    int r = net_select_ex(socks, cap, timeout_ms, ready_flags);
+    if (r <= 0) {
+        return r;
+    }
+    int mask = 0;
+    for (int i = 0; i < cap && i < 31; ++i) {
+        if (ready_flags[i]) {
+            mask |= (1 << i);
+        }
+    }
+    return mask ? mask : 1;
 }
 
 uint32_t net_now_ms(void)

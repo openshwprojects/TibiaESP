@@ -7,7 +7,7 @@
 #include <stdint.h>
 
 #define DEFAULT_ACCOUNT_COUNT 4
-#define ACCOUNT_COUNT         16
+#define ACCOUNT_COUNT         64
 
 struct AccountRecord {
     uint8_t player_index;

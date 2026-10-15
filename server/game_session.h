@@ -27,7 +27,11 @@
 #include "npc_catalog.h"
 
 #define WALK_QUEUE_SIZE 32
-#define MAX_GAME_SESSIONS 4
+#if defined(ESP_PLATFORM) || defined(ARDUINO) || defined(ESP32)
+#define MAX_GAME_SESSIONS 8
+#else
+#define MAX_GAME_SESSIONS 64
+#endif
 #define FLOOR_ITEM_CAPACITY 64
 #define MAX_MONSTERS 32
 #define MAX_NPCS NPC_CATALOG_MAX_NPCS
@@ -204,8 +208,8 @@ struct CharacterRuntimeState {
     uint16_t quest_stage_ids[8];
     uint8_t quest_stage_vals[8];
     uint8_t spells_known[16];
-    uint8_t depot_container_id;
-    uint8_t locker_container_id;
+    uint16_t depot_container_id;
+    uint16_t locker_container_id;
     uint8_t skull;
     uint32_t skull_deadline_ms;
     uint8_t unjustified_kills;
@@ -241,7 +245,7 @@ struct GameSession {
     uint16_t y;
     uint8_t  z;
     uint8_t  dir;                   /* 0 north, 1 east, 2 south, 3 west */
-    uint32_t known_players;         /* player descriptions known by identity */
+    uint64_t known_players;         /* player descriptions known by identity */
     uint32_t known_monsters[MAX_MONSTERS]; /* id last described for each slot */
     uint64_t known_npcs[(MAX_NPCS + 63) / 64]; /* stable source NPC identities by slot */
     uint16_t looktype;
@@ -290,8 +294,8 @@ struct GameSession {
     uint16_t quest_stage_ids[8];
     uint8_t  quest_stage_vals[8];
     uint8_t  spells_known[16];
-    uint8_t  depot_container_id;
-    uint8_t  locker_container_id;
+    uint16_t depot_container_id;
+    uint16_t locker_container_id;
 
     uint8_t  trade_partner_slot;     /* 0xFF if none */
     uint8_t  trade_state;            /* 0 = none, 1 = offered, 2 = accepted */
@@ -336,14 +340,14 @@ struct GameSession {
     uint32_t skull_deadline_ms;
     uint32_t infight_deadline_ms;
     uint8_t  unjustified_kills;
-    uint32_t attacked_by_players_mask;
+    uint64_t attacked_by_players_mask;
     uint8_t  blessings;
     uint32_t bank_balance;
 
     /* Party */
     uint8_t  party_leader_slot;      /* 0xFF if none */
-    uint8_t  party_invites_mask;
-    uint8_t  party_invited_by_mask;
+    uint64_t party_invites_mask;
+    uint64_t party_invited_by_mask;
     uint8_t  party_shared_exp;
 
     /* VIP */
@@ -369,6 +373,10 @@ struct GameWorld {
     uint8_t floor_count;
     uint16_t floor_z_mask;
     uint64_t floor_hash_mask;
+    uint8_t fast_floor_active;
+    uint8_t fast_floor_z;
+    uint64_t fast_floor_p_hash;
+    uint64_t fast_floor_m_hash;
     Monster monsters[MAX_MONSTERS];
     MonsterHomeRuntime monster_homes[MAX_ACTIVE_MONSTER_HOMES];
     uint16_t monster_home_count;

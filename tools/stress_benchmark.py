@@ -237,8 +237,146 @@ def main():
             f"register={reg_ms:.2f} ms, first_login={new_login_ms:.2f} ms"
         )
 
+        # 7. 50-Player Concurrent Stress Test (4 default + 1 Speedrunner + 45 newly registered = 50 online)
+        print("\n-----------------------------------------------------------------")
+        print("   50-PLAYER MASS CONCURRENCY & BROADCAST STRESS TEST            ")
+        print("-----------------------------------------------------------------")
+        all_50_accounts = list(ACCOUNTS) + [(777777, "secret", "Speedrunner", reg_data["creature_id"])]
+        t_reg_batch0 = time.perf_counter()
+        for idx in range(45):
+            acc_num = 2000 + idx
+            pw = f"pass{idx}"
+            char_name = f"Player {idx + 1}"
+            req = urllib.request.Request(
+                f"http://{HOST}:{http_port}/api/register",
+                data=json.dumps({"account": acc_num, "password": pw, "name": char_name}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=2.0) as resp:
+                r_data = json.loads(resp.read().decode("utf-8"))
+            assert r_data.get("status") == "ok", f"Batch register failed at {idx}: {r_data}"
+            all_50_accounts.append((acc_num, pw, char_name, r_data["creature_id"]))
+        reg_batch_ms = (time.perf_counter() - t_reg_batch0) * 1000.0
+        print(
+            f"[7a] Registered 45 Additional Accounts via /api/register: "
+            f"{reg_batch_ms:.2f} ms total ({reg_batch_ms/45:.2f} ms/account)"
+        )
+
+        # Connect all 50 players concurrently
+        sessions_50 = []
+        login_50_latencies = []
+        t_login50_start = time.perf_counter()
+        for acc_num, pw, char_name, cid in all_50_accounts:
+            t_p = time.perf_counter()
+            c = ProtocolClient(HOST, acc_num, pw, char_name, cid)
+            c.connect()
+            wait_for_spawn(c, timeout=5.0)
+            login_50_latencies.append((time.perf_counter() - t_p) * 1000.0)
+            sessions_50.append(c)
+        total_login50_ms = (time.perf_counter() - t_login50_start) * 1000.0
+        print(
+            f"[7b] 50 Concurrent Players Logged In & Spawned: "
+            f"{total_login50_ms:.2f} ms total "
+            f"(p50={percentile(login_50_latencies, 50):.2f} ms, "
+            f"p95={percentile(login_50_latencies, 95):.2f} ms, "
+            f"p99={percentile(login_50_latencies, 99):.2f} ms)"
+        )
+
+        # Verify all 50 players appear in /api/status
+        t_stat50 = time.perf_counter()
+        with urllib.request.urlopen(f"http://{HOST}:{http_port}/api/status", timeout=2.0) as resp:
+            status_50 = json.loads(resp.read().decode("utf-8"))
+        stat50_ms = (time.perf_counter() - t_stat50) * 1000.0
+        online_50 = status_50.get("player_count", 0)
+        players_list_50 = len(status_50.get("players", []))
+        assert online_50 == 50 and players_list_50 == 50, (
+            f"Expected 50 players online in /api/status, got player_count={online_50}, len={players_list_50}"
+        )
+        print(
+            f"[7c] /api/status Verified 50/50 Online Players: "
+            f"response_time={stat50_ms:.2f} ms, payload_players={players_list_50}"
+        )
+
+        # Spread 50 players across 5 hubs (10 players per hub) and measure teleport latency under 50-player load
+        hubs = [
+            (32369, 32241, 7),  # Thais Crossroads
+            (32360, 31782, 7),  # Carlin Temple
+            (32957, 32076, 7),  # Venore Temple
+            (33217, 31814, 8),  # Edron Temple
+            (33213, 32454, 1),  # Darashia
+        ]
+        tp_50_latencies = []
+        for idx, c in enumerate(sessions_50):
+            hx, hy, hz = hubs[idx % len(hubs)]
+            tx = hx + ((idx // len(hubs)) % 5) - 2
+            ty = hy + ((idx // len(hubs)) // 5)
+            t_tp = time.perf_counter()
+            send_words(c, f"/tp {tx} {ty} {hz}")
+            deadline = time.perf_counter() + 3.0
+            while time.perf_counter() < deadline:
+                if c.pos[2] == hz and abs(c.pos[0] - tx) <= 3 and abs(c.pos[1] - ty) <= 3:
+                    break
+                rd, _, _ = select.select([c.sock], [], [], 0.002)
+                if rd:
+                    c.receive()
+            tp_50_latencies.append((time.perf_counter() - t_tp) * 1000.0)
+        print(
+            f"[7d] 50-Player Cross-Continent Teleportation (5 Hubs x 10 Players): "
+            f"p50={percentile(tp_50_latencies, 50):.2f} ms, "
+            f"p95={percentile(tp_50_latencies, 95):.2f} ms, "
+            f"p99={percentile(tp_50_latencies, 99):.2f} ms"
+        )
+
+        # 50-Player Global Server Broadcast Storm (10 global broadcasts -> 500 client deliveries)
+        bcast_50_latencies = []
+        for b_idx in range(10):
+            for c in sessions_50:
+                c.text_messages.clear()
+            msg = f"Global 50-player benchmark {b_idx}"
+            t_b = time.perf_counter()
+            b_req = urllib.request.Request(
+                f"http://{HOST}:{http_port}/api/broadcast",
+                data=json.dumps({"message": msg}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "Accept": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(b_req, timeout=2.0) as resp:
+                resp.read()
+            deadline = time.perf_counter() + 3.0
+            while time.perf_counter() < deadline:
+                pending_socks = [
+                    c.sock for c in sessions_50
+                    if not any(msg in tm[1] for tm in c.text_messages)
+                ]
+                if not pending_socks:
+                    break
+                rd, _, _ = select.select(pending_socks, [], [], 0.002)
+                for sock in rd:
+                    for c in sessions_50:
+                        if c.sock == sock:
+                            c.receive()
+                            break
+            bcast_50_latencies.append((time.perf_counter() - t_b) * 1000.0)
+        print(
+            f"[7e] 50-Player Global Broadcast Storm (10 broadcasts -> 500 client deliveries): "
+            f"p50={percentile(bcast_50_latencies, 50):.2f} ms, "
+            f"p95={percentile(bcast_50_latencies, 95):.2f} ms, "
+            f"p99={percentile(bcast_50_latencies, 99):.2f} ms"
+        )
+
+        # Cleanly log out all 50 players
+        t_out0 = time.perf_counter()
+        for c in sessions_50:
+            safe_logout(c)
+        logout_50_ms = (time.perf_counter() - t_out0) * 1000.0
+        print(
+            f"[7f] Clean Logout & Persistence of 50 Players: "
+            f"{logout_50_ms:.2f} ms total ({logout_50_ms/50:.2f} ms/player)"
+        )
+
         print("\n=================================================================")
-        print("   STRESS & PROFILING SUITE COMPLETED SUCCESSFULLY (0 ERRORS)    ")
+        print("   50-PLAYER STRESS & PROFILING SUITE COMPLETED (0 ERRORS)       ")
         print("=================================================================")
     finally:
         try:

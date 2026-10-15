@@ -15,13 +15,17 @@
 #define INVENTORY_FIRST_SLOT       1
 #define INVENTORY_LAST_SLOT       10
 #define INVENTORY_WINDOW_COUNT    16
-#define INVENTORY_CONTAINER_COUNT 192
+#if defined(ESP_PLATFORM) || defined(ARDUINO) || defined(ESP32)
+#define INVENTORY_CONTAINER_COUNT 256
+#else
+#define INVENTORY_CONTAINER_COUNT 1024
+#endif
 /* Fixed per-container storage budget. Catalogues may describe larger static
  * map containers; inventory.cpp consistently exposes this bounded effective
  * capacity so the wire view can never promise slots the store cannot hold. */
 #define INVENTORY_CONTAINER_MAX   20
-#define INVENTORY_NO_CONTAINER  0xFF
-#define INVENTORY_OWNED_ROOT    0xFE
+#define INVENTORY_NO_CONTAINER  0xFFFFu
+#define INVENTORY_OWNED_ROOT    0xFFFEu
 
 enum InventoryItemKind {
     INVENTORY_ITEM_PLAIN,
@@ -92,7 +96,7 @@ const RingDefinition* ring_definition_find(uint16_t id);
 struct InventoryItem {
     uint16_t type;           /* Tibia 7.70 client TypeID */
     uint8_t subtype;         /* stack count or fluid type, when required */
-    uint8_t container;       /* stable world-pool handle or NO_CONTAINER */
+    uint16_t container;      /* stable world-pool handle or NO_CONTAINER */
     /* Absolute wrap-safe deadline while the current type has Expire. A
      * manually paused ExpireStop stage keeps its remaining milliseconds in
      * the same field; zero means that no decay has ever been started. */
@@ -114,8 +118,8 @@ struct InventoryStore {
 struct InventoryState {
     InventoryStore* store;
     InventoryItem slots[INVENTORY_LAST_SLOT + 1];
-    uint8_t open[INVENTORY_WINDOW_COUNT];
-    uint8_t open_anchor[INVENTORY_WINDOW_COUNT];
+    uint16_t open[INVENTORY_WINDOW_COUNT];
+    uint16_t open_anchor[INVENTORY_WINDOW_COUNT];
 };
 
 struct InventoryCombatStats {
@@ -245,7 +249,7 @@ int inventory_open_world(InventoryState* state, NetMsgWriter* w,
 /* Close stale windows and optionally refresh the rest. floor_roots contains
  * the world-container roots that are currently adjacent to this player. */
 int inventory_revalidate_windows(InventoryState* state, NetMsgWriter* w,
-                                 const uint8_t* floor_roots,
+                                 const uint16_t* floor_roots,
                                  uint8_t floor_root_count, int refresh);
 
 /* Close, navigate to the parent, or resend one client container window. */

@@ -298,13 +298,14 @@ static void server_task(void* param)
             if (hc_timeout < timeout_ms) timeout_ms = hc_timeout;
         }
 
-        int ready = net_select(socks, count, timeout_ms);
+        uint8_t ready_flags[3 + MAX_PENDING_LOGINS + MAX_GAME_SESSIONS + HTTP_SERVER_MAX_CLIENTS];
+        int ready = net_select_ex(socks, count, timeout_ms, ready_flags);
         if (ready < 0) {
             printf("[NET] select() returned error, breaking\n");
             break;
         }
 
-        if (ready & 1) {
+        if (ready > 0 && ready_flags[0]) {
             char peer_ip[32];
             net_sock client = net_accept(login_listener, peer_ip, (int)sizeof(peer_ip));
             if (client != NET_INVALID_SOCK) {
@@ -326,7 +327,7 @@ static void server_task(void* param)
             }
         }
 
-        if (ready & 2) {
+        if (ready > 0 && ready_flags[1]) {
             char peer_ip[32];
             net_sock client = net_accept(game_listener, peer_ip, (int)sizeof(peer_ip));
             if (client != NET_INVALID_SOCK) {
@@ -347,15 +348,15 @@ static void server_task(void* param)
             }
         }
 
-        if (http_l_idx >= 0 && (ready & (1 << http_l_idx))) {
+        if (ready > 0 && http_l_idx >= 0 && ready_flags[http_l_idx]) {
             http_server_accept(&g_http_server);
         }
 
-        for (int i = 2; i < count; ++i) {
+        for (int i = 2; ready > 0 && i < count; ++i) {
             if (i == http_l_idx) {
                 continue;
             }
-            if (!(ready & (1 << i))) {
+            if (!ready_flags[i]) {
                 continue;
             }
             if (selected_http[i] >= 0) {

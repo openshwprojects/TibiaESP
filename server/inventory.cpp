@@ -138,7 +138,7 @@ enum ItemLocationKind {
 
 struct ItemLocation {
     uint8_t kind;
-    uint8_t owner;
+    uint16_t owner;
     uint8_t index;
 };
 
@@ -201,7 +201,7 @@ static void container_name(uint16_t item_type_id, char* out, int outcap)
     out[outcap - 1] = 0;
 }
 
-static InventoryContainer* container_mut(InventoryState* state, uint8_t id)
+static InventoryContainer* container_mut(InventoryState* state, uint16_t id)
 {
     if (!state || !state->store || id >= INVENTORY_CONTAINER_COUNT ||
         !state->store->containers[id].used) {
@@ -211,7 +211,7 @@ static InventoryContainer* container_mut(InventoryState* state, uint8_t id)
 }
 
 static const InventoryContainer* container_at(const InventoryState* state,
-                                               uint8_t id)
+                                               uint16_t id)
 {
     if (!state || !state->store || id >= INVENTORY_CONTAINER_COUNT ||
         !state->store->containers[id].used) {
@@ -228,15 +228,15 @@ static int item_has_valid_container(const InventoryState* state,
     return container && container->item_type == item->type;
 }
 
-static uint8_t allocate_container(InventoryStore* store, uint16_t item_type_id,
-                                  const InventoryItem* items, uint8_t size)
+static uint16_t allocate_container(InventoryStore* store, uint16_t item_type_id,
+                                   const InventoryItem* items, uint8_t size)
 {
     uint8_t capacity = container_capacity(item_type_id);
     if (!store || capacity == 0 || size > capacity ||
         size > INVENTORY_CONTAINER_MAX) {
         return INVENTORY_NO_CONTAINER;
     }
-    for (uint8_t id = 0; id < INVENTORY_CONTAINER_COUNT; ++id) {
+    for (uint16_t id = 0; id < INVENTORY_CONTAINER_COUNT; ++id) {
         InventoryContainer* container = &store->containers[id];
         if (container->used) {
             continue;
@@ -253,7 +253,7 @@ static uint8_t allocate_container(InventoryStore* store, uint16_t item_type_id,
     return INVENTORY_NO_CONTAINER;
 }
 
-static void release_container_tree(InventoryStore* store, uint8_t id,
+static void release_container_tree(InventoryStore* store, uint16_t id,
                                    uint8_t visited[INVENTORY_CONTAINER_COUNT])
 {
     if (!store || id >= INVENTORY_CONTAINER_COUNT || visited[id] ||
@@ -264,18 +264,18 @@ static void release_container_tree(InventoryStore* store, uint8_t id,
     /* Iterative traversal keeps worst-case cleanup off the ESP task's call
      * stack. Each fixed-pool handle is pushed at most once, even if corrupt
      * input ever creates a cycle or duplicate reference. */
-    uint8_t pending[INVENTORY_CONTAINER_COUNT];
+    uint16_t pending[INVENTORY_CONTAINER_COUNT];
     uint16_t pending_count = 0;
     visited[id] = 1;
     pending[pending_count++] = id;
     while (pending_count > 0) {
-        uint8_t current = pending[--pending_count];
+        uint16_t current = pending[--pending_count];
         InventoryContainer* container = &store->containers[current];
         if (!container->used) {
             continue;
         }
         for (uint8_t i = 0; i < container->size; ++i) {
-            uint8_t child = container->items[i].container;
+            uint16_t child = container->items[i].container;
             if (child < INVENTORY_CONTAINER_COUNT && !visited[child] &&
                 store->containers[child].used) {
                 visited[child] = 1;
@@ -329,7 +329,7 @@ int inventory_make_container(InventoryStore* store, uint16_t client_id,
         return 0;
     }
     clear_item(item);
-    uint8_t handle = allocate_container(store, client_id, contents, count);
+    uint16_t handle = allocate_container(store, client_id, contents, count);
     if (handle == INVENTORY_NO_CONTAINER) {
         return 0;
     }
@@ -705,7 +705,7 @@ static void add_catalog_weight(uint64_t* total, const InventoryItem* item,
 
 static int queue_item_container(const InventoryStore* store,
                                 const InventoryItem* item,
-                                uint8_t pending[INVENTORY_CONTAINER_COUNT],
+                                uint16_t pending[INVENTORY_CONTAINER_COUNT],
                                 uint16_t* pending_count,
                                 uint8_t visited[INVENTORY_CONTAINER_COUNT])
 {
@@ -725,11 +725,11 @@ static int queue_item_container(const InventoryStore* store,
 
 static void add_nested_container_weight(
     const InventoryStore* store,
-    uint8_t pending[INVENTORY_CONTAINER_COUNT], uint16_t* pending_count,
+    uint16_t pending[INVENTORY_CONTAINER_COUNT], uint16_t* pending_count,
     uint8_t visited[INVENTORY_CONTAINER_COUNT], uint64_t* total)
 {
     while (*pending_count > 0 && *total < 0xFFFFFFFFu) {
-        const uint8_t handle = pending[--(*pending_count)];
+        const uint16_t handle = pending[--(*pending_count)];
         const InventoryContainer* container = &store->containers[handle];
         const uint8_t size = container->size < INVENTORY_CONTAINER_MAX
             ? container->size : INVENTORY_CONTAINER_MAX;
@@ -749,7 +749,7 @@ uint32_t inventory_item_complete_weight(const InventoryStore* store,
         return 0;
     }
     uint64_t total = 0;
-    uint8_t pending[INVENTORY_CONTAINER_COUNT];
+    uint16_t pending[INVENTORY_CONTAINER_COUNT];
     uint8_t visited[INVENTORY_CONTAINER_COUNT];
     uint16_t pending_count = 0;
     memset(visited, 0, sizeof(visited));
@@ -767,7 +767,7 @@ uint32_t inventory_total_weight(const InventoryState* state)
         return 0;
     }
     uint64_t total = 0;
-    uint8_t pending[INVENTORY_CONTAINER_COUNT];
+    uint16_t pending[INVENTORY_CONTAINER_COUNT];
     uint8_t visited[INVENTORY_CONTAINER_COUNT];
     uint16_t pending_count = 0;
     memset(visited, 0, sizeof(visited));
@@ -784,9 +784,9 @@ uint32_t inventory_total_weight(const InventoryState* state)
     return (uint32_t)total;
 }
 
-static uint8_t container_parent(const InventoryState* state, uint8_t child)
+static uint16_t container_parent(const InventoryState* state, uint16_t child)
 {
-    for (uint8_t parent = 0; parent < INVENTORY_CONTAINER_COUNT; ++parent) {
+    for (uint16_t parent = 0; parent < INVENTORY_CONTAINER_COUNT; ++parent) {
         const InventoryContainer* container = container_at(state, parent);
         if (!container) {
             continue;
@@ -814,7 +814,7 @@ static void write_slot(const InventoryState* state, NetMsgWriter* w, uint8_t slo
 }
 
 static void write_container(const InventoryState* state, NetMsgWriter* w,
-                            uint8_t window_id, uint8_t container_id)
+                            uint8_t window_id, uint16_t container_id)
 {
     const InventoryContainer* contents = container_at(state, container_id);
     uint8_t capacity = contents ? container_capacity(contents->item_type) : 0;
@@ -838,7 +838,7 @@ static void write_container(const InventoryState* state, NetMsgWriter* w,
 static void write_open_containers(const InventoryState* state, NetMsgWriter* w)
 {
     for (uint8_t window_id = 0; window_id < INVENTORY_WINDOW_COUNT; ++window_id) {
-        uint8_t container_id = state->open[window_id];
+        uint16_t container_id = state->open[window_id];
         if (container_at(state, container_id)) {
             write_container(state, w, window_id, container_id);
         }
@@ -871,7 +871,7 @@ void inventory_state_clear(InventoryState* state)
     if (store) {
         for (uint8_t slot = INVENTORY_FIRST_SLOT;
              slot <= INVENTORY_LAST_SLOT; ++slot) {
-            uint8_t container = state->slots[slot].container;
+            uint16_t container = state->slots[slot].container;
             if (container < INVENTORY_CONTAINER_COUNT) {
                 release_container_tree(store, container, visited);
             }
@@ -882,9 +882,10 @@ void inventory_state_clear(InventoryState* state)
     for (uint8_t slot = 0; slot <= INVENTORY_LAST_SLOT; ++slot) {
         clear_item(&state->slots[slot]);
     }
-    memset(state->open, INVENTORY_NO_CONTAINER, sizeof(state->open));
-    memset(state->open_anchor, INVENTORY_NO_CONTAINER,
-           sizeof(state->open_anchor));
+    for (uint8_t w = 0; w < INVENTORY_WINDOW_COUNT; ++w) {
+        state->open[w] = INVENTORY_NO_CONTAINER;
+        state->open_anchor[w] = INVENTORY_NO_CONTAINER;
+    }
 }
 
 int inventory_state_init(InventoryState* state, InventoryStore* store)
@@ -895,11 +896,12 @@ int inventory_state_init(InventoryState* state, InventoryStore* store)
     memset(state, 0, sizeof(*state));
     state->store = store;
     memcpy(state->slots, g_initial_slots, sizeof(g_initial_slots));
-    memset(state->open, INVENTORY_NO_CONTAINER, sizeof(state->open));
-    memset(state->open_anchor, INVENTORY_NO_CONTAINER,
-           sizeof(state->open_anchor));
+    for (uint8_t w = 0; w < INVENTORY_WINDOW_COUNT; ++w) {
+        state->open[w] = INVENTORY_NO_CONTAINER;
+        state->open_anchor[w] = INVENTORY_NO_CONTAINER;
+    }
 
-    uint8_t bag = allocate_container(
+    uint16_t bag = allocate_container(
         store, ITEM_BAG, g_initial_bag,
         (uint8_t)(sizeof(g_initial_bag) / sizeof(g_initial_bag[0])));
     if (bag == INVENTORY_NO_CONTAINER) {
@@ -911,7 +913,7 @@ int inventory_state_init(InventoryState* state, InventoryStore* store)
         sizeof(g_initial_backpack) / sizeof(g_initial_backpack[0])];
     memcpy(backpack_items, g_initial_backpack, sizeof(backpack_items));
     backpack_items[2].container = bag;
-    uint8_t backpack = allocate_container(
+    uint16_t backpack = allocate_container(
         store, ITEM_BACKPACK, backpack_items,
         (uint8_t)(sizeof(backpack_items) / sizeof(backpack_items[0])));
     if (backpack == INVENTORY_NO_CONTAINER) {
@@ -943,7 +945,7 @@ const InventoryItem* inventory_find(const InventoryState* state,
     }
     if (y >= 0x40 && y < 0x40 + INVENTORY_WINDOW_COUNT) {
         uint8_t window_id = (uint8_t)(y - 0x40);
-        uint8_t container_id = state->open[window_id];
+        uint16_t container_id = state->open[window_id];
         const InventoryContainer* container = container_at(state, container_id);
         if (container && z < container->size) {
             return &container->items[z];
@@ -963,7 +965,7 @@ InventoryItem* inventory_find_mut(InventoryState* state,
     }
     if (y >= 0x40 && y < 0x40 + INVENTORY_WINDOW_COUNT) {
         uint8_t window_id = (uint8_t)(y - 0x40);
-        uint8_t container_id = state->open[window_id];
+        uint16_t container_id = state->open[window_id];
         InventoryContainer* container = container_mut(state, container_id);
         if (container && z < container->size) {
             return &container->items[z];
@@ -1004,7 +1006,7 @@ int inventory_open(InventoryState* state, NetMsgWriter* w,
         !item_has_valid_container(state, item)) {
         return 0;
     }
-    uint8_t anchor = INVENTORY_OWNED_ROOT;
+    uint16_t anchor = INVENTORY_OWNED_ROOT;
     if (y >= 0x40 && y < 0x40 + INVENTORY_WINDOW_COUNT) {
         anchor = state->open_anchor[y - 0x40];
         if (anchor == INVENTORY_NO_CONTAINER) {
@@ -1045,11 +1047,11 @@ int inventory_up(InventoryState* state, NetMsgWriter* w, uint8_t window_id)
     if (window_id >= INVENTORY_WINDOW_COUNT) {
         return 0;
     }
-    uint8_t container_id = state->open[window_id];
+    uint16_t container_id = state->open[window_id];
     if (!container_at(state, container_id)) {
         return 0;
     }
-    uint8_t parent = container_parent(state, container_id);
+    uint16_t parent = container_parent(state, container_id);
     if (!container_at(state, parent)) {
         return 0;
     }
@@ -1063,7 +1065,7 @@ int inventory_refresh(const InventoryState* state, NetMsgWriter* w, uint8_t wind
     if (window_id >= INVENTORY_WINDOW_COUNT) {
         return 0;
     }
-    uint8_t container_id = state->open[window_id];
+    uint16_t container_id = state->open[window_id];
     if (!container_at(state, container_id)) {
         return 0;
     }
@@ -1091,7 +1093,7 @@ static int resolve_location(const InventoryState* state,
     }
     if (y >= 0x40 && y < 0x40 + INVENTORY_WINDOW_COUNT) {
         uint8_t window_id = (uint8_t)(y - 0x40);
-        uint8_t container_id = state->open[window_id];
+        uint16_t container_id = state->open[window_id];
         const InventoryContainer* container = container_at(state, container_id);
         if (!container) {
             return 0;
@@ -1152,7 +1154,7 @@ static void remove_location(InventoryState* state, const ItemLocation* location)
     clear_item(&container->items[size - 1]);
 }
 
-static int insert_container_item(InventoryState* state, uint8_t container_id,
+static int insert_container_item(InventoryState* state, uint16_t container_id,
                                  uint8_t index, const InventoryItem* item)
 {
     InventoryContainer* container = container_mut(state, container_id);
@@ -1173,14 +1175,14 @@ static int insert_container_item(InventoryState* state, uint8_t container_id,
 }
 
 static int creates_container_cycle(const InventoryState* state,
-                                   uint8_t moving_container,
-                                   uint8_t destination_container)
+                                   uint16_t moving_container,
+                                   uint16_t destination_container)
 {
     if (!container_at(state, moving_container)) {
         return 0;
     }
-    uint8_t current = destination_container;
-    for (uint8_t depth = 0; depth < INVENTORY_CONTAINER_COUNT; ++depth) {
+    uint16_t current = destination_container;
+    for (uint16_t depth = 0; depth < INVENTORY_CONTAINER_COUNT; ++depth) {
         if (current == moving_container) {
             return 1;
         }
@@ -1192,14 +1194,14 @@ static int creates_container_cycle(const InventoryState* state,
     return 1;
 }
 
-static int container_is_within(const InventoryState* state, uint8_t candidate,
-                               uint8_t root)
+static int container_is_within(const InventoryState* state, uint16_t candidate,
+                               uint16_t root)
 {
     if (!container_at(state, candidate) || !container_at(state, root)) {
         return 0;
     }
-    uint8_t current = candidate;
-    for (uint8_t depth = 0; depth < INVENTORY_CONTAINER_COUNT; ++depth) {
+    uint16_t current = candidate;
+    for (uint16_t depth = 0; depth < INVENTORY_CONTAINER_COUNT; ++depth) {
         if (current == root) {
             return 1;
         }
@@ -1212,7 +1214,7 @@ static int container_is_within(const InventoryState* state, uint8_t candidate,
 }
 
 static void close_container_tree_windows(InventoryState* state,
-                                         NetMsgWriter* w, uint8_t root)
+                                         NetMsgWriter* w, uint16_t root)
 {
     if (!container_at(state, root)) {
         return;
@@ -1228,11 +1230,11 @@ static void close_container_tree_windows(InventoryState* state,
     }
 }
 
-static int container_is_owned(const InventoryState* state, uint8_t candidate)
+static int container_is_owned(const InventoryState* state, uint16_t candidate)
 {
     for (uint8_t slot = INVENTORY_FIRST_SLOT;
          slot <= INVENTORY_LAST_SLOT; ++slot) {
-        uint8_t root = state->slots[slot].container;
+        uint16_t root = state->slots[slot].container;
         if (container_is_within(state, candidate, root)) {
             return 1;
         }
@@ -1240,7 +1242,7 @@ static int container_is_owned(const InventoryState* state, uint8_t candidate)
     return 0;
 }
 
-static int floor_root_is_accessible(uint8_t root, const uint8_t* floor_roots,
+static int floor_root_is_accessible(uint16_t root, const uint16_t* floor_roots,
                                     uint8_t floor_root_count)
 {
     for (uint8_t i = 0; i < floor_root_count; ++i) {
@@ -1252,13 +1254,13 @@ static int floor_root_is_accessible(uint8_t root, const uint8_t* floor_roots,
 }
 
 int inventory_revalidate_windows(InventoryState* state, NetMsgWriter* w,
-                                 const uint8_t* floor_roots,
+                                 const uint16_t* floor_roots,
                                  uint8_t floor_root_count, int refresh)
 {
     int writes = 0;
     for (uint8_t window_id = 0; window_id < INVENTORY_WINDOW_COUNT; ++window_id) {
-        uint8_t container = state->open[window_id];
-        uint8_t anchor = state->open_anchor[window_id];
+        uint16_t container = state->open[window_id];
+        uint16_t anchor = state->open_anchor[window_id];
         if (container == INVENTORY_NO_CONTAINER) {
             continue;
         }
@@ -2033,7 +2035,7 @@ uint32_t inventory_count_item(const InventoryState* state, uint16_t item_type)
         return 0;
     }
     uint32_t count = 0;
-    uint8_t pending[INVENTORY_CONTAINER_COUNT];
+    uint16_t pending[INVENTORY_CONTAINER_COUNT];
     uint8_t visited[INVENTORY_CONTAINER_COUNT];
     uint16_t pending_count = 0;
     memset(visited, 0, sizeof(visited));
@@ -2047,7 +2049,7 @@ uint32_t inventory_count_item(const InventoryState* state, uint16_t item_type)
         queue_item_container(state->store, item, pending, &pending_count, visited);
     }
     while (pending_count > 0) {
-        uint8_t container_id = pending[--pending_count];
+        uint16_t container_id = pending[--pending_count];
         const InventoryContainer* container = container_at(state, container_id);
         if (!container) continue;
         uint8_t size = container->size > INVENTORY_CONTAINER_MAX
@@ -2070,7 +2072,7 @@ uint32_t inventory_count_money(const InventoryState* state)
         return 0;
     }
     uint64_t total = 0;
-    uint8_t pending[INVENTORY_CONTAINER_COUNT];
+    uint16_t pending[INVENTORY_CONTAINER_COUNT];
     uint8_t visited[INVENTORY_CONTAINER_COUNT];
     uint16_t pending_count = 0;
     memset(visited, 0, sizeof(visited));
@@ -2087,7 +2089,7 @@ uint32_t inventory_count_money(const InventoryState* state)
         queue_item_container(state->store, item, pending, &pending_count, visited);
     }
     while (pending_count > 0) {
-        uint8_t container_id = pending[--pending_count];
+        uint16_t container_id = pending[--pending_count];
         const InventoryContainer* container = container_at(state, container_id);
         if (!container) continue;
         uint8_t size = container->size > INVENTORY_CONTAINER_MAX
@@ -2118,7 +2120,7 @@ int inventory_delete_item(InventoryState* state, uint16_t item_type, uint32_t am
     uint32_t remaining = amount;
 
     /* First pass: containers */
-    uint8_t pending[INVENTORY_CONTAINER_COUNT];
+    uint16_t pending[INVENTORY_CONTAINER_COUNT];
     uint8_t visited[INVENTORY_CONTAINER_COUNT];
     uint16_t pending_count = 0;
     memset(visited, 0, sizeof(visited));
@@ -2127,7 +2129,7 @@ int inventory_delete_item(InventoryState* state, uint16_t item_type, uint32_t am
         queue_item_container(state->store, &state->slots[slot], pending, &pending_count, visited);
     }
     while (pending_count > 0 && remaining > 0) {
-        uint8_t container_id = pending[--pending_count];
+        uint16_t container_id = pending[--pending_count];
         InventoryContainer* container = container_mut(state, container_id);
         if (!container || !container->used) continue;
         for (int i = (int)container->size - 1; i >= 0 && remaining > 0; --i) {
@@ -2190,7 +2192,7 @@ int inventory_give_item(InventoryState* state, InventoryItem item)
     }
     /* 1. Try to merge into an existing stackable stack in carried containers */
     if (inventory_item_is_stackable(&item) && item.subtype > 0) {
-        uint8_t pending[INVENTORY_CONTAINER_COUNT];
+        uint16_t pending[INVENTORY_CONTAINER_COUNT];
         uint8_t visited[INVENTORY_CONTAINER_COUNT];
         uint16_t pending_count = 0;
         memset(visited, 0, sizeof(visited));
@@ -2198,7 +2200,7 @@ int inventory_give_item(InventoryState* state, InventoryItem item)
             queue_item_container(state->store, &state->slots[slot], pending, &pending_count, visited);
         }
         while (pending_count > 0 && item.subtype > 0) {
-            uint8_t container_id = pending[--pending_count];
+            uint16_t container_id = pending[--pending_count];
             InventoryContainer* container = container_mut(state, container_id);
             if (!container || !container->used) continue;
             for (uint8_t i = 0; i < container->size && item.subtype > 0; ++i) {
@@ -2225,7 +2227,7 @@ int inventory_give_item(InventoryState* state, InventoryItem item)
 
     /* 2. Try to put into equipped backpack (slot 3) */
     if (state->slots[3].container < INVENTORY_CONTAINER_COUNT) {
-        uint8_t bp_id = state->slots[3].container;
+        uint16_t bp_id = state->slots[3].container;
         InventoryContainer* bp = container_mut(state, bp_id);
         if (bp && bp->used && bp->size < INVENTORY_CONTAINER_MAX) {
             insert_container_item(state, bp_id, 0, &item);
@@ -2234,7 +2236,7 @@ int inventory_give_item(InventoryState* state, InventoryItem item)
     }
 
     /* 3. Try any other carried container */
-    uint8_t pending[INVENTORY_CONTAINER_COUNT];
+    uint16_t pending[INVENTORY_CONTAINER_COUNT];
     uint8_t visited[INVENTORY_CONTAINER_COUNT];
     uint16_t pending_count = 0;
     memset(visited, 0, sizeof(visited));
@@ -2242,7 +2244,7 @@ int inventory_give_item(InventoryState* state, InventoryItem item)
         queue_item_container(state->store, &state->slots[slot], pending, &pending_count, visited);
     }
     while (pending_count > 0) {
-        uint8_t container_id = pending[--pending_count];
+        uint16_t container_id = pending[--pending_count];
         InventoryContainer* container = container_mut(state, container_id);
         if (!container || !container->used) continue;
         if (container->size < INVENTORY_CONTAINER_MAX) {

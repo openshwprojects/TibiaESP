@@ -39,8 +39,13 @@ void     net_close(net_sock s);
 
 /* Wait until one of the sockets is readable (a listener becomes readable
  * when a client connects) or timeout_ms elapses. Returns a bit mask with
- * bit i set when socks[i] is readable, 0 on timeout, -1 on error. */
+ * bit i set when socks[i] is readable (for i < 31), 0 on timeout, -1 on error. */
 int      net_select(const net_sock* socks, int count, int timeout_ms);
+
+/* Extended select supporting >31 sockets. Sets ready_out[i] = 1 when socks[i]
+ * is readable. Returns number of ready sockets, 0 on timeout, -1 on error. */
+int      net_select_ex(const net_sock* socks, int count, int timeout_ms,
+                       uint8_t* ready_out);
 
 /* Monotonic millisecond clock. Wraps after ~49 days: only use differences. */
 uint32_t net_now_ms(void);

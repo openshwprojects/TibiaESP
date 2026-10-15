@@ -460,7 +460,7 @@ static uint8_t get_player_skull_for(const GameSession* viewer, const GameSession
     if (subject->skull == SKULL_WHITE) return SKULL_WHITE;
 
     if (viewer && viewer != subject) {
-        if (viewer->attacked_by_players_mask & (1u << subject->slot)) {
+        if (viewer->attacked_by_players_mask & (1ULL << subject->slot)) {
             return SKULL_YELLOW;
         }
     }
@@ -504,10 +504,10 @@ static uint8_t get_player_shield_for(const GameSession* viewer, const GameSessio
         }
     }
 
-    if (viewer->party_invites_mask & (1u << subject->slot)) {
+    if (viewer->party_invites_mask & (1ULL << subject->slot)) {
         return SHIELD_WHITEYELLOW;
     }
-    if (subject->party_invites_mask & (1u << viewer->slot)) {
+    if (subject->party_invites_mask & (1ULL << viewer->slot)) {
         return SHIELD_WHITEBLUE;
     }
 
@@ -564,7 +564,7 @@ static void write_player_outfit(NetMsgWriter* w, const GameSession* subject)
 static void add_creature(NetMsgWriter* w, GameSession* viewer,
                          const GameSession* subject)
 {
-    uint32_t mask = (1u << subject->player_index);
+    uint64_t mask = (1ULL << subject->player_index);
     if (viewer->known_players & mask) {
         nmw_u16(w, CREATURE_KNOWN);
         nmw_u32(w, subject->creature_id);
@@ -729,11 +729,15 @@ static int compose_tile(const GameWorld* world, int x, int y, int z,
             things[count++].index = (uint16_t)i;
         }
     }
-    for (int i = 0; i < world->session_count && count < WORLD_MAP_TILE_ITEMS; ++i) {
-        const GameSession* player = &world->sessions[i];
-        if (player->logged_in && player->x == x && player->y == y && player->z == z) {
-            things[count].kind = TILE_THING_PLAYER;
-            things[count++].index = (uint16_t)i;
+    uint64_t tile_bit = spatial_tile_bit(x, y);
+    if (!world->fast_floor_active || world->fast_floor_z != z ||
+        (world->fast_floor_p_hash & tile_bit)) {
+        for (int i = 0; i < world->session_count && count < WORLD_MAP_TILE_ITEMS; ++i) {
+            const GameSession* player = &world->sessions[i];
+            if (player->logged_in && player->x == x && player->y == y && player->z == z) {
+                things[count].kind = TILE_THING_PLAYER;
+                things[count++].index = (uint16_t)i;
+            }
         }
     }
     int npc_start = 0, npc_end = 0;
@@ -745,17 +749,20 @@ static int compose_tile(const GameWorld* world, int x, int y, int z,
             things[count++].index = (uint16_t)i;
         }
     }
-    for (int i = 0; i < MAX_MONSTERS && count < WORLD_MAP_TILE_ITEMS; ++i) {
-        const Monster* monster = &world->monsters[i];
-        if (monster->active && monster->x == x && monster->y == y &&
-            monster->z == z) {
-            things[count].kind = TILE_THING_MONSTER;
-            things[count++].index = (uint16_t)i;
+    if (!world->fast_floor_active || world->fast_floor_z != z ||
+        (world->fast_floor_m_hash & tile_bit)) {
+        for (int i = 0; i < MAX_MONSTERS && count < WORLD_MAP_TILE_ITEMS; ++i) {
+            const Monster* monster = &world->monsters[i];
+            if (monster->active && monster->x == x && monster->y == y &&
+                monster->z == z) {
+                things[count].kind = TILE_THING_MONSTER;
+                things[count++].index = (uint16_t)i;
+            }
         }
     }
     if (world->floor_count > 0 && z >= 0 && z < 16 &&
         (world->floor_z_mask & (1u << z)) &&
-        (world->floor_hash_mask & spatial_tile_bit(x, y))) {
+        (world->floor_hash_mask & tile_bit)) {
         for (int i = world->floor_count - 1;
              i >= 0 && count < WORLD_MAP_TILE_ITEMS; --i) {
             if (floor_item_at(&world->floor_items[i], x, y, z)) {
@@ -864,12 +871,40 @@ static int player_stack_position(const GameSession* player,
 static void add_floor(NetMsgWriter* w, GameSession* s, int x, int y, int z,
                       int width, int height, int offset, int* skip)
 {
+    GameWorld* world = s->world;
+    int min_x = x + offset;
+    int max_x = min_x + width - 1;
+    int min_y = y + offset;
+    int max_y = min_y + height - 1;
+    uint64_t p_hash = 0;
+    uint64_t m_hash = 0;
+    for (int i = 0; i < world->session_count; ++i) {
+        const GameSession* p = &world->sessions[i];
+        if (p->logged_in && p->z == z &&
+            p->x >= min_x && p->x <= max_x &&
+            p->y >= min_y && p->y <= max_y) {
+            p_hash |= spatial_tile_bit(p->x, p->y);
+        }
+    }
+    for (int i = 0; i < MAX_MONSTERS; ++i) {
+        const Monster* m = &world->monsters[i];
+        if (m->active && m->z == z &&
+            m->x >= min_x && m->x <= max_x &&
+            m->y >= min_y && m->y <= max_y) {
+            m_hash |= spatial_tile_bit(m->x, m->y);
+        }
+    }
+    world->fast_floor_active = 1;
+    world->fast_floor_z = (uint8_t)z;
+    world->fast_floor_p_hash = p_hash;
+    world->fast_floor_m_hash = m_hash;
+
     for (int nx = 0; nx < width; ++nx) {
         for (int ny = 0; ny < height; ++ny) {
             int tx = x + nx + offset;
             int ty = y + ny + offset;
             WorldMapTile tile;
-            if (get_tile(s->world, tx, ty, z, &tile)) {
+            if (get_tile(world, tx, ty, z, &tile)) {
                 if (*skip >= 0) {
                     nmw_u8(w, (uint8_t)*skip);
                     nmw_u8(w, 0xFF);
@@ -885,6 +920,7 @@ static void add_floor(NetMsgWriter* w, GameSession* s, int x, int y, int z,
             }
         }
     }
+    world->fast_floor_active = 0;
 }
 
 /* Map description of a width x height area whose top-left tile is x, y on
@@ -1527,6 +1563,38 @@ static int choose_spawn(GameSession* s)
         if (tile_is_walkable(s->world, x, y, (uint8_t)base_z) &&
             tile_can_show_creature(s->world, x, y, (uint8_t)base_z) &&
             !tile_has_creature(s->world, x, y, (uint8_t)base_z)) {
+            s->x = (uint16_t)x;
+            s->y = (uint16_t)y;
+            s->z = (uint8_t)base_z;
+            return 1;
+        }
+    }
+    /* Expanding ring search for crowded spawns (50+ players in same temple) */
+    for (int r = 2; r <= 7; ++r) {
+        for (int dy = -r; dy <= r; ++dy) {
+            for (int dx = -r; dx <= r; ++dx) {
+                if (dx > -r && dx < r && dy > -r && dy < r) {
+                    continue;
+                }
+                int x = base_x + dx;
+                int y = base_y + dy;
+                if (tile_is_walkable(s->world, x, y, (uint8_t)base_z) &&
+                    tile_can_show_creature(s->world, x, y, (uint8_t)base_z) &&
+                    !tile_has_creature(s->world, x, y, (uint8_t)base_z)) {
+                    s->x = (uint16_t)x;
+                    s->y = (uint16_t)y;
+                    s->z = (uint8_t)base_z;
+                    return 1;
+                }
+            }
+        }
+    }
+    /* Fallback: allow stacking on a walkable spawn tile if area is 100% full */
+    for (unsigned i = 0; i < sizeof(offsets) / sizeof(offsets[0]); ++i) {
+        int x = base_x + offsets[i][0];
+        int y = base_y + offsets[i][1];
+        if (tile_is_walkable(s->world, x, y, (uint8_t)base_z) &&
+            tile_can_show_creature(s->world, x, y, (uint8_t)base_z)) {
             s->x = (uint16_t)x;
             s->y = (uint16_t)y;
             s->z = (uint8_t)base_z;
@@ -4568,7 +4636,19 @@ static int handle_slash_command(GameSession* s, const char* text)
         int x, y, z;
         const char* args = strchr(text, ' ');
         if (args && sscanf(args, " %d %d %d %c", &x, &y, &z, &extra) == 3) {
-            if (!teleport_player(s, x, y, z)) {
+            int ok = teleport_player(s, x, y, z);
+            if (!ok) {
+                for (int r = 1; r <= 3 && !ok; r++) {
+                    for (int dy = -r; dy <= r && !ok; dy++) {
+                        for (int dx = -r; dx <= r && !ok; dx++) {
+                            if (dx == -r || dx == r || dy == -r || dy == r) {
+                                ok = teleport_player(s, x + dx, y + dy, z);
+                            }
+                        }
+                    }
+                }
+            }
+            if (!ok) {
                 send_text(s, MESSAGE_EVENT_DEFAULT, "Sorry, not possible.");
             }
         } else {
@@ -5540,12 +5620,16 @@ static void open_player_depot(GameSession* s, uint16_t sprite_id, uint8_t window
         return;
     }
     CharacterRuntimeState* ch = &s->world->characters[s->player_index];
-    if (ch->depot_container_id == 0 || !s->world->inventory_store.containers[ch->depot_container_id].used) {
+    if (ch->depot_container_id == 0 ||
+        ch->depot_container_id >= INVENTORY_CONTAINER_COUNT ||
+        !s->world->inventory_store.containers[ch->depot_container_id].used) {
         InventoryItem depot_chest;
         inventory_make_container(&s->world->inventory_store, 3502, 0, 0, &depot_chest);
         ch->depot_container_id = depot_chest.container;
     }
-    if (ch->locker_container_id == 0 || !s->world->inventory_store.containers[ch->locker_container_id].used) {
+    if (ch->locker_container_id == 0 ||
+        ch->locker_container_id >= INVENTORY_CONTAINER_COUNT ||
+        !s->world->inventory_store.containers[ch->locker_container_id].used) {
         InventoryItem depot_chest;
         depot_chest.type = 3502;
         depot_chest.subtype = 0;
@@ -5569,7 +5653,7 @@ static void open_player_depot(GameSession* s, uint16_t sprite_id, uint8_t window
 }
 
 static uint8_t accessible_floor_container_roots(const GameSession* s,
-                                                uint8_t* roots,
+                                                uint16_t* roots,
                                                 uint8_t capacity)
 {
     uint8_t count = 0;
@@ -5589,9 +5673,9 @@ static uint8_t accessible_floor_container_roots(const GameSession* s,
 static int append_container_window_sync(GameSession* s, NetMsgWriter* w,
                                         int refresh)
 {
-    uint8_t roots[FLOOR_ITEM_CAPACITY];
+    uint16_t roots[FLOOR_ITEM_CAPACITY];
     uint8_t count = accessible_floor_container_roots(
-        s, roots, (uint8_t)sizeof(roots));
+        s, roots, FLOOR_ITEM_CAPACITY);
     return inventory_revalidate_windows(&s->inventory, w, roots, count,
                                         refresh);
 }
@@ -6098,7 +6182,7 @@ static int deliver_mail_item(GameWorld* world, const char* recipient_name, const
     for (int i = 0; i < world->session_count; ++i) {
         GameSession* sess = &world->sessions[i];
         if (sess->active && sess->logged_in && strcasecmp(sess->name, recipient_name) == 0) {
-            uint8_t depot_id = sess->depot_container_id;
+            uint16_t depot_id = sess->depot_container_id;
             if (depot_id < INVENTORY_CONTAINER_COUNT && world->inventory_store.containers[depot_id].used) {
                 InventoryContainer* dc = &world->inventory_store.containers[depot_id];
                 if (dc->size < INVENTORY_CONTAINER_MAX) {
@@ -10207,7 +10291,7 @@ static int is_attack_justified(const GameSession* attacker, const GameSession* v
 {
     if (!attacker || !victim) return 0;
     if (victim->skull == SKULL_WHITE || victim->skull == SKULL_RED) return 1;
-    if (attacker->attacked_by_players_mask & (1u << victim->slot)) return 1;
+    if (attacker->attacked_by_players_mask & (1ULL << victim->slot)) return 1;
     return 0;
 }
 
@@ -10273,8 +10357,8 @@ static void leave_party_internal(GameSession* s)
 
     for (int i = 0; i < world->session_count; ++i) {
         GameSession* other = &world->sessions[i];
-        other->party_invites_mask &= ~(1u << s->slot);
-        other->party_invited_by_mask &= ~(1u << s->slot);
+        other->party_invites_mask &= ~(1ULL << s->slot);
+        other->party_invited_by_mask &= ~(1ULL << s->slot);
     }
     s->party_invites_mask = 0;
     s->party_invited_by_mask = 0;
@@ -10366,8 +10450,8 @@ static void handle_party_invite(GameSession* s, NetMsgReader* r)
         s->party_shared_exp = 0;
     }
 
-    s->party_invites_mask |= (1u << target->slot);
-    target->party_invited_by_mask |= (1u << s->slot);
+    s->party_invites_mask |= (1ULL << target->slot);
+    target->party_invited_by_mask |= (1ULL << s->slot);
 
     char msg[96];
     snprintf(msg, sizeof(msg), "%s has invited you to their party.", s->name);
@@ -10390,14 +10474,14 @@ static void handle_party_join(GameSession* s, NetMsgReader* r)
         return;
     }
 
-    if (!(s->party_invited_by_mask & (1u << leader->slot))) {
+    if (!(s->party_invited_by_mask & (1ULL << leader->slot))) {
         send_text(s, MESSAGE_FAILURE, "You are not invited to this party.");
         return;
     }
 
     s->party_leader_slot = leader->slot;
-    s->party_invited_by_mask &= ~(1u << leader->slot);
-    leader->party_invites_mask &= ~(1u << s->slot);
+    s->party_invited_by_mask &= ~(1ULL << leader->slot);
+    leader->party_invites_mask &= ~(1ULL << s->slot);
 
     char msg[96];
     snprintf(msg, sizeof(msg), "%s has joined the party.", s->name);
@@ -10413,8 +10497,8 @@ static void handle_party_revoke(GameSession* s, NetMsgReader* r)
     GameSession* target = player_by_creature_id(s->world, target_id);
     if (!target) return;
 
-    s->party_invites_mask &= ~(1u << target->slot);
-    target->party_invited_by_mask &= ~(1u << s->slot);
+    s->party_invites_mask &= ~(1ULL << target->slot);
+    target->party_invited_by_mask &= ~(1ULL << s->slot);
 
     int member_count = 0;
     for (int i = 0; i < s->world->session_count; ++i) {
@@ -11057,18 +11141,18 @@ static void register_pvp_combat(GameSession* attacker, GameSession* victim, uint
 
     /* If victim is already red or white skulled, attacker defends against / hunts criminal */
     if (victim->skull == SKULL_WHITE || victim->skull == SKULL_RED) {
-        victim->attacked_by_players_mask |= (1u << attacker->slot);
+        victim->attacked_by_players_mask |= (1ULL << attacker->slot);
         send_creature_skull(victim, attacker->creature_id, SKULL_YELLOW);
         return;
     }
 
     /* If victim previously attacked attacker, attacker is defending */
-    if (attacker->attacked_by_players_mask & (1u << victim->slot)) {
+    if (attacker->attacked_by_players_mask & (1ULL << victim->slot)) {
         return;
     }
 
     /* Unprovoked attack on innocent player */
-    victim->attacked_by_players_mask |= (1u << attacker->slot);
+    victim->attacked_by_players_mask |= (1ULL << attacker->slot);
     if (attacker->skull == SKULL_NONE) {
         attacker->skull = SKULL_WHITE;
         attacker->skull_deadline_ms = now + 15 * 60 * 1000;
