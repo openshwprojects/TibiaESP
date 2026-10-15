@@ -270,31 +270,53 @@ static void load_realots_houses(const char* data_dir)
                 curr_area = (uint16_t)strtoul(eq + 1, 0, 10);
             }
         } else if (curr && strncmp(p, "Exit", 4) == 0 && (isspace((unsigned char)p[4]) || p[4] == '=')) {
-            char* br = strchr(p, '[');
-            unsigned ex = 0, ey = 0, ez = 0;
-            if (br && sscanf(br, "[%u,%u,%u]", &ex, &ey, &ez) == 3) {
-                curr->exit_x = (uint16_t)ex;
-                curr->exit_y = (uint16_t)ey;
-                curr->exit_z = (uint8_t)ez;
+            const char* br = strchr(p, '[');
+            if (br) {
+                char* e1 = 0;
+                unsigned ex = (unsigned)strtoul(br + 1, &e1, 10);
+                if (e1 && *e1 == ',') {
+                    char* e2 = 0;
+                    unsigned ey = (unsigned)strtoul(e1 + 1, &e2, 10);
+                    if (e2 && *e2 == ',') {
+                        char* e3 = 0;
+                        unsigned ez = (unsigned)strtoul(e2 + 1, &e3, 10);
+                        if (e3 && *e3 == ']') {
+                            curr->exit_x = (uint16_t)ex;
+                            curr->exit_y = (uint16_t)ey;
+                            curr->exit_z = (uint8_t)ez;
+                        }
+                    }
+                }
             }
         } else if (curr && strncmp(p, "Fields", 6) == 0) {
-            char* cur_br = strchr(p, '{');
+            const char* cur_br = strchr(p, '{');
             int best_dist = 999;
             uint16_t door_x = 0, door_y = 0;
             while (cur_br && (cur_br = strchr(cur_br, '[')) != 0) {
-                unsigned fx = 0, fy = 0, fz = 0;
-                if (sscanf(cur_br, "[%u,%u,%u]", &fx, &fy, &fz) == 3) {
-                    add_house_tile(curr, curr_idx, (uint16_t)fx, (uint16_t)fy, (uint8_t)fz);
-                    if ((uint8_t)fz == curr->exit_z) {
-                        int dx = (int)fx - (int)curr->exit_x;
-                        int dy = (int)fy - (int)curr->exit_y;
-                        if (dx < 0) dx = -dx;
-                        if (dy < 0) dy = -dy;
-                        int dist = dx + dy;
-                        if (dist > 0 && dist < best_dist) {
-                            best_dist = dist;
-                            door_x = (uint16_t)fx;
-                            door_y = (uint16_t)fy;
+                char* e1 = 0;
+                unsigned fx = (unsigned)strtoul(cur_br + 1, &e1, 10);
+                if (e1 && *e1 == ',') {
+                    char* e2 = 0;
+                    unsigned fy = (unsigned)strtoul(e1 + 1, &e2, 10);
+                    if (e2 && *e2 == ',') {
+                        char* e3 = 0;
+                        unsigned fz = (unsigned)strtoul(e2 + 1, &e3, 10);
+                        if (e3 && *e3 == ']') {
+                            add_house_tile(curr, curr_idx, (uint16_t)fx, (uint16_t)fy, (uint8_t)fz);
+                            if ((uint8_t)fz == curr->exit_z) {
+                                int dx = (int)fx - (int)curr->exit_x;
+                                int dy = (int)fy - (int)curr->exit_y;
+                                if (dx < 0) dx = -dx;
+                                if (dy < 0) dy = -dy;
+                                int dist = dx + dy;
+                                if (dist > 0 && dist < best_dist) {
+                                    best_dist = dist;
+                                    door_x = (uint16_t)fx;
+                                    door_y = (uint16_t)fy;
+                                }
+                            }
+                            cur_br = e3 + 1;
+                            continue;
                         }
                     }
                 }

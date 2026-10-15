@@ -188,5 +188,11 @@ int world_map_get_coord_rules(uint8_t trigger, int x, int y, int z,
 int world_map_portal_count(void);
 int world_map_coord_rule_count(void);
 
+/* Fast single-pass search of dat/objects.srv for items whose Name contains
+ * query (case-insensitive). Returns number of matches up to max_results. */
+int world_map_search_items(const char* query, uint16_t* out_ids,
+                           char out_names[][32], int max_results);
+
 #endif /* TIBIAESP_WORLD_MAP_H */
+
 

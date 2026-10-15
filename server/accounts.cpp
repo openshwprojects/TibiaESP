@@ -62,7 +62,7 @@ static void save_accounts_file(void)
     if (!g_accounts_path[0]) {
         return;
     }
-    char buf[4096];
+    static char buf[4096];
     size_t pos = 0;
     for (int i = DEFAULT_ACCOUNT_COUNT; i < ACCOUNT_COUNT; ++i) {
         if (!g_account_active[i]) {

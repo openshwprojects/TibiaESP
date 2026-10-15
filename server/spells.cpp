@@ -5,17 +5,38 @@
 
 static const SpellDefinition g_spells[] = {
     /* words, mana, kind, power, effect, light_level, light_color, duration_ms, min_level, rune_item_id, charges */
-    {"utevo lux",            20, SPELL_LIGHT,            0, 12, 6, 215, 370000u,  1,    0, 0},
-    {"utevo gran lux",       60, SPELL_LIGHT,            0, 12, 8, 215, 695000u,  1,    0, 0},
-    {"exura",                25, SPELL_HEAL,            30, 12, 0,   0,      0u,  1,    0, 0},
-    {"exura gran",           40, SPELL_HEAL,            60, 12, 0,   0,      0u,  1,    0, 0},
-    {"exura vita",          160, SPELL_HEAL,           250, 12, 0,   0,      0u, 20,    0, 0},
-    {"exana pox",            30, SPELL_ANTIDOTE,         0, 12, 0,   0,      0u, 10,    0, 0},
-    {"exori vis",            20, SPELL_DIRECTION_EFFECT, 0, 12, 0,   0,      0u,  1,    0, 0},
-    {"utana vid",           440, SPELL_INVISIBILITY,     0, 12, 0,   0, 200000u, 35,    0, 0},
-    {"utamo vita",           50, SPELL_MAGIC_SHIELD,     0, 12, 0,   0, 200000u, 14,    0, 0},
-    {"utani hur",            60, SPELL_HASTE,           30, 12, 0,   0,  33000u, 14,    0, 0},
-    {"utani gran hur",      100, SPELL_HASTE,           70, 12, 0,   0,  22000u, 20,    0, 0},
+    {"utevo lux",            20, SPELL_LIGHT,            0, 12, 6, 215,  370000u,  1,    0,  0},
+    {"utevo gran lux",       60, SPELL_LIGHT,            0, 12, 8, 215,  695000u,  1,    0,  0},
+    {"utevo vis lux",       140, SPELL_LIGHT,            0, 12, 9, 215, 1165000u, 26,    0,  0},
+    {"exura",                25, SPELL_HEAL,            30, 12, 0,   0,       0u,  1,    0,  0},
+    {"exura gran",           40, SPELL_HEAL,            60, 12, 0,   0,       0u,  1,    0,  0},
+    {"exura vita",          160, SPELL_HEAL,           250, 12, 0,   0,       0u, 20,    0,  0},
+    {"exura gran mas res",  150, SPELL_MASS_HEAL,      180, 12, 3,   0,       0u, 36,    0,  0},
+    {"exana pox",            30, SPELL_ANTIDOTE,         0, 12, 0,   0,       0u, 10,    0,  0},
+    {"exana ina",           200, SPELL_CANCEL_INVIS,     0, 12, 3,   0,       0u, 26,    0,  0},
+    {"exeta res",            30, SPELL_CHALLENGE,        0, 13, 1,   0,       0u, 20,    0,  0},
+    {"exori vis",            20, SPELL_DIRECTION_EFFECT,35, 11, 0,   0,       0u,  1,    0,  0},
+    {"exori flam",           20, SPELL_DIRECTION_EFFECT,35, 15, 0,   0,       0u, 12,    0,  0},
+    {"exori mort",           20, SPELL_DIRECTION_EFFECT,35, 17, 0,   0,       0u, 12,    0,  0},
+    {"exori",               120, SPELL_AOE_ATTACK,      90,  9, 1,   0,       0u, 35,    0,  0},
+    {"exevo flam hur",       80, SPELL_AOE_ATTACK,      70, 15, 2,   0,       0u, 18,    0,  0},
+    {"exevo mort hur",      250, SPELL_AOE_ATTACK,     160, 11, 2,   0,       0u, 38,    0,  0},
+    {"exevo vis lux",       100, SPELL_AOE_ATTACK,      95, 11, 3,   0,       0u, 23,    0,  0},
+    {"exevo gran vis lux",  200, SPELL_AOE_ATTACK,     150, 11, 4,   0,       0u, 29,    0,  0},
+    {"exevo gran mas vis",  800, SPELL_AOE_ATTACK,     240,  4, 5,   0,       0u, 60,    0,  0},
+    {"exevo gran mas flam", 600, SPELL_AOE_ATTACK,     200,  6, 5,   0,       0u, 50,    0,  0},
+    {"exevo gran mas pox",  600, SPELL_AOE_ATTACK,     140, 20, 5,   0,       0u, 50,    0,  0},
+    {"utana vid",           440, SPELL_INVISIBILITY,     0, 12, 0,   0,  200000u, 35,    0,  0},
+    {"utamo vita",           50, SPELL_MAGIC_SHIELD,     0, 12, 0,   0,  200000u, 14,    0,  0},
+    {"utani hur",            60, SPELL_HASTE,           30, 12, 0,   0,   33000u, 14,    0,  0},
+    {"utani gran hur",      100, SPELL_HASTE,           70, 12, 0,   0,   22000u, 20,    0,  0},
+
+    /* Item & Ammo Conjurations */
+    {"exevo pan",           120, SPELL_CONJURE_ITEM,     0, 12, 0,   0,       0u, 14, 3577,  2}, /* Create Food (2x Meat) */
+    {"exevo con",           100, SPELL_CONJURE_ITEM,     0, 12, 0,   0,       0u, 13, 3447, 15}, /* Conjure Arrow */
+    {"exevo con pox",       130, SPELL_CONJURE_ITEM,     0, 12, 0,   0,       0u, 16, 3448,  5}, /* Poisoned Arrow */
+    {"exevo con flam",      290, SPELL_CONJURE_ITEM,     0, 12, 0,   0,       0u, 25, 3449,  5}, /* Explosive Arrow */
+    {"exevo con mort",      700, SPELL_CONJURE_ITEM,     0, 12, 0,   0,       0u, 59, 3450,  1}, /* Power Bolt */
 
     /* Rune conjurations (all 27 classic runes) */
     {"adana mort",          600, SPELL_RUNE_CONJURE,     0, 12, 0,   0,      0u, 27, 3203, 1}, /* Animate Dead */

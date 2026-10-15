@@ -227,18 +227,115 @@ static int path_join(char* out, int outcap, const char* root, const char* suffix
     return n > 0 && n < outcap;
 }
 
-/* Flags are comma-separated identifiers. Exact matching matters here:
- * Container must not match LiquidContainer, and Throw must not match
- * Unthrow. */
-static int flag_list_has(const char* line, const char* wanted)
+static void parse_object_attributes_line(int type_id, const char* line)
 {
     const char* begin = strchr(line, '{');
     const char* end = begin ? strchr(begin + 1, '}') : 0;
-    size_t wanted_len = strlen(wanted);
+    if (!begin || !end) {
+        return;
+    }
+    const char* p = begin + 1;
+    while (p < end) {
+        while (p < end && (*p == ' ' || *p == '\t' || *p == ',')) {
+            ++p;
+        }
+        const char* key = p;
+        while (p < end && *p != '=' && *p != ',' && *p != ' ' && *p != '\t') {
+            ++p;
+        }
+        size_t klen = (size_t)(p - key);
+        if (p < end && *p == '=') {
+            ++p;
+            char* val_end = 0;
+            unsigned long uval = strtoul(p, &val_end, 10);
+            if (val_end != p && uval <= 0xFFFFFFFFUL) {
+                uint8_t u8 = (uint8_t)(uval > 255UL ? 255UL : uval);
+                switch (klen) {
+                case 6:
+                    if (memcmp(key, "Weight", 6) == 0) {
+                        g_type_weights[type_id] = (uint32_t)uval;
+                    }
+                    break;
+                case 8:
+                    if (memcmp(key, "Capacity", 8) == 0) {
+                        if (uval > 0) g_type_capacities[type_id] = u8;
+                    } else if (memcmp(key, "FontSize", 8) == 0) {
+                        g_type_font_sizes[type_id] = u8;
+                    } else if (memcmp(key, "BowRange", 8) == 0) {
+                        g_type_ranges[type_id] = u8;
+                    } else if (memcmp(key, "AmmoType", 8) == 0) {
+                        g_type_ammo_types[type_id] = u8;
+                    }
+                    break;
+                case 9:
+                    if (memcmp(key, "Waypoints", 9) == 0) {
+                        if (uval > 0 && uval <= 0xFFFFUL) {
+                            g_type_speeds[type_id] = (uint16_t)uval;
+                        }
+                    } else if (memcmp(key, "WandRange", 9) == 0) {
+                        g_type_ranges[type_id] = u8;
+                    }
+                    break;
+                case 10:
+                    if (memcmp(key, "WeaponType", 10) == 0) {
+                        g_type_weapon_types[type_id] = u8;
+                    } else if (memcmp(key, "ArmorValue", 10) == 0) {
+                        g_type_armors[type_id] = u8;
+                    } else if (memcmp(key, "ThrowRange", 10) == 0) {
+                        g_type_ranges[type_id] = u8;
+                    }
+                    break;
+                case 11:
+                    if (memcmp(key, "BowAmmoType", 11) == 0) {
+                        g_type_ammo_types[type_id] = u8;
+                    }
+                    break;
+                case 12:
+                    if (memcmp(key, "BodyPosition", 12) == 0) {
+                        g_type_body_positions[type_id] = u8;
+                    }
+                    break;
+                case 15:
+                    if (memcmp(key, "AmmoAttackValue", 15) == 0) {
+                        g_type_attacks[type_id] = u8;
+                    }
+                    break;
+                case 16:
+                    if (memcmp(key, "ThrowAttackValue", 16) == 0) {
+                        g_type_attacks[type_id] = u8;
+                    } else if (memcmp(key, "ThrowDefendValue", 16) == 0) {
+                        g_type_defenses[type_id] = u8;
+                    } else if (memcmp(key, "SourceLiquidType", 16) == 0) {
+                        g_type_source_liquids[type_id] = u8;
+                    }
+                    break;
+                case 17:
+                    if (memcmp(key, "WeaponAttackValue", 17) == 0) {
+                        g_type_attacks[type_id] = u8;
+                    } else if (memcmp(key, "ShieldDefendValue", 17) == 0 ||
+                               memcmp(key, "WeaponDefendValue", 17) == 0) {
+                        g_type_defenses[type_id] = u8;
+                    }
+                    break;
+                default:
+                    break;
+                }
+            }
+        }
+        while (p < end && *p != ',') {
+            ++p;
+        }
+    }
+}
+
+static uint32_t parse_object_flags_line(const char* line)
+{
+    const char* begin = strchr(line, '{');
+    const char* end = begin ? strchr(begin + 1, '}') : 0;
     if (!begin || !end) {
         return 0;
     }
-
+    uint32_t flags = 0;
     const char* p = begin + 1;
     while (p < end) {
         while (p < end && (*p == ' ' || *p == '\t' || *p == ',')) {
@@ -248,15 +345,101 @@ static int flag_list_has(const char* line, const char* wanted)
         while (p < end && *p != ',' && *p != ' ' && *p != '\t') {
             ++p;
         }
-        if ((size_t)(p - token) == wanted_len &&
-            strncmp(token, wanted, wanted_len) == 0) {
-            return 1;
+        size_t len = (size_t)(p - token);
+        switch (len) {
+        case 3:
+            if (memcmp(token, "Top", 3) == 0) {
+                flags |= WORLD_MAP_ITEM_BEFORE_CREATURE;
+            } else if (memcmp(token, "Bow", 3) == 0) {
+                flags |= TYPE_BOW | TYPE_LOOT_BAG;
+            }
+            break;
+        case 4:
+            if (memcmp(token, "Bank", 4) == 0 || memcmp(token, "Clip", 4) == 0) {
+                flags |= WORLD_MAP_ITEM_BEFORE_CREATURE;
+            } else if (memcmp(token, "Take", 4) == 0) {
+                flags |= TYPE_TAKE;
+            } else if (memcmp(token, "Text", 4) == 0) {
+                flags |= WORLD_MAP_ITEM_TEXT;
+            } else if (memcmp(token, "Wand", 4) == 0) {
+                flags |= TYPE_WAND | TYPE_LOOT_BAG;
+            } else if (memcmp(token, "Ammo", 4) == 0) {
+                flags |= TYPE_AMMO;
+            }
+            break;
+        case 5:
+            if (memcmp(token, "Light", 5) == 0) {
+                flags |= TYPE_LIGHT;
+            } else if (memcmp(token, "Throw", 5) == 0) {
+                flags |= TYPE_THROW | TYPE_LOOT_BAG;
+            } else if (memcmp(token, "Armor", 5) == 0) {
+                flags |= TYPE_ARMOR;
+            } else if (memcmp(token, "Write", 5) == 0) {
+                flags |= TYPE_WRITE | WORLD_MAP_ITEM_TEXT;
+            }
+            break;
+        case 6:
+            if (memcmp(token, "Unpass", 6) == 0) {
+                flags |= WORLD_MAP_ITEM_BLOCKS;
+            } else if (memcmp(token, "Bottom", 6) == 0) {
+                flags |= WORLD_MAP_ITEM_BEFORE_CREATURE;
+            } else if (memcmp(token, "Corpse", 6) == 0) {
+                flags |= TYPE_CORPSE;
+            } else if (memcmp(token, "Expire", 6) == 0) {
+                flags |= TYPE_EXPIRE | TYPE_LOOT_BAG;
+            } else if (memcmp(token, "Weapon", 6) == 0) {
+                flags |= TYPE_WEAPON | TYPE_LOOT_BAG;
+            } else if (memcmp(token, "Shield", 6) == 0) {
+                flags |= TYPE_SHIELD | TYPE_LOOT_BAG;
+            } else if (memcmp(token, "Rotate", 6) == 0) {
+                flags |= TYPE_ROTATE;
+            }
+            break;
+        case 7:
+            if (memcmp(token, "Clothes", 7) == 0) {
+                flags |= TYPE_CLOTHES;
+            } else if (memcmp(token, "WearOut", 7) == 0) {
+                flags |= TYPE_LOOT_BAG;
+            }
+            break;
+        case 8:
+            if (memcmp(token, "UseEvent", 8) == 0) {
+                flags |= WORLD_MAP_ITEM_USE;
+            } else if (memcmp(token, "RopeSpot", 8) == 0) {
+                flags |= WORLD_MAP_ITEM_ROPE_SPOT;
+            }
+            break;
+        case 9:
+            if (memcmp(token, "ChangeUse", 9) == 0) {
+                flags |= WORLD_MAP_ITEM_CHANGE_USE;
+            } else if (memcmp(token, "Container", 9) == 0) {
+                flags |= TYPE_CONTAINER;
+            } else if (memcmp(token, "WriteOnce", 9) == 0) {
+                flags |= TYPE_WRITE | WORLD_MAP_ITEM_TEXT;
+            }
+            break;
+        case 10:
+            if (memcmp(token, "Cumulative", 10) == 0) {
+                flags |= WORLD_MAP_ITEM_SUBTYPE | TYPE_CUMULATIVE;
+            } else if (memcmp(token, "LiquidPool", 10) == 0) {
+                flags |= WORLD_MAP_ITEM_SUBTYPE | WORLD_MAP_ITEM_FLUID;
+            } else if (memcmp(token, "ExpireStop", 10) == 0) {
+                flags |= TYPE_LOOT_BAG;
+            }
+            break;
+        case 15:
+            if (memcmp(token, "LiquidContainer", 15) == 0) {
+                flags |= WORLD_MAP_ITEM_SUBTYPE | WORLD_MAP_ITEM_FLUID;
+            }
+            break;
+        default:
+            break;
         }
         while (p < end && *p != ',') {
             ++p;
         }
     }
-    return 0;
+    return flags;
 }
 
 static int load_object_types(void)
@@ -265,6 +448,7 @@ static int load_object_types(void)
     if (!file) {
         return 0;
     }
+    setvbuf(file, (char*)g_comp_buf, _IOFBF, sizeof(g_comp_buf));
 
     memset(g_type_flags, 0, sizeof(g_type_flags));
     memset(g_type_speeds, 0, sizeof(g_type_speeds));
@@ -284,173 +468,31 @@ static int load_object_types(void)
     }
     char line[512];
     int type_id = -1;
-    for (;;) {
-        long line_offset = ftell(file);
-        if (line_offset < 0) {
-            fclose(file);
-            return 0;
-        }
-        if (!fgets(line, sizeof(line), file)) {
-            break;
-        }
-        int parsed_id;
-        if (sscanf(line, "TypeID = %d", &parsed_id) == 1) {
-            type_id = parsed_id;
-            if (type_id >= 0 && type_id < WORLD_ITEM_TYPE_COUNT) {
-                g_type_offsets[type_id] = line_offset;
+    long running_offset = 0;
+    while (fgets(line, sizeof(line), file)) {
+        long line_offset = running_offset;
+        running_offset += (long)strlen(line);
+        if (line[0] == 'T' && strncmp(line, "TypeID", 6) == 0) {
+            const char* eq = strchr(line + 6, '=');
+            if (eq) {
+                int parsed_id = (int)strtol(eq + 1, 0, 10);
+                type_id = parsed_id;
+                if (type_id >= 0 && type_id < WORLD_ITEM_TYPE_COUNT) {
+                    g_type_offsets[type_id] = line_offset;
+                }
             }
             continue;
         }
         if (type_id < 0 || type_id >= WORLD_ITEM_TYPE_COUNT) {
             continue;
         }
-        if (strstr(line, "Attributes")) {
-            uint32_t value = 0;
-            const char* waypoints = strstr(line, "Waypoints=");
-            if (waypoints) {
-                long speed = strtol(waypoints + 10, 0, 10);
-                if (speed > 0 && speed <= 0xFFFF) {
-                    g_type_speeds[type_id] = (uint16_t)speed;
-                }
-            }
-            const char* capacity = strstr(line, "Capacity=");
-            if (capacity) {
-                long value = strtol(capacity + 9, 0, 10);
-                if (value > 0) {
-                    g_type_capacities[type_id] =
-                        (uint8_t)(value > 255 ? 255 : value);
-                }
-            }
-            if (parse_u32_attribute(line, "FontSize", &value)) {
-                g_type_font_sizes[type_id] =
-                    (uint8_t)(value > 255u ? 255u : value);
-            }
-            if (parse_u32_attribute(line, "Weight", &value)) {
-                g_type_weights[type_id] = value;
-            }
-            if (parse_u32_attribute(line, "BodyPosition", &value)) {
-                g_type_body_positions[type_id] =
-                    (uint8_t)(value > 255u ? 255u : value);
-            }
-            if (parse_u32_attribute(line, "WeaponType", &value)) {
-                g_type_weapon_types[type_id] =
-                    (uint8_t)(value > 255u ? 255u : value);
-            }
-            if (parse_u32_attribute(line, "WeaponAttackValue", &value) ||
-                parse_u32_attribute(line, "ThrowAttackValue", &value) ||
-                parse_u32_attribute(line, "AmmoAttackValue", &value)) {
-                g_type_attacks[type_id] =
-                    (uint8_t)(value > 255u ? 255u : value);
-            }
-            if (parse_u32_attribute(line, "ShieldDefendValue", &value) ||
-                parse_u32_attribute(line, "WeaponDefendValue", &value) ||
-                parse_u32_attribute(line, "ThrowDefendValue", &value)) {
-                g_type_defenses[type_id] =
-                    (uint8_t)(value > 255u ? 255u : value);
-            }
-            if (parse_u32_attribute(line, "ArmorValue", &value)) {
-                g_type_armors[type_id] =
-                    (uint8_t)(value > 255u ? 255u : value);
-            }
-            if (parse_u32_attribute(line, "BowRange", &value) ||
-                parse_u32_attribute(line, "ThrowRange", &value) ||
-                parse_u32_attribute(line, "WandRange", &value)) {
-                g_type_ranges[type_id] =
-                    (uint8_t)(value > 255u ? 255u : value);
-            }
-            if (parse_u32_attribute(line, "BowAmmoType", &value) ||
-                parse_u32_attribute(line, "AmmoType", &value)) {
-                g_type_ammo_types[type_id] =
-                    (uint8_t)(value > 255u ? 255u : value);
-            }
-            if (parse_u32_attribute(line, "SourceLiquidType", &value)) {
-                g_type_source_liquids[type_id] =
-                    (uint8_t)(value > 255u ? 255u : value);
-            }
+        if (line[0] == 'A' && strncmp(line, "Attributes", 10) == 0) {
+            parse_object_attributes_line(type_id, line);
             continue;
         }
-        if (strstr(line, "Flags") == 0) {
-            continue;
+        if (line[0] == 'F' && strncmp(line, "Flags", 5) == 0) {
+            g_type_flags[type_id] = parse_object_flags_line(line);
         }
-        uint32_t flags = 0;
-        if (flag_list_has(line, "Cumulative")) {
-            flags |= WORLD_MAP_ITEM_SUBTYPE | TYPE_CUMULATIVE;
-        }
-        if (flag_list_has(line, "LiquidContainer") ||
-            flag_list_has(line, "LiquidPool")) {
-            flags |= WORLD_MAP_ITEM_SUBTYPE | WORLD_MAP_ITEM_FLUID;
-        }
-        if (flag_list_has(line, "Unpass")) {
-            flags |= WORLD_MAP_ITEM_BLOCKS;
-        }
-        if (flag_list_has(line, "Bank") || flag_list_has(line, "Clip") ||
-            flag_list_has(line, "Bottom") || flag_list_has(line, "Top")) {
-            flags |= WORLD_MAP_ITEM_BEFORE_CREATURE;
-        }
-        if (flag_list_has(line, "UseEvent")) {
-            flags |= WORLD_MAP_ITEM_USE;
-        }
-        if (flag_list_has(line, "RopeSpot")) {
-            flags |= WORLD_MAP_ITEM_ROPE_SPOT;
-        }
-        if (flag_list_has(line, "Text")) {
-            flags |= WORLD_MAP_ITEM_TEXT;
-        }
-        if (flag_list_has(line, "ChangeUse")) {
-            flags |= WORLD_MAP_ITEM_CHANGE_USE;
-        }
-        if (flag_list_has(line, "Light")) {
-            flags |= TYPE_LIGHT;
-        }
-        if (flag_list_has(line, "Container")) {
-            flags |= TYPE_CONTAINER;
-        }
-        if (flag_list_has(line, "Corpse")) {
-            flags |= TYPE_CORPSE;
-        }
-        if (flag_list_has(line, "Expire")) {
-            flags |= TYPE_EXPIRE;
-        }
-        if (flag_list_has(line, "Take")) {
-            flags |= TYPE_TAKE;
-        }
-        if (flag_list_has(line, "Clothes")) {
-            flags |= TYPE_CLOTHES;
-        }
-        if (flag_list_has(line, "Weapon")) {
-            flags |= TYPE_WEAPON;
-        }
-        if (flag_list_has(line, "Shield")) {
-            flags |= TYPE_SHIELD;
-        }
-        if (flag_list_has(line, "Bow")) {
-            flags |= TYPE_BOW;
-        }
-        if (flag_list_has(line, "Throw")) {
-            flags |= TYPE_THROW;
-        }
-        if (flag_list_has(line, "Wand")) {
-            flags |= TYPE_WAND;
-        }
-        if (flag_list_has(line, "Ammo")) {
-            flags |= TYPE_AMMO;
-        }
-        if (flag_list_has(line, "Armor")) {
-            flags |= TYPE_ARMOR;
-        }
-        if (flag_list_has(line, "Rotate")) {
-            flags |= TYPE_ROTATE;
-        }
-        if (flag_list_has(line, "Write") || flag_list_has(line, "WriteOnce")) {
-            flags |= TYPE_WRITE | WORLD_MAP_ITEM_TEXT;
-        }
-        if (flag_list_has(line, "Weapon") || flag_list_has(line, "Shield") ||
-            flag_list_has(line, "Bow") || flag_list_has(line, "Throw") ||
-            flag_list_has(line, "Wand") || flag_list_has(line, "WearOut") ||
-            flag_list_has(line, "Expire") || flag_list_has(line, "ExpireStop")) {
-            flags |= TYPE_LOOT_BAG;
-        }
-        g_type_flags[type_id] = flags;
     }
     const int read_failed = ferror(file);
     fclose(file);
@@ -500,16 +542,16 @@ static int load_collision_moves(void)
     if (!file) {
         return 0;
     }
+    setvbuf(file, (char*)g_comp_buf, _IOFBF, sizeof(g_comp_buf));
 
     memset(g_type_collision_moves, 0, sizeof(g_type_collision_moves));
     g_portal_count = 0;
     g_coord_rule_count = 0;
     g_coord_rule_pool_used = 0;
-    for (;;) {
-        long line_offset = ftell(file);
-        if (line_offset < 0 || !fgets(g_sector_line, sizeof(g_sector_line), file)) {
-            break;
-        }
+    long running_offset = 0;
+    while (fgets(g_sector_line, sizeof(g_sector_line), file)) {
+        long line_offset = running_offset;
+        running_offset += (long)strlen(g_sector_line);
         const char* rule = g_sector_line;
         while (*rule == ' ' || *rule == '\t') {
             ++rule;
@@ -734,12 +776,14 @@ int world_map_init(const char* root, int start_x, int start_y, int start_z)
             if (fread(magic, 1, 8, pf) == 8 && memcmp(magic, PAK_MAGIC, 8) == 0 &&
                 fread(&count, 4, 1, pf) == 1 &&
                 fread(&index_offset, 4, 1, pf) == 1) {
+                size_t index_bytes = (size_t)count * 18u;
                 if (fseek(pf, (long)index_offset, SEEK_SET) == 0 &&
-                    count > 0 && count <= PAK_MAX_ENTRIES) {
-                    uint32_t read_count = 0;
+                    count > 0 && count <= PAK_MAX_ENTRIES &&
+                    index_bytes <= sizeof(g_uncomp_buf) &&
+                    fread(g_uncomp_buf, 1, index_bytes, pf) == index_bytes) {
                     for (uint32_t i = 0; i < count; ++i) {
-                        uint8_t entry_buf[18];
-                        if (fread(entry_buf, 1, 18, pf) != 18) break;
+                        const uint8_t* entry_buf =
+                            (const uint8_t*)g_uncomp_buf + (size_t)i * 18u;
                         PakSectorEntry* e = &g_pak_entries[i];
                         e->sx = (uint16_t)(entry_buf[0] | (entry_buf[1] << 8));
                         e->sy = (uint16_t)(entry_buf[2] | (entry_buf[3] << 8));
@@ -751,14 +795,11 @@ int world_map_init(const char* root, int start_x, int start_y, int start_z)
                                                   (entry_buf[12] << 16) | (entry_buf[13] << 24));
                         e->uncomp_size = (uint32_t)(entry_buf[14] | (entry_buf[15] << 8) |
                                                     (entry_buf[16] << 16) | (entry_buf[17] << 24));
-                        ++read_count;
                     }
-                    if (read_count == count) {
-                        g_pak_entry_count = count;
-                        if (g_pak_entry_count > 1) {
-                            qsort(g_pak_entries, g_pak_entry_count,
-                                  sizeof(PakSectorEntry), compare_pak_entry);
-                        }
+                    g_pak_entry_count = count;
+                    if (g_pak_entry_count > 1) {
+                        qsort(g_pak_entries, g_pak_entry_count,
+                              sizeof(PakSectorEntry), compare_pak_entry);
                     }
                 }
             }
@@ -2403,6 +2444,73 @@ int world_map_portal_count(void)
 int world_map_coord_rule_count(void)
 {
     return g_map_data ? (int)g_coord_rule_count : 0;
+}
+
+static int ascii_contains_ci(const char* haystack, const char* needle)
+{
+    if (!haystack || !needle || !needle[0]) return 0;
+    size_t nlen = strlen(needle);
+    for (const char* h = haystack; *h; ++h) {
+        size_t i = 0;
+        while (i < nlen && h[i]) {
+            char c1 = h[i];
+            char c2 = needle[i];
+            if (c1 >= 'A' && c1 <= 'Z') c1 = (char)(c1 - 'A' + 'a');
+            if (c2 >= 'A' && c2 <= 'Z') c2 = (char)(c2 - 'A' + 'a');
+            if (c1 != c2) break;
+            ++i;
+        }
+        if (i == nlen) return 1;
+    }
+    return 0;
+}
+
+int world_map_search_items(const char* query, uint16_t* out_ids,
+                           char out_names[][32], int max_results)
+{
+    if (!g_metadata_loaded || !query || !query[0] || !out_ids || !out_names || max_results <= 0) {
+        return 0;
+    }
+    FILE* file = fopen(g_objects_path, "rb");
+    if (!file) {
+        return 0;
+    }
+    setvbuf(file, (char*)g_comp_buf, _IOFBF, sizeof(g_comp_buf));
+    char line[512];
+    int type_id = -1;
+    int found = 0;
+    while (found < max_results && fgets(line, sizeof(line), file)) {
+        if (line[0] == 'T' && strncmp(line, "TypeID", 6) == 0) {
+            const char* eq = strchr(line + 6, '=');
+            type_id = eq ? (int)strtol(eq + 1, 0, 10) : -1;
+            continue;
+        }
+        if (type_id < 100 || type_id >= WORLD_ITEM_TYPE_COUNT) {
+            continue;
+        }
+        if (line[0] == 'N' && strncmp(line, "Name", 4) == 0) {
+            const char* q1 = strchr(line + 4, '"');
+            const char* q2 = q1 ? strchr(q1 + 1, '"') : 0;
+            if (q1 && q2 && q2 > q1 + 1) {
+                char name[64];
+                size_t len = (size_t)(q2 - (q1 + 1));
+                if (len >= sizeof(name)) len = sizeof(name) - 1;
+                memcpy(name, q1 + 1, len);
+                name[len] = '\0';
+                /* Skip pure article prefix "a " or "an " for cleaner display */
+                const char* clean = name;
+                if (strncmp(clean, "a ", 2) == 0) clean += 2;
+                else if (strncmp(clean, "an ", 3) == 0) clean += 3;
+                if (ascii_contains_ci(clean, query)) {
+                    out_ids[found] = (uint16_t)type_id;
+                    snprintf(out_names[found], 32, "%s", clean);
+                    ++found;
+                }
+            }
+        }
+    }
+    fclose(file);
+    return found;
 }
 
 

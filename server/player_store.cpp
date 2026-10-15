@@ -241,6 +241,10 @@ static int serialize_item_mem(MemWriter* mw, const InventoryStore* store, const 
     return 1;
 }
 
+#if defined(ESP_PLATFORM)
+#include <esp_heap_caps.h>
+#endif
+
 int player_store_save(GameWorld* world, uint8_t player_index)
 {
     if (!world || player_index >= ACCOUNT_COUNT) {
@@ -260,11 +264,20 @@ int player_store_save(GameWorld* world, uint8_t player_index)
         return 0;
     }
 
+#if defined(ESP_PLATFORM)
+    static uint8_t* s_save_buf = 0;
+    if (!s_save_buf) {
+        s_save_buf = (uint8_t*)heap_caps_malloc(16384, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!s_save_buf) s_save_buf = (uint8_t*)malloc(16384);
+        if (!s_save_buf) return 0;
+    }
+#else
     static uint8_t s_save_buf[16384];
+#endif
     MemWriter mw;
     mw.buf = s_save_buf;
     mw.pos = 0;
-    mw.cap = sizeof(s_save_buf);
+    mw.cap = 16384;
 
     /* 1. Header (64 bytes) */
     uint32_t version = PLAYER_STORE_VERSION;
@@ -545,7 +558,7 @@ int player_store_save_house_items(GameWorld* world)
     if (!world || !g_enabled || !g_players_dir[0]) {
         return 0;
     }
-    uint16_t match_indices[FLOOR_ITEM_CAPACITY];
+    static uint16_t match_indices[FLOOR_ITEM_CAPACITY];
     uint16_t house_item_count = 0;
     uint64_t cur_hash = 14695981039346656037ULL;
     for (uint16_t i = 0; i < world->floor_count; ++i) {

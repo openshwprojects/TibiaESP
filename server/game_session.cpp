@@ -2180,6 +2180,38 @@ static int tile_collision_displacement(const GameWorld* world,
     return 0;
 }
 
+static int apply_tile_hazard(GameSession* s, uint16_t tid, int nx, int ny, int z, uint32_t now)
+{
+    /* Fire field (2118..2120, 1487..1495) */
+    if ((tid >= 2118 && tid <= 2120) || (tid >= 1487 && tid <= 1495)) {
+        apply_player_damage(s, 20, now);
+        broadcast_magic_effect(s, nx, ny, z, 15);
+        s->burn_ticks = 5;
+        s->burn_damage = 10;
+        s->next_burn_ms = now + 3000;
+        return 1;
+    }
+    /* Poison field (2123..2125, 1496..1504) */
+    if ((tid >= 2123 && tid <= 2125) || (tid >= 1496 && tid <= 1504)) {
+        apply_player_damage(s, 20, now);
+        broadcast_magic_effect(s, nx, ny, z, 14);
+        s->poison_ticks = 8;
+        s->poison_damage = 5;
+        s->next_poison_ms = now + 4000;
+        return 1;
+    }
+    /* Energy field (2127, 1505..1510) */
+    if (tid == 2127 || (tid >= 1505 && tid <= 1510)) {
+        apply_player_damage(s, 30, now);
+        broadcast_magic_effect(s, nx, ny, z, 11);
+        s->energy_ticks = 4;
+        s->energy_damage = 25;
+        s->next_energy_ms = now + 2500;
+        return 1;
+    }
+    return 0;
+}
+
 /* Move one tile and send the creature move plus the newly visible map
  * row/column, exactly the way the client expects it. */
 static void do_step(GameSession* s, uint8_t dir, uint32_t now)
@@ -2295,7 +2327,6 @@ static void do_step(GameSession* s, uint8_t dir, uint32_t now)
     if (get_tile(s->world, nx, ny, z, &dest_tile)) {
         for (int i = 0; i < dest_tile.count; ++i) {
             uint16_t tid = dest_tile.items[i].id;
-            /* Bear trap (3482) */
             if (tid == 3482) {
                 transform_world_item(s->world, nx, ny, z, (uint8_t)i, 3482, 3481, now);
                 broadcast_magic_effect(s, nx, ny, z, EFFECT_PUFF);
@@ -2304,31 +2335,7 @@ static void do_step(GameSession* s, uint8_t dir, uint32_t now)
                 send_text(s, MESSAGE_EVENT_DEFAULT, "Ouch! You stepped on a trap.");
                 break;
             }
-            /* Fire field (2118..2120, 1487..1495) */
-            if ((tid >= 2118 && tid <= 2120) || (tid >= 1487 && tid <= 1495)) {
-                apply_player_damage(s, 20, now);
-                broadcast_magic_effect(s, nx, ny, z, 15);
-                s->burn_ticks = 5;
-                s->burn_damage = 10;
-                s->next_burn_ms = now + 3000;
-                break;
-            }
-            /* Poison field (2123..2125, 1496..1504) */
-            if ((tid >= 2123 && tid <= 2125) || (tid >= 1496 && tid <= 1504)) {
-                apply_player_damage(s, 20, now);
-                broadcast_magic_effect(s, nx, ny, z, 14);
-                s->poison_ticks = 8;
-                s->poison_damage = 5;
-                s->next_poison_ms = now + 4000;
-                break;
-            }
-            /* Energy field (2127, 1505..1510) */
-            if (tid == 2127 || (tid >= 1505 && tid <= 1510)) {
-                apply_player_damage(s, 30, now);
-                broadcast_magic_effect(s, nx, ny, z, 11);
-                s->energy_ticks = 4;
-                s->energy_damage = 25;
-                s->next_energy_ms = now + 2500;
+            if (apply_tile_hazard(s, tid, nx, ny, z, now)) {
                 break;
             }
             /* Magic Forcefield / Teleporter (1949, 1387, 452, 430) */
@@ -2374,32 +2381,12 @@ static void do_step(GameSession* s, uint8_t dir, uint32_t now)
                 send_text(s, MESSAGE_EVENT_DEFAULT, "Ouch! You stepped on a trap.");
                 break;
             }
-            if ((tid >= 2118 && tid <= 2120) || (tid >= 1487 && tid <= 1495)) {
-                apply_player_damage(s, 20, now);
-                broadcast_magic_effect(s, nx, ny, z, 15);
-                s->burn_ticks = 5;
-                s->burn_damage = 10;
-                s->next_burn_ms = now + 3000;
-                break;
-            }
-            if ((tid >= 2123 && tid <= 2125) || (tid >= 1496 && tid <= 1504)) {
-                apply_player_damage(s, 20, now);
-                broadcast_magic_effect(s, nx, ny, z, 14);
-                s->poison_ticks = 8;
-                s->poison_damage = 5;
-                s->next_poison_ms = now + 4000;
-                break;
-            }
-            if (tid == 2127 || (tid >= 1505 && tid <= 1510)) {
-                apply_player_damage(s, 30, now);
-                broadcast_magic_effect(s, nx, ny, z, 11);
-                s->energy_ticks = 4;
-                s->energy_damage = 25;
-                s->next_energy_ms = now + 2500;
+            if (apply_tile_hazard(s, tid, nx, ny, z, now)) {
                 break;
             }
         }
     }
+
 
     /* Rookgaard main bridge barrier (requires level 2) */
     if ((nx == 32091 || nx == 32092) && ny == 32175 && z == 6) {
@@ -2876,6 +2863,17 @@ static void sync_player_bank_to_character(GameSession* s)
     }
 }
 
+static void send_inventory_and_stats(GameSession* s, int refresh_windows)
+{
+    if (!s || !s->active || !s->logged_in) return;
+    NetMsgWriter inv_w;
+    out_begin(&inv_w);
+    append_container_window_sync(s, &inv_w, refresh_windows);
+    inventory_write_state(&s->inventory, &inv_w);
+    add_stats(&inv_w, s);
+    out_send(s, &inv_w);
+}
+
 static void handle_npc_speech(GameSession* speaker, const char* text,
                               uint32_t now)
 {
@@ -2926,12 +2924,7 @@ static void handle_npc_speech(GameSession* speaker, const char* text,
                 } else if (inventory_delete_money(&speaker->inventory, carried)) {
                     speaker->bank_balance += carried;
                     sync_player_bank_to_character(speaker);
-                    NetMsgWriter inv_w;
-                    out_begin(&inv_w);
-                    append_container_window_sync(speaker, &inv_w, 1);
-                    inventory_write_state(&speaker->inventory, &inv_w);
-                    add_stats(&inv_w, speaker);
-                    out_send(speaker, &inv_w);
+                    send_inventory_and_stats(speaker, 1);
                     snprintf(bank_reply, sizeof(bank_reply),
                              "You have deposited %u gold. Your account balance is now %u gold.",
                              (unsigned)carried, (unsigned)speaker->bank_balance);
@@ -2945,12 +2938,7 @@ static void handle_npc_speech(GameSession* speaker, const char* text,
                 } else {
                     speaker->bank_balance += amt;
                     sync_player_bank_to_character(speaker);
-                    NetMsgWriter inv_w;
-                    out_begin(&inv_w);
-                    append_container_window_sync(speaker, &inv_w, 1);
-                    inventory_write_state(&speaker->inventory, &inv_w);
-                    add_stats(&inv_w, speaker);
-                    out_send(speaker, &inv_w);
+                    send_inventory_and_stats(speaker, 1);
                     snprintf(bank_reply, sizeof(bank_reply),
                              "You have deposited %u gold. Your account balance is now %u gold.",
                              amt, (unsigned)speaker->bank_balance);
@@ -2964,12 +2952,7 @@ static void handle_npc_speech(GameSession* speaker, const char* text,
                     speaker->bank_balance -= amt;
                     sync_player_bank_to_character(speaker);
                     player_give_or_drop_money(speaker, amt);
-                    NetMsgWriter inv_w;
-                    out_begin(&inv_w);
-                    append_container_window_sync(speaker, &inv_w, 1);
-                    inventory_write_state(&speaker->inventory, &inv_w);
-                    add_stats(&inv_w, speaker);
-                    out_send(speaker, &inv_w);
+                    send_inventory_and_stats(speaker, 1);
                     snprintf(bank_reply, sizeof(bank_reply),
                              "Here is your %u gold. Your account balance is now %u gold.",
                              amt, (unsigned)speaker->bank_balance);
@@ -2979,12 +2962,7 @@ static void handle_npc_speech(GameSession* speaker, const char* text,
                 if (inventory_count_item(&speaker->inventory, 3031) >= 100 &&
                     inventory_delete_item(&speaker->inventory, 3031, 100)) {
                     player_give_or_drop_item(speaker, 3035, 1);
-                    NetMsgWriter inv_w;
-                    out_begin(&inv_w);
-                    append_container_window_sync(speaker, &inv_w, 1);
-                    inventory_write_state(&speaker->inventory, &inv_w);
-                    add_stats(&inv_w, speaker);
-                    out_send(speaker, &inv_w);
+                    send_inventory_and_stats(speaker, 1);
                     snprintf(bank_reply, sizeof(bank_reply),
                              "Here is 1 platinum coin for your 100 gold coins.");
                     handled_bank = 1;
@@ -3134,12 +3112,7 @@ static void handle_npc_speech(GameSession* speaker, const char* text,
                     player_set_quest_value(speaker, result.quest_id, result.quest_value);
                 }
                 if (inventory_mutated) {
-                    NetMsgWriter inv_w;
-                    out_begin(&inv_w);
-                    append_container_window_sync(speaker, &inv_w, 0);
-                    inventory_write_state(&speaker->inventory, &inv_w);
-                    add_stats(&inv_w, speaker);
-                    out_send(speaker, &inv_w);
+                    send_inventory_and_stats(speaker, 0);
                 }
             }
 
@@ -3959,7 +3932,7 @@ static int is_spellbook_item(uint16_t id)
 static void send_spellbook_text_window(GameSession* s, uint16_t item_id)
 {
     if (!s) return;
-    char buf[1536];
+    static char buf[1536];
     size_t used = 0;
     buf[0] = 0;
     int any = 0;
@@ -4727,7 +4700,7 @@ static int handle_slash_command(GameSession* s, const char* text)
         if (args && sscanf(args, " %d %d %d %c", &x, &y, &z, &extra) == 3) {
             int ok = teleport_player(s, x, y, z);
             if (!ok) {
-                for (int r = 1; r <= 3 && !ok; r++) {
+                for (int r = 1; r <= 8 && !ok; r++) {
                     for (int dy = -r; dy <= r && !ok; dy++) {
                         for (int dx = -r; dx <= r && !ok; dx++) {
                             if (dx == -r || dx == r || dy == -r || dy == r) {
@@ -5029,12 +5002,7 @@ static int handle_slash_command(GameSession* s, const char* text)
         }
         player_give_or_drop_item_with_action(s, (uint16_t)item_id, count, (uint16_t)action_id);
         refresh_player_equipment_modifiers(s);
-        NetMsgWriter inv_w;
-        out_begin(&inv_w);
-        append_container_window_sync(s, &inv_w, 1);
-        inventory_write_state(&s->inventory, &inv_w);
-        add_stats(&inv_w, s);
-        out_send(s, &inv_w);
+        send_inventory_and_stats(s, 1);
         char item_name[64];
         if (!world_map_item_name((uint16_t)item_id, item_name, sizeof(item_name))) {
             snprintf(item_name, sizeof(item_name), "item %u", item_id);
@@ -5046,6 +5014,40 @@ static int handle_slash_command(GameSession* s, const char* text)
         return 1;
     }
     return text[0] == '/';
+}
+
+static void award_experience(GameSession* player, uint32_t amount);
+static GameSession* find_player_at(GameWorld* world, int x, int y, int z);
+static Monster* find_monster_at(GameWorld* world, int x, int y, int z, int* slot_out);
+static void apply_combat_damage_at(GameSession* attacker, int x, int y, int z,
+                                   uint32_t damage, uint32_t now);
+
+/* DRY helper to extract quoted ("arg") or unquoted argument after a prefix */
+static int extract_spell_or_cmd_arg(const char* text, size_t prefix_len,
+                                    char* out, size_t out_cap)
+{
+    if (!text || !out || out_cap == 0) return 0;
+    out[0] = '\0';
+    const char* p = text + prefix_len;
+    while (*p == ' ' || *p == '\t') ++p;
+    if (*p == '"') {
+        ++p;
+        size_t len = 0;
+        while (*p && *p != '"' && len + 1 < out_cap) {
+            out[len++] = *p++;
+        }
+        out[len] = '\0';
+    } else {
+        size_t len = 0;
+        while (*p && *p != '\r' && *p != '\n' && len + 1 < out_cap) {
+            out[len++] = *p++;
+        }
+        while (len > 0 && (out[len - 1] == ' ' || out[len - 1] == '\t')) {
+            --len;
+        }
+        out[len] = '\0';
+    }
+    return out[0] != '\0';
 }
 
 static int handle_bank_command(GameSession* s, const char* text)
@@ -5087,12 +5089,7 @@ static int handle_bank_command(GameSession* s, const char* text)
         }
         s->bank_balance += amount;
         sync_player_bank_to_character(s);
-        NetMsgWriter inv_w;
-        out_begin(&inv_w);
-        append_container_window_sync(s, &inv_w, 1);
-        inventory_write_state(&s->inventory, &inv_w);
-        add_stats(&inv_w, s);
-        out_send(s, &inv_w);
+        send_inventory_and_stats(s, 1);
         char msg[128];
         snprintf(msg, sizeof(msg),
                  "You have deposited %u gold. Your bank balance is now %u gold.",
@@ -5116,12 +5113,7 @@ static int handle_bank_command(GameSession* s, const char* text)
         s->bank_balance -= amount;
         sync_player_bank_to_character(s);
         player_give_or_drop_money(s, amount);
-        NetMsgWriter inv_w;
-        out_begin(&inv_w);
-        append_container_window_sync(s, &inv_w, 1);
-        inventory_write_state(&s->inventory, &inv_w);
-        add_stats(&inv_w, s);
-        out_send(s, &inv_w);
+        send_inventory_and_stats(s, 1);
         char msg[128];
         snprintf(msg, sizeof(msg),
                  "You have withdrawn %u gold. Your bank balance is now %u gold.",
@@ -5422,36 +5414,677 @@ static int handle_debug_command(GameSession* s, const char* text)
         send_text(s, MESSAGE_EVENT_DEFAULT, "You have left your guild.");
         return 1;
     }
+
+    /* ---- 20 New Console Commands (Batch A: 1..10, Batch B: 11..20) ---- */
+    if (text[0] == '!' || text[0] == '/') {
+        const char* cmd = text + 1;
+        /* 1. !online / /online / !who / /who */
+        if (strcasecmp(cmd, "online") == 0 || strcasecmp(cmd, "who") == 0) {
+            char msg[240];
+            int count = 0;
+            size_t pos = 0;
+            for (int i = 0; i < s->world->session_count; ++i) {
+                const GameSession* p = &s->world->sessions[i];
+                if (p->active && p->logged_in) ++count;
+            }
+            pos = (size_t)snprintf(msg, sizeof(msg), "Players online (%d): ", count);
+            int first = 1;
+            for (int i = 0; i < s->world->session_count && pos + 32 < sizeof(msg); ++i) {
+                const GameSession* p = &s->world->sessions[i];
+                if (p->active && p->logged_in) {
+                    int n = snprintf(msg + pos, sizeof(msg) - pos, "%s%s [%u]",
+                                     first ? "" : ", ", p->name, (unsigned)p->level);
+                    if (n > 0) pos += (size_t)n;
+                    first = 0;
+                }
+            }
+            send_text(s, MESSAGE_EVENT_DEFAULT, msg);
+            return 1;
+        }
+        /* 2. !uptime / /uptime */
+        if (strcasecmp(cmd, "uptime") == 0) {
+            uint32_t now_ms = net_now_ms();
+            uint32_t secs = now_ms / 1000u;
+            unsigned hrs = secs / 3600u;
+            unsigned mins = (secs % 3600u) / 60u;
+            unsigned rem_s = secs % 60u;
+            char msg[128];
+            snprintf(msg, sizeof(msg), "Server uptime: %uh %um %us (%u ms).",
+                     hrs, mins, rem_s, (unsigned)now_ms);
+            send_text(s, MESSAGE_EVENT_DEFAULT, msg);
+            return 1;
+        }
+        /* 3. !serverinfo / /serverinfo */
+        if (strcasecmp(cmd, "serverinfo") == 0) {
+            int active_mon = 0;
+            for (int i = 0; i < MAX_MONSTERS; ++i) {
+                if (s->world->monsters[i].active) ++active_mon;
+            }
+            char msg[240];
+            snprintf(msg, sizeof(msg),
+                     "TibiaESP 7.70 Server | Monsters: %d/%d | NPCs: %d | Houses: %d | Portals: %d | Rules: %d | FloorItems: %d/%d",
+                     active_mon, MAX_MONSTERS, (int)s->world->npc_count,
+                     houses_count(), world_map_portal_count(),
+                     world_map_coord_rule_count(),
+                     (int)s->world->floor_count, FLOOR_ITEM_CAPACITY);
+            send_text(s, MESSAGE_EVENT_DEFAULT, msg);
+            return 1;
+        }
+        /* 4. !mystats / /stats / !stats */
+        if (strcasecmp(cmd, "mystats") == 0 || strcasecmp(cmd, "stats") == 0) {
+            static const char* voc_names[9] = {
+                "None", "Knight", "Paladin", "Sorcerer", "Druid",
+                "Elite Knight", "Royal Paladin", "Master Sorcerer", "Elder Druid"
+            };
+            char msg[240];
+            snprintf(msg, sizeof(msg),
+                     "Stats for %s: Level %u (%s) | Exp %u | HP %u/%u | Mana %u/%u | Speed %u | Bank %u gp",
+                     s->name, (unsigned)s->level,
+                     s->vocation <= 8 ? voc_names[s->vocation] : "None",
+                     (unsigned)s->experience,
+                     (unsigned)s->health, (unsigned)s->max_health,
+                     (unsigned)s->mana, (unsigned)s->max_mana,
+                     (unsigned)s->speed, (unsigned)s->bank_balance);
+            send_text(s, MESSAGE_EVENT_DEFAULT, msg);
+            return 1;
+        }
+        /* 5. !skills / /skills */
+        if (strcasecmp(cmd, "skills") == 0) {
+            char msg[240];
+            snprintf(msg, sizeof(msg),
+                     "Skills: Fist %u (%u%%) | Club %u (%u%%) | Sword %u (%u%%) | Axe %u (%u%%) | Dist %u (%u%%) | Shield %u (%u%%) | Fish %u (%u%%)",
+                     (unsigned)s->skills[0], (unsigned)s->skill_percents[0],
+                     (unsigned)s->skills[1], (unsigned)s->skill_percents[1],
+                     (unsigned)s->skills[2], (unsigned)s->skill_percents[2],
+                     (unsigned)s->skills[3], (unsigned)s->skill_percents[3],
+                     (unsigned)s->skills[4], (unsigned)s->skill_percents[4],
+                     (unsigned)s->skills[5], (unsigned)s->skill_percents[5],
+                     (unsigned)s->skills[6], (unsigned)s->skill_percents[6]);
+            send_text(s, MESSAGE_EVENT_DEFAULT, msg);
+            return 1;
+        }
+        /* 6. !quests / /quests */
+        if (strcasecmp(cmd, "quests") == 0) {
+            int qcount = 0;
+            char qlist[160];
+            size_t qpos = 0;
+            qlist[0] = '\0';
+            for (int qid = 0; qid < 512; ++qid) {
+                if (s->quests_completed[qid >> 3] & (1u << (qid & 7))) {
+                    ++qcount;
+                    if (qpos + 12 < sizeof(qlist)) {
+                        int n = snprintf(qlist + qpos, sizeof(qlist) - qpos,
+                                         "%s%d", qpos ? ", " : "", qid);
+                        if (n > 0) qpos += (size_t)n;
+                    }
+                }
+            }
+            char msg[240];
+            snprintf(msg, sizeof(msg), "Completed quests (%d): %s",
+                     qcount, qcount ? qlist : "none");
+            send_text(s, MESSAGE_EVENT_DEFAULT, msg);
+            return 1;
+        }
+        /* 7. !spells / /spells */
+        if (strcasecmp(cmd, "spells") == 0) {
+            int scount = 0;
+            for (uint16_t sid = 1; sid < 120; ++sid) {
+                if (player_knows_spell(s, (uint8_t)sid)) ++scount;
+            }
+            char msg[200];
+            snprintf(msg, sizeof(msg),
+                     "Known spells: %d learned (+ built-in 7.7 spells: exiva, exura, exura gran, exura vita, exura sio, exani hur, exani tera, exevo pan, utevo lux, utani hur, exori, etc.).",
+                     scount);
+            send_text(s, MESSAGE_EVENT_DEFAULT, msg);
+            return 1;
+        }
+        /* 8. !outfit / /outfit */
+        if (strncasecmp(cmd, "outfit", 6) == 0 &&
+            (cmd[6] == '\0' || cmd[6] == ' ' || cmd[6] == '\t')) {
+            unsigned lt = 0, h = s->look_head, b = s->look_body, l = s->look_legs, f = s->look_feet;
+            int n = sscanf(cmd + 6, "%u %u %u %u %u", &lt, &h, &b, &l, &f);
+            if (n >= 1 && lt > 0 && lt <= 255) {
+                s->looktype = (uint16_t)lt;
+                if (n >= 5) {
+                    s->look_head = (uint8_t)h;
+                    s->look_body = (uint8_t)b;
+                    s->look_legs = (uint8_t)l;
+                    s->look_feet = (uint8_t)f;
+                }
+                s->illusion_until_ms = 0;
+                broadcast_outfit(s);
+                char msg[96];
+                snprintf(msg, sizeof(msg), "Outfit set to looktype %u.", lt);
+                send_text(s, MESSAGE_EVENT_DEFAULT, msg);
+            } else {
+                send_outfit_dialog(s);
+                send_text(s, MESSAGE_EVENT_DEFAULT, "Opened outfit dialog (or use !outfit <looktype>).");
+            }
+            return 1;
+        }
+        /* 9. !town / /town [name] */
+        if (strncasecmp(cmd, "town", 4) == 0 &&
+            (cmd[4] == '\0' || cmd[4] == ' ' || cmd[4] == '\t')) {
+            char tname[32];
+            uint16_t tx = s->temple_x ? s->temple_x : 32369;
+            uint16_t ty = s->temple_y ? s->temple_y : 32241;
+            uint8_t tz = s->temple_z ? s->temple_z : 7;
+            const char* label = "Temple";
+            if (extract_spell_or_cmd_arg(cmd, 4, tname, sizeof(tname))) {
+                if (strncasecmp(tname, "thais", 5) == 0) { tx = 32369; ty = 32241; tz = 7; label = "Thais"; }
+                else if (strncasecmp(tname, "carlin", 6) == 0) { tx = 32360; ty = 31782; tz = 7; label = "Carlin"; }
+                else if (strncasecmp(tname, "venore", 6) == 0) { tx = 32957; ty = 32076; tz = 7; label = "Venore"; }
+                else if (strncasecmp(tname, "kazo", 4) == 0) { tx = 32649; ty = 31925; tz = 11; label = "Kazordoon"; }
+                else if (strncasecmp(tname, "ab", 2) == 0) { tx = 32732; ty = 31634; tz = 7; label = "Ab'Dendriel"; }
+                else if (strncasecmp(tname, "rook", 4) == 0) { tx = 32097; ty = 32219; tz = 7; label = "Rookgaard"; }
+                else if (strncasecmp(tname, "edron", 5) == 0) { tx = 33217; ty = 31814; tz = 8; label = "Edron"; }
+                else if (strncasecmp(tname, "dara", 4) == 0) { tx = 33213; ty = 32454; tz = 1; label = "Darashia"; }
+                else if (strncasecmp(tname, "ank", 3) == 0) { tx = 33194; ty = 32853; tz = 8; label = "Ankrahmun"; }
+                else if (strncasecmp(tname, "port", 4) == 0) { tx = 32595; ty = 32744; tz = 6; label = "Port Hope"; }
+                else {
+                    send_text(s, MESSAGE_EVENT_DEFAULT, "Unknown town. Available: thais, carlin, venore, kazordoon, ab, rookgaard, edron, darashia, ankrahmun, porthope.");
+                    return 1;
+                }
+            }
+            if (!teleport_player(s, tx, ty, tz)) {
+                for (int r = 1; r <= 3; ++r) {
+                    int done = 0;
+                    for (int dy = -r; dy <= r && !done; ++dy) {
+                        for (int dx = -r; dx <= r && !done; ++dx) {
+                            if (teleport_player(s, tx + dx, ty + dy, tz)) done = 1;
+                        }
+                    }
+                    if (done) break;
+                }
+            }
+            broadcast_magic_effect(s, s->x, s->y, s->z, EFFECT_TELEPORT);
+            char msg[96];
+            snprintf(msg, sizeof(msg), "Teleported to %s (%u, %u, %u).", label, (unsigned)s->x, (unsigned)s->y, (unsigned)s->z);
+            send_text(s, MESSAGE_EVENT_DEFAULT, msg);
+            return 1;
+        }
+        /* 10. !save / /save */
+        if (strcasecmp(cmd, "save") == 0) {
+            save_character_state(s);
+            int psaved = player_store_save_all(s->world);
+            houses_save();
+            int dsaved = world_map_save_all_dirty();
+            char msg[128];
+            snprintf(msg, sizeof(msg), "World state saved (%d characters, %d dirty sectors).", psaved, dsaved);
+            send_text(s, MESSAGE_EVENT_DEFAULT, msg);
+            return 1;
+        }
+        /* 11. !inspect / /inspect [target] */
+        if (strncasecmp(cmd, "inspect", 7) == 0 &&
+            (cmd[7] == '\0' || cmd[7] == ' ' || cmd[7] == '\t')) {
+            char tname[64];
+            if (extract_spell_or_cmd_arg(cmd, 7, tname, sizeof(tname))) {
+                for (int i = 0; i < s->world->session_count; ++i) {
+                    const GameSession* p = &s->world->sessions[i];
+                    if (p->active && p->logged_in && strcasecmp(p->name, tname) == 0) {
+                        char msg[192];
+                        snprintf(msg, sizeof(msg), "Inspect Player %s: Pos (%u,%u,%u) | Lvl %u | HP %u/%u | Mana %u/%u | Speed %u",
+                                 p->name, (unsigned)p->x, (unsigned)p->y, (unsigned)p->z,
+                                 (unsigned)p->level, (unsigned)p->health, (unsigned)p->max_health,
+                                 (unsigned)p->mana, (unsigned)p->max_mana, (unsigned)p->speed);
+                        send_text(s, MESSAGE_EVENT_DEFAULT, msg);
+                        return 1;
+                    }
+                }
+                for (int i = 0; i < s->world->npc_count; ++i) {
+                    const Npc* npc = &s->world->npcs[i];
+                    if (npc->active && npc->definition && strcasecmp(npc->definition->name, tname) == 0) {
+                        char msg[160];
+                        snprintf(msg, sizeof(msg), "Inspect NPC %s: Pos (%u,%u,%u) | ID 0x%08X",
+                                 npc->definition->name, (unsigned)npc->x, (unsigned)npc->y, (unsigned)npc->z,
+                                 (unsigned)npc->id);
+                        send_text(s, MESSAGE_EVENT_DEFAULT, msg);
+                        return 1;
+                    }
+                }
+            }
+            int dx = 0, dy = 0;
+            direction_delta(s->dir, &dx, &dy);
+            int ix = s->x + dx, iy = s->y + dy, iz = s->z;
+            WorldMapTile itile;
+            get_tile(s->world, ix, iy, iz, &itile);
+            int mslot = -1;
+            Monster* im = find_monster_at(s->world, ix, iy, iz, &mslot);
+            char msg[220];
+            if (im && im->definition) {
+                snprintf(msg, sizeof(msg), "Inspect Tile (%d,%d,%d): Monster %s (HP %u/%u) | Static items: %u",
+                         ix, iy, iz, im->definition->name, (unsigned)im->health,
+                         (unsigned)im->definition->max_hit_points, (unsigned)itile.count);
+            } else {
+                uint16_t top_id = itile.count > 0 ? itile.items[itile.count - 1].id : 0;
+                snprintf(msg, sizeof(msg), "Inspect Tile (%d,%d,%d): Static items: %u (top ID %u) | Walkable: %d",
+                         ix, iy, iz, (unsigned)itile.count, (unsigned)top_id,
+                         world_map_is_walkable(ix, iy, iz));
+            }
+            send_text(s, MESSAGE_EVENT_DEFAULT, msg);
+            return 1;
+        }
+        /* 12. !addexp / /addexp <amount> */
+        if (strncasecmp(cmd, "addexp", 6) == 0 &&
+            (cmd[6] == ' ' || cmd[6] == '\t')) {
+            unsigned exp_add = 0;
+            if (sscanf(cmd + 6, "%u", &exp_add) == 1 && exp_add > 0) {
+                award_experience(s, exp_add);
+                char msg[128];
+                snprintf(msg, sizeof(msg), "Added %u experience. You are now level %u (%u exp).",
+                         exp_add, (unsigned)s->level, (unsigned)s->experience);
+                send_text(s, MESSAGE_EVENT_DEFAULT, msg);
+                return 1;
+            }
+        }
+        /* 13. !clearinv / /clearinv */
+        if (strcasecmp(cmd, "clearinv") == 0) {
+            for (int slot = INVENTORY_FIRST_SLOT; slot <= INVENTORY_LAST_SLOT; ++slot) {
+                inventory_release_item(&s->world->inventory_store, &s->inventory.slots[slot]);
+                memset(&s->inventory.slots[slot], 0, sizeof(s->inventory.slots[slot]));
+                s->inventory.slots[slot].container = INVENTORY_NO_CONTAINER;
+            }
+            refresh_player_equipment_modifiers(s);
+            send_inventory_and_stats(s, 1);
+            send_text(s, MESSAGE_EVENT_DEFAULT, "Inventory cleared.");
+            return 1;
+        }
+        /* 14. !fullheal / /fullheal / !restore / /restore */
+        if (strcasecmp(cmd, "fullheal") == 0 || strcasecmp(cmd, "restore") == 0) {
+            s->health = s->max_health;
+            s->mana = s->max_mana;
+            s->food_seconds = 1200;
+            s->paralyze_until_ms = 0;
+            s->drunk_until_ms = 0;
+            s->poison_ticks = 0;
+            s->burn_ticks = 0;
+            s->energy_ticks = 0;
+            s->next_spell_ms = 0;
+            s->speed = calculate_player_speed(s);
+            broadcast_health(s);
+            broadcast_speed(s);
+            broadcast_magic_effect(s, s->x, s->y, s->z, EFFECT_MAGIC_ENERGY);
+            send_stats(s);
+            send_icons(s);
+            send_text(s, MESSAGE_EVENT_DEFAULT, "Health, mana, and conditions fully restored.");
+            return 1;
+        }
+        /* 15. !killmonsters / /killmonsters [radius] */
+        if (strncasecmp(cmd, "killmonsters", 12) == 0 &&
+            (cmd[12] == '\0' || cmd[12] == ' ' || cmd[12] == '\t')) {
+            int radius = 8;
+            sscanf(cmd + 12, "%d", &radius);
+            if (radius < 1) radius = 1;
+            if (radius > 50) radius = 50;
+            int killed = 0;
+            uint32_t now = net_now_ms();
+            for (int i = 0; i < MAX_MONSTERS; ++i) {
+                Monster* m = &s->world->monsters[i];
+                if (m->active && m->z == s->z) {
+                    int dx = (int)m->x - (int)s->x;
+                    int dy = (int)m->y - (int)s->y;
+                    if (dx < 0) dx = -dx;
+                    if (dy < 0) dy = -dy;
+                    if (dx <= radius && dy <= radius) {
+                        remove_dead_monster(s->world, i, s, now);
+                        ++killed;
+                    }
+                }
+            }
+            char msg[96];
+            snprintf(msg, sizeof(msg), "Killed %d monster(s) within radius %d.", killed, radius);
+            send_text(s, MESSAGE_EVENT_DEFAULT, msg);
+            return 1;
+        }
+        /* 16. !worldlight / /worldlight <level> [color] */
+        if (strncasecmp(cmd, "worldlight", 10) == 0 &&
+            (cmd[10] == ' ' || cmd[10] == '\t')) {
+            unsigned lvl = 250, col = 215;
+            if (sscanf(cmd + 10, "%u %u", &lvl, &col) >= 1) {
+                if (lvl > 255) lvl = 255;
+                if (col > 255) col = 255;
+                for (int i = 0; i < s->world->session_count; ++i) {
+                    GameSession* viewer = &s->world->sessions[i];
+                    if (viewer->active && viewer->logged_in) {
+                        NetMsgWriter w;
+                        out_begin(&w);
+                        nmw_u8(&w, SERVER_WORLD_LIGHT);
+                        nmw_u8(&w, (uint8_t)lvl);
+                        nmw_u8(&w, (uint8_t)col);
+                        out_send(viewer, &w);
+                    }
+                }
+                char msg[96];
+                snprintf(msg, sizeof(msg), "World light set to level %u, color %u.", lvl, col);
+                send_text(s, MESSAGE_EVENT_DEFAULT, msg);
+                return 1;
+            }
+        }
+        /* 17. !findnpc / /findnpc <name> */
+        if (strncasecmp(cmd, "findnpc", 7) == 0 &&
+            (cmd[7] == ' ' || cmd[7] == '\t')) {
+            char q[64];
+            if (extract_spell_or_cmd_arg(cmd, 7, q, sizeof(q))) {
+                for (int i = 0; i < s->world->npc_count; ++i) {
+                    const Npc* npc = &s->world->npcs[i];
+                    if (npc->active && npc->definition && strcasecmp(npc->definition->name, q) == 0) {
+                        char msg[128];
+                        snprintf(msg, sizeof(msg), "NPC %s is at (%u, %u, %u).",
+                                 npc->definition->name, (unsigned)npc->x, (unsigned)npc->y, (unsigned)npc->z);
+                        send_text(s, MESSAGE_EVENT_DEFAULT, msg);
+                        return 1;
+                    }
+                }
+                for (int i = 0; i < s->world->npc_count; ++i) {
+                    const Npc* npc = &s->world->npcs[i];
+                    if (npc->active && npc->definition && strncasecmp(npc->definition->name, q, strlen(q)) == 0) {
+                        char msg[128];
+                        snprintf(msg, sizeof(msg), "NPC %s is at (%u, %u, %u).",
+                                 npc->definition->name, (unsigned)npc->x, (unsigned)npc->y, (unsigned)npc->z);
+                        send_text(s, MESSAGE_EVENT_DEFAULT, msg);
+                        return 1;
+                    }
+                }
+                send_text(s, MESSAGE_EVENT_DEFAULT, "NPC not found.");
+                return 1;
+            }
+        }
+        /* 18. !findmon / /findmon <name> */
+        if (strncasecmp(cmd, "findmon", 7) == 0 &&
+            (cmd[7] == ' ' || cmd[7] == '\t')) {
+            char q[64];
+            if (extract_spell_or_cmd_arg(cmd, 7, q, sizeof(q))) {
+                const MonsterDefinition* mdef = monster_catalog_find_name(q);
+                int best_slot = -1;
+                int best_dist = 999999;
+                for (int i = 0; i < MAX_MONSTERS; ++i) {
+                    const Monster* m = &s->world->monsters[i];
+                    if (m->active && m->definition && strcasecmp(m->definition->name, q) == 0) {
+                        int d = abs((int)m->x - (int)s->x) + abs((int)m->y - (int)s->y);
+                        if (d < best_dist) { best_dist = d; best_slot = i; }
+                    }
+                }
+                char msg[192];
+                if (best_slot >= 0) {
+                    const Monster* bm = &s->world->monsters[best_slot];
+                    snprintf(msg, sizeof(msg), "Monster %s active at (%u, %u, %u) | HP %u/%u | Exp %u.",
+                             bm->definition->name, (unsigned)bm->x, (unsigned)bm->y, (unsigned)bm->z,
+                             (unsigned)bm->health, (unsigned)bm->definition->max_hit_points,
+                             (unsigned)bm->definition->experience);
+                } else if (mdef) {
+                    snprintf(msg, sizeof(msg), "Monster %s (catalog): MaxHP %u | Exp %u | Speed %u (none currently active).",
+                             mdef->name, (unsigned)mdef->max_hit_points,
+                             (unsigned)mdef->experience, (unsigned)mdef->speed);
+                } else {
+                    snprintf(msg, sizeof(msg), "Monster '%s' not found in catalog.", q);
+                }
+                send_text(s, MESSAGE_EVENT_DEFAULT, msg);
+                return 1;
+            }
+        }
+        /* 19. !finditem / /finditem <name> */
+        if (strncasecmp(cmd, "finditem", 8) == 0 &&
+            (cmd[8] == ' ' || cmd[8] == '\t')) {
+            char q[64];
+            if (extract_spell_or_cmd_arg(cmd, 8, q, sizeof(q))) {
+                uint16_t ids[5];
+                char names[5][32];
+                int n = world_map_search_items(q, ids, names, 5);
+                if (n <= 0) {
+                    send_text(s, MESSAGE_EVENT_DEFAULT, "No matching items found.");
+                    return 1;
+                }
+                char msg[240];
+                size_t pos = (size_t)snprintf(msg, sizeof(msg), "Items matching '%s': ", q);
+                for (int i = 0; i < n && pos + 40 < sizeof(msg); ++i) {
+                    int w = snprintf(msg + pos, sizeof(msg) - pos, "%s%u (%s)",
+                                     i > 0 ? ", " : "", (unsigned)ids[i], names[i]);
+                    if (w > 0) pos += (size_t)w;
+                }
+                send_text(s, MESSAGE_EVENT_DEFAULT, msg);
+                return 1;
+            }
+        }
+        /* 20. !bench / /bench */
+        if (strcasecmp(cmd, "bench") == 0) {
+            uint32_t t0 = net_now_ms();
+            WorldMapTile btile;
+            int walkable_hits = 0;
+            uint16_t pdx = 0, pdy = 0;
+            uint8_t pdz = 0, pset = 0;
+            for (int i = 0; i < 500; ++i) {
+                int bx = (int)s->x + (i % 15) - 7;
+                int by = (int)s->y + ((i / 15) % 11) - 5;
+                if (get_tile(s->world, bx, by, s->z, &btile)) ++walkable_hits;
+                world_map_find_portal(bx, by, s->z, &pdx, &pdy, &pdz, &pset);
+                house_find_by_tile(bx, by, s->z);
+            }
+            uint32_t dt = net_now_ms() - t0;
+            char msg[160];
+            snprintf(msg, sizeof(msg),
+                     "Benchmark: 1,500 spatial lookups (500 tile + 500 portal + 500 house) completed in %u ms (%d tile hits).",
+                     (unsigned)dt, walkable_hits);
+            send_text(s, MESSAGE_EVENT_DEFAULT, msg);
+            return 1;
+        }
+    }
     return 0;
 }
 
 static int handle_spell(GameSession* s, const char* text, uint32_t now)
 {
+    /* Find Person: exiva "Player" or exiva Player */
+    if (strncasecmp(text, "exiva", 5) == 0 &&
+        (text[5] == ' ' || text[5] == '\t' || text[5] == '"')) {
+        char target_name[64];
+        if (!extract_spell_or_cmd_arg(text, 5, target_name, sizeof(target_name))) {
+            return 0;
+        }
+        if ((int32_t)(now - s->next_spell_ms) < 0) {
+            send_text(s, MESSAGE_EVENT_DEFAULT, "You are exhausted.");
+            broadcast_magic_effect(s, s->x, s->y, s->z, EFFECT_PUFF);
+            return 1;
+        }
+        if (s->mana < 20) {
+            send_text(s, MESSAGE_EVENT_DEFAULT, "You do not have enough mana.");
+            broadcast_magic_effect(s, s->x, s->y, s->z, EFFECT_PUFF);
+            return 1;
+        }
+        GameSession* target = 0;
+        for (int i = 0; i < s->world->session_count; ++i) {
+            GameSession* p = &s->world->sessions[i];
+            if (p->active && p->logged_in && !p->dead &&
+                strcasecmp(p->name, target_name) == 0) {
+                target = p;
+                break;
+            }
+        }
+        if (!target) {
+            send_text(s, MESSAGE_EVENT_DEFAULT, "A player with this name is not online.");
+            broadcast_magic_effect(s, s->x, s->y, s->z, EFFECT_PUFF);
+            return 1;
+        }
+        s->mana = (uint16_t)(s->mana - 20);
+        s->next_spell_ms = now + SPELL_EXHAUSTION_MS;
+        send_spatial_speech(s, TALKTYPE_SAY, text);
+        broadcast_magic_effect(s, s->x, s->y, s->z, EFFECT_MAGIC_ENERGY);
+        send_stats(s);
+
+        int dx = (int)target->x - (int)s->x;
+        int dy = (int)target->y - (int)s->y;
+        int dz = (int)target->z - (int)s->z;
+        int adx = dx < 0 ? -dx : dx;
+        int ady = dy < 0 ? -dy : dy;
+        int dist = adx > ady ? adx : ady;
+
+        const char* dir_str = "north";
+        if (adx > 2 * ady) {
+            dir_str = (dx > 0) ? "east" : "west";
+        } else if (ady > 2 * adx) {
+            dir_str = (dy > 0) ? "south" : "north";
+        } else if (dx > 0 && dy < 0) {
+            dir_str = "north-east";
+        } else if (dx > 0 && dy > 0) {
+            dir_str = "south-east";
+        } else if (dx < 0 && dy > 0) {
+            dir_str = "south-west";
+        } else {
+            dir_str = "north-west";
+        }
+
+        char msg[160];
+        if (dist <= 4) {
+            if (dz == 0) {
+                snprintf(msg, sizeof(msg), "%s is standing next to you.", target->name);
+            } else if (dz < 0) {
+                snprintf(msg, sizeof(msg), "%s is above you.", target->name);
+            } else {
+                snprintf(msg, sizeof(msg), "%s is below you.", target->name);
+            }
+        } else if (dist <= 100) {
+            if (dz == 0) {
+                snprintf(msg, sizeof(msg), "%s is to the %s.", target->name, dir_str);
+            } else if (dz < 0) {
+                snprintf(msg, sizeof(msg), "%s is on a higher level to the %s.", target->name, dir_str);
+            } else {
+                snprintf(msg, sizeof(msg), "%s is on a lower level to the %s.", target->name, dir_str);
+            }
+        } else if (dist <= 274) {
+            snprintf(msg, sizeof(msg), "%s is far to the %s.", target->name, dir_str);
+        } else {
+            snprintf(msg, sizeof(msg), "%s is very far to the %s.", target->name, dir_str);
+        }
+        send_text(s, MESSAGE_INFO_DESCR, msg);
+        return 1;
+    }
+
+    /* Heal Friend: exura sio "Player" or exura sio Player */
+    if (strncasecmp(text, "exura sio", 9) == 0 &&
+        (text[9] == ' ' || text[9] == '\t' || text[9] == '"')) {
+        char target_name[64];
+        if (!extract_spell_or_cmd_arg(text, 9, target_name, sizeof(target_name))) {
+            return 0;
+        }
+        if ((int32_t)(now - s->next_spell_ms) < 0) {
+            send_text(s, MESSAGE_EVENT_DEFAULT, "You are exhausted.");
+            broadcast_magic_effect(s, s->x, s->y, s->z, EFFECT_PUFF);
+            return 1;
+        }
+        if (s->mana < 70) {
+            send_text(s, MESSAGE_EVENT_DEFAULT, "You do not have enough mana.");
+            broadcast_magic_effect(s, s->x, s->y, s->z, EFFECT_PUFF);
+            return 1;
+        }
+        GameSession* target = 0;
+        for (int i = 0; i < s->world->session_count; ++i) {
+            GameSession* p = &s->world->sessions[i];
+            if (p->active && p->logged_in && !p->dead &&
+                strcasecmp(p->name, target_name) == 0) {
+                target = p;
+                break;
+            }
+        }
+        if (!target || target->z != s->z ||
+            abs((int)target->x - (int)s->x) > 7 ||
+            abs((int)target->y - (int)s->y) > 7) {
+            send_text(s, MESSAGE_EVENT_DEFAULT, "Player is not in range.");
+            broadcast_magic_effect(s, s->x, s->y, s->z, EFFECT_PUFF);
+            return 1;
+        }
+        s->mana = (uint16_t)(s->mana - 70);
+        s->next_spell_ms = now + SPELL_EXHAUSTION_MS;
+        uint32_t heal = 120u + (uint32_t)s->level * 2u;
+        uint32_t nhp = (uint32_t)target->health + heal;
+        target->health = (uint16_t)(nhp < target->max_health ? nhp : target->max_health);
+        if (target->paralyze_until_ms) {
+            target->paralyze_until_ms = 0;
+            target->speed = calculate_player_speed(target);
+            broadcast_speed(target);
+            send_icons(target);
+        }
+        broadcast_health(target);
+        send_stats(target);
+        send_spatial_speech(s, TALKTYPE_SAY, text);
+        broadcast_magic_effect(s, target->x, target->y, target->z, EFFECT_MAGIC_ENERGY);
+        send_stats(s);
+        return 1;
+    }
+
+    /* Levitate: exani hur "up" / exani hur "down" */
+    if (strncasecmp(text, "exani hur", 9) == 0 &&
+        (text[9] == ' ' || text[9] == '\t' || text[9] == '"')) {
+        char arg[32];
+        if (!extract_spell_or_cmd_arg(text, 9, arg, sizeof(arg))) {
+            return 0;
+        }
+        if ((int32_t)(now - s->next_spell_ms) < 0) {
+            send_text(s, MESSAGE_EVENT_DEFAULT, "You are exhausted.");
+            broadcast_magic_effect(s, s->x, s->y, s->z, EFFECT_PUFF);
+            return 1;
+        }
+        if (s->mana < 50) {
+            send_text(s, MESSAGE_EVENT_DEFAULT, "You do not have enough mana.");
+            broadcast_magic_effect(s, s->x, s->y, s->z, EFFECT_PUFF);
+            return 1;
+        }
+        int dx = 0, dy = 0;
+        direction_delta(s->dir, &dx, &dy);
+        int nz = (strcasecmp(arg, "up") == 0) ? ((int)s->z - 1)
+               : (strcasecmp(arg, "down") == 0) ? ((int)s->z + 1) : -1;
+        if (nz < 0 || nz > 15 || !teleport_player(s, (int)s->x + dx, (int)s->y + dy, nz)) {
+            send_text(s, MESSAGE_EVENT_DEFAULT, "Sorry, not possible.");
+            broadcast_magic_effect(s, s->x, s->y, s->z, EFFECT_PUFF);
+            return 1;
+        }
+        s->mana = (uint16_t)(s->mana - 50);
+        s->next_spell_ms = now + SPELL_EXHAUSTION_MS;
+        send_spatial_speech(s, TALKTYPE_SAY, text);
+        broadcast_magic_effect(s, s->x, s->y, s->z, EFFECT_TELEPORT);
+        send_stats(s);
+        return 1;
+    }
+
+    /* Magic Rope: exani tera */
+    if (strcasecmp(text, "exani tera") == 0) {
+        if ((int32_t)(now - s->next_spell_ms) < 0) {
+            send_text(s, MESSAGE_EVENT_DEFAULT, "You are exhausted.");
+            broadcast_magic_effect(s, s->x, s->y, s->z, EFFECT_PUFF);
+            return 1;
+        }
+        if (s->mana < 20) {
+            send_text(s, MESSAGE_EVENT_DEFAULT, "You do not have enough mana.");
+            broadcast_magic_effect(s, s->x, s->y, s->z, EFFECT_PUFF);
+            return 1;
+        }
+        int has_rope_spot = 0;
+        WorldMapTile rtile;
+        if (s->z > 0 && get_tile(s->world, s->x, s->y, s->z, &rtile)) {
+            for (int i = 0; i < rtile.count; ++i) {
+                if ((rtile.items[i].flags & WORLD_MAP_ITEM_ROPE_SPOT) ||
+                    rtile.items[i].id == 386) {
+                    has_rope_spot = 1;
+                    break;
+                }
+            }
+        }
+        if (!has_rope_spot || !teleport_player(s, s->x, (int)s->y + 1, (int)s->z - 1)) {
+            send_text(s, MESSAGE_EVENT_DEFAULT, "Sorry, not possible.");
+            broadcast_magic_effect(s, s->x, s->y, s->z, EFFECT_PUFF);
+            return 1;
+        }
+        s->mana = (uint16_t)(s->mana - 20);
+        s->next_spell_ms = now + SPELL_EXHAUSTION_MS;
+        send_spatial_speech(s, TALKTYPE_SAY, text);
+        broadcast_magic_effect(s, s->x, s->y, s->z, EFFECT_TELEPORT);
+        send_stats(s);
+        return 1;
+    }
+
     /* Creature Illusion: utevo res ina "creature" or utevo res ina creature */
     if (strncasecmp(text, "utevo res ina", 13) == 0 &&
         (text[13] == ' ' || text[13] == '\t' || text[13] == '"')) {
-        const char* p = text + 13;
-        while (*p == ' ' || *p == '\t') ++p;
         char mname[64];
-        mname[0] = 0;
-        if (*p == '"') {
-            ++p;
-            size_t len = 0;
-            while (*p && *p != '"' && len + 1 < sizeof(mname)) {
-                mname[len++] = *p++;
-            }
-            mname[len] = 0;
-        } else {
-            size_t len = 0;
-            while (*p && *p != '\r' && *p != '\n' && len + 1 < sizeof(mname)) {
-                mname[len++] = *p++;
-            }
-            while (len > 0 && (mname[len - 1] == ' ' || mname[len - 1] == '\t')) {
-                --len;
-            }
-            mname[len] = 0;
-        }
-        if (mname[0] == 0) {
+        if (!extract_spell_or_cmd_arg(text, 13, mname, sizeof(mname))) {
             return 0;
         }
         if ((int32_t)(now - s->next_spell_ms) < 0) {
@@ -5489,25 +6122,8 @@ static int handle_spell(GameSession* s, const char* text, uint32_t now)
     /* Summon Creature: utevo res "creature" or utevo res creature */
     if (strncasecmp(text, "utevo res", 9) == 0 &&
         (text[9] == ' ' || text[9] == '\t' || text[9] == '"')) {
-        const char* p = text + 9;
-        while (*p == ' ' || *p == '\t') ++p;
         char mname[64];
-        mname[0] = 0;
-        if (*p == '"') {
-            ++p;
-            size_t len = 0;
-            while (*p && *p != '"' && len + 1 < sizeof(mname)) {
-                mname[len++] = *p++;
-            }
-            mname[len] = 0;
-        } else {
-            size_t len = 0;
-            while (*p && *p != ' ' && *p != '\t' && len + 1 < sizeof(mname)) {
-                mname[len++] = *p++;
-            }
-            mname[len] = 0;
-        }
-        if (mname[0] == 0) {
+        if (!extract_spell_or_cmd_arg(text, 9, mname, sizeof(mname))) {
             return 0;
         }
         if ((int32_t)(now - s->next_spell_ms) < 0) {
@@ -5660,6 +6276,104 @@ static int handle_spell(GameSession* s, const char* text, uint32_t now)
         int dx, dy;
         direction_delta(s->dir, &dx, &dy);
         broadcast_magic_effect(s, s->x + dx, s->y + dy, s->z, spell->effect);
+        if (spell->power > 0) {
+            apply_combat_damage_at(s, (int)s->x + dx, (int)s->y + dy, s->z,
+                                   (uint32_t)spell->power + s->level / 2u, now);
+        }
+    } else if (spell->kind == SPELL_AOE_ATTACK) {
+        uint8_t shape = spell->light_level;
+        uint32_t dmg = (uint32_t)spell->power + (uint32_t)s->level;
+        if (shape == 1) { /* 3x3 around caster (exori) */
+            for (int dy = -1; dy <= 1; ++dy) {
+                for (int dx = -1; dx <= 1; ++dx) {
+                    if (dx == 0 && dy == 0) continue;
+                    broadcast_magic_effect(s, (int)s->x + dx, (int)s->y + dy, s->z, spell->effect);
+                    apply_combat_damage_at(s, (int)s->x + dx, (int)s->y + dy, s->z, dmg, now);
+                }
+            }
+        } else if (shape == 2) { /* Wave (exevo flam hur / exevo mort hur) */
+            int fdx = 0, fdy = 0;
+            direction_delta(s->dir, &fdx, &fdy);
+            int pdx = -fdy, pdy = fdx;
+            for (int step = 1; step <= 4; ++step) {
+                int span = (step >= 3) ? 1 : 0;
+                for (int w = -span; w <= span; ++w) {
+                    int tx = (int)s->x + fdx * step + pdx * w;
+                    int ty = (int)s->y + fdy * step + pdy * w;
+                    broadcast_magic_effect(s, tx, ty, s->z, spell->effect);
+                    apply_combat_damage_at(s, tx, ty, s->z, dmg, now);
+                }
+            }
+        } else if (shape == 3 || shape == 4) { /* Beam (exevo vis lux / exevo gran vis lux) */
+            int fdx = 0, fdy = 0;
+            direction_delta(s->dir, &fdx, &fdy);
+            int len = (shape == 4) ? 7 : 5;
+            for (int step = 1; step <= len; ++step) {
+                int tx = (int)s->x + fdx * step;
+                int ty = (int)s->y + fdy * step;
+                broadcast_magic_effect(s, tx, ty, s->z, spell->effect);
+                apply_combat_damage_at(s, tx, ty, s->z, dmg, now);
+            }
+        } else { /* Radius 4 UE (exevo gran mas vis / flam / pox) */
+            for (int dy = -3; dy <= 3; ++dy) {
+                for (int dx = -3; dx <= 3; ++dx) {
+                    if (abs(dx) + abs(dy) > 4) continue;
+                    int tx = (int)s->x + dx;
+                    int ty = (int)s->y + dy;
+                    broadcast_magic_effect(s, tx, ty, s->z, spell->effect);
+                    if (dx != 0 || dy != 0) {
+                        apply_combat_damage_at(s, tx, ty, s->z, dmg, now);
+                    }
+                }
+            }
+        }
+    } else if (spell->kind == SPELL_MASS_HEAL) {
+        uint32_t heal = (uint32_t)spell->power + (uint32_t)s->level * 2u;
+        for (int dy = -2; dy <= 2; ++dy) {
+            for (int dx = -2; dx <= 2; ++dx) {
+                if (abs(dx) + abs(dy) > 3) continue;
+                int tx = (int)s->x + dx;
+                int ty = (int)s->y + dy;
+                broadcast_magic_effect(s, tx, ty, s->z, spell->effect);
+                GameSession* p = find_player_at(s->world, tx, ty, s->z);
+                if (p) {
+                    uint32_t nhp = (uint32_t)p->health + heal;
+                    p->health = (uint16_t)(nhp < p->max_health ? nhp : p->max_health);
+                    broadcast_health(p);
+                    if (p != s) send_stats(p);
+                }
+            }
+        }
+    } else if (spell->kind == SPELL_CHALLENGE) {
+        for (int dy = -1; dy <= 1; ++dy) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                int tx = (int)s->x + dx;
+                int ty = (int)s->y + dy;
+                broadcast_magic_effect(s, tx, ty, s->z, spell->effect);
+                int mslot = -1;
+                Monster* m = find_monster_at(s->world, tx, ty, s->z, &mslot);
+                if (m) {
+                    m->target_slot = s->slot;
+                }
+            }
+        }
+    } else if (spell->kind == SPELL_CANCEL_INVIS) {
+        for (int dy = -2; dy <= 2; ++dy) {
+            for (int dx = -2; dx <= 2; ++dx) {
+                int tx = (int)s->x + dx;
+                int ty = (int)s->y + dy;
+                broadcast_magic_effect(s, tx, ty, s->z, spell->effect);
+                GameSession* p = find_player_at(s->world, tx, ty, s->z);
+                if (p && p != s && p->invisible_until_ms) {
+                    p->invisible_until_ms = 0;
+                    broadcast_outfit(p);
+                }
+            }
+        }
+    } else if (spell->kind == SPELL_CONJURE_ITEM) {
+        player_give_or_drop_item(s, spell->rune_item_id, spell->charges);
+        broadcast_magic_effect(s, s->x, s->y, s->z, spell->effect ? spell->effect : EFFECT_MAGIC_ENERGY);
+        send_inventory_and_stats(s, 1);
     } else if (spell->kind == SPELL_RUNE_CONJURE) {
         if (hand_blank) {
             if (hand_blank->subtype > 1) {
@@ -5676,12 +6390,7 @@ static int handle_spell(GameSession* s, const char* text, uint32_t now)
             player_give_or_drop_item(s, spell->rune_item_id, spell->charges);
         }
         broadcast_magic_effect(s, s->x, s->y, s->z, spell->effect ? spell->effect : EFFECT_MAGIC_ENERGY);
-        NetMsgWriter inv_w;
-        out_begin(&inv_w);
-        append_container_window_sync(s, &inv_w, 1);
-        inventory_write_state(&s->inventory, &inv_w);
-        add_stats(&inv_w, s);
-        out_send(s, &inv_w);
+        send_inventory_and_stats(s, 1);
     }
 
     if (!s->active || !s->logged_in) {
@@ -5770,8 +6479,8 @@ static void handle_say(GameSession* s, NetMsgReader* r)
     if (type == TALKTYPE_SAY) {
         if (handle_house_command(s, text) ||
             handle_bank_command(s, text) ||
-            handle_slash_command(s, text) ||
             handle_effect_command(s, text) || handle_debug_command(s, text) ||
+            handle_slash_command(s, text) ||
             handle_spell(s, text, net_now_ms())) {
             return;
         }
@@ -7567,7 +8276,7 @@ static int execute_moveuse_coord_rules(GameSession* s, int x, int y, int z,
     if (!s || !s->world || !world_map_enabled()) {
         return 0;
     }
-    char rule_lines[16][512];
+    static char rule_lines[16][512];
     int rule_count = world_map_get_coord_rules(trigger, x, y, z, item_id, rule_lines, 16);
     if (rule_count <= 0) {
         return 0;
@@ -8022,6 +8731,79 @@ static int execute_moveuse_coord_rules(GameSession* s, int x, int y, int z,
     return 0;
 }
 
+static int trigger_special_lever_quest(GameSession* s, int x, int y, int z, uint32_t now)
+{
+    /* Desert Dungeon 10k Quest lever (32673, 32085..32086, 8) */
+    if (x == 32673 && (y == 32085 || y == 32086) && z == 8) {
+        for (int i = 0; i < s->world->session_count; ++i) {
+            GameSession* p = &s->world->sessions[i];
+            if (p->active && p->logged_in && !p->dead && p->z == 8 &&
+                p->x >= 32669 && p->x <= 32677 && p->y >= 32083 && p->y <= 32093) {
+                broadcast_magic_effect(p, p->x, p->y, p->z, EFFECT_TELEPORT);
+                teleport_player(p, 32671, 32070, 8);
+                broadcast_magic_effect(p, p->x, p->y, p->z, EFFECT_TELEPORT);
+            }
+        }
+        return 1;
+    }
+    /* The Annihilator lever (33226, 31671, 13 or 33221, 31671, 13) */
+    if ((x == 33226 || x == 33221) && y == 31671 && z == 13) {
+        for (uint16_t cx = 33219; cx <= 33224; ++cx) {
+            for (uint16_t cy = 31657; cy <= 31661; ++cy) {
+                WorldMapTile ctile;
+                if (get_tile(s->world, cx, cy, 13, &ctile)) {
+                    for (int ci = ctile.count - 1; ci >= 0; --ci) {
+                        if (ctile.items[ci].id == 1772) {
+                            world_map_remove_item(cx, cy, 13, (uint8_t)ci);
+                        }
+                    }
+                }
+            }
+        }
+        int idx = 0;
+        for (int i = 0; i < s->world->session_count; ++i) {
+            GameSession* p = &s->world->sessions[i];
+            if (p->active && p->logged_in && !p->dead && p->z == 13 &&
+                p->x >= 33221 && p->x <= 33226 && p->y == 31671) {
+                broadcast_magic_effect(p, p->x, p->y, p->z, EFFECT_TELEPORT);
+                teleport_player(p, 33222 - (idx % 4), 31659, 13);
+                broadcast_magic_effect(p, p->x, p->y, p->z, EFFECT_TELEPORT);
+                idx++;
+            }
+        }
+        const MonsterDefinition* demon = monster_catalog_find_name("Demon");
+        if (demon) {
+            int has_demon = 0;
+            for (int m = 0; m < MAX_MONSTERS; ++m) {
+                if (s->world->monsters[m].active && s->world->monsters[m].z == 13 &&
+                    s->world->monsters[m].x >= 33217 && s->world->monsters[m].x <= 33224 &&
+                    s->world->monsters[m].y >= 31657 && s->world->monsters[m].y <= 31661) {
+                    has_demon = 1;
+                    break;
+                }
+            }
+            if (!has_demon) {
+                static const uint16_t demon_coords[][2] = {
+                    {33219, 31657}, {33221, 31657}, {33220, 31661}, {33222, 31661}
+                };
+                for (int d = 0; d < 4; ++d) {
+                    for (int m = 0; m < MAX_MONSTERS; ++m) {
+                        if (!s->world->monsters[m].active) {
+                            initialize_monster_at(s->world, (uint8_t)m, demon,
+                                                  demon_coords[d][0], demon_coords[d][1], 13,
+                                                  MONSTER_HOME_NONE, now);
+                            broadcast_tile_refresh(s->world, demon_coords[d][0], demon_coords[d][1], 13, 0);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        return 1;
+    }
+    return 0;
+}
+
 static int use_world_item(GameSession* s, int x, int y, int z,
                           uint16_t sprite_id, uint8_t stackpos, uint32_t now)
 {
@@ -8099,79 +8881,14 @@ static int use_world_item(GameSession* s, int x, int y, int z,
         return 1;
     }
 
-    /* Desert Dungeon 10k Quest lever (32673, 32085..32086, 8) */
-    if (x == 32673 && (y == 32085 || y == 32086) && z == 8 && (item.id == 2772 || item.id == 2773)) {
+    /* Desert Dungeon 10k Quest & Annihilator levers */
+    if ((item.id == 2772 || item.id == 2773) &&
+        ((x == 32673 && (y == 32085 || y == 32086) && z == 8) ||
+         ((x == 33226 || x == 33221) && y == 31671 && z == 13))) {
         uint16_t next_lever = item.id == 2772 ? 2773 : 2772;
         transform_world_item(s->world, x, y, z, item_index, item.id, next_lever, now);
         broadcast_tile_refresh(s->world, x, y, z, 0);
-        for (int i = 0; i < s->world->session_count; ++i) {
-            GameSession* p = &s->world->sessions[i];
-            if (p->active && p->logged_in && !p->dead && p->z == 8 &&
-                p->x >= 32669 && p->x <= 32677 && p->y >= 32083 && p->y <= 32093) {
-                broadcast_magic_effect(p, p->x, p->y, p->z, EFFECT_TELEPORT);
-                teleport_player(p, 32671, 32070, 8);
-                broadcast_magic_effect(p, p->x, p->y, p->z, EFFECT_TELEPORT);
-            }
-        }
-        return 1;
-    }
-
-    /* The Annihilator lever (33226, 31671, 13 or 33221, 31671, 13) */
-    if ((x == 33226 || x == 33221) && y == 31671 && z == 13 && (item.id == 2772 || item.id == 2773)) {
-        uint16_t next_lever = item.id == 2772 ? 2773 : 2772;
-        transform_world_item(s->world, x, y, z, item_index, item.id, next_lever, now);
-        broadcast_tile_refresh(s->world, x, y, z, 0);
-        for (uint16_t cx = 33219; cx <= 33224; ++cx) {
-            for (uint16_t cy = 31657; cy <= 31661; ++cy) {
-                WorldMapTile ctile;
-                if (get_tile(s->world, cx, cy, 13, &ctile)) {
-                    for (int ci = ctile.count - 1; ci >= 0; --ci) {
-                        if (ctile.items[ci].id == 1772) {
-                            world_map_remove_item(cx, cy, 13, (uint8_t)ci);
-                        }
-                    }
-                }
-            }
-        }
-        int idx = 0;
-        for (int i = 0; i < s->world->session_count; ++i) {
-            GameSession* p = &s->world->sessions[i];
-            if (p->active && p->logged_in && !p->dead && p->z == 13 &&
-                p->x >= 33221 && p->x <= 33226 && p->y == 31671) {
-                broadcast_magic_effect(p, p->x, p->y, p->z, EFFECT_TELEPORT);
-                teleport_player(p, 33222 - (idx % 4), 31659, 13);
-                broadcast_magic_effect(p, p->x, p->y, p->z, EFFECT_TELEPORT);
-                idx++;
-            }
-        }
-        const MonsterDefinition* demon = monster_catalog_find_name("Demon");
-        if (demon) {
-            int has_demon = 0;
-            for (int m = 0; m < MAX_MONSTERS; ++m) {
-                if (s->world->monsters[m].active && s->world->monsters[m].z == 13 &&
-                    s->world->monsters[m].x >= 33217 && s->world->monsters[m].x <= 33224 &&
-                    s->world->monsters[m].y >= 31657 && s->world->monsters[m].y <= 31661) {
-                    has_demon = 1;
-                    break;
-                }
-            }
-            if (!has_demon) {
-                static const uint16_t demon_coords[][2] = {
-                    {33219, 31657}, {33221, 31657}, {33220, 31661}, {33222, 31661}
-                };
-                for (int d = 0; d < 4; ++d) {
-                    for (int m = 0; m < MAX_MONSTERS; ++m) {
-                        if (!s->world->monsters[m].active) {
-                            initialize_monster_at(s->world, (uint8_t)m, demon,
-                                                  demon_coords[d][0], demon_coords[d][1], 13,
-                                                  MONSTER_HOME_NONE, now);
-                            broadcast_tile_refresh(s->world, demon_coords[d][0], demon_coords[d][1], 13, 0);
-                            break;
-                        }
-                    }
-                }
-            }
-        }
+        trigger_special_lever_quest(s, x, y, z, now);
         return 1;
     }
 
@@ -8515,58 +9232,7 @@ static void handle_use_item(GameSession* s, NetMsgReader* r, uint32_t now)
                 if (fl_item->type == 2772 || fl_item->type == 2773) {
                     fl_item->type = (fl_item->type == 2772) ? 2773 : 2772;
                     broadcast_tile_refresh(s->world, x, y, z, 0);
-                    if (x == 32673 && (y == 32085 || y == 32086) && z == 8) {
-                        for (int i = 0; i < s->world->session_count; ++i) {
-                            GameSession* p = &s->world->sessions[i];
-                            if (p->active && p->logged_in && !p->dead && p->z == 8 &&
-                                p->x >= 32669 && p->x <= 32677 && p->y >= 32083 && p->y <= 32093) {
-                                broadcast_magic_effect(p, p->x, p->y, p->z, EFFECT_TELEPORT);
-                                teleport_player(p, 32671, 32070, 8);
-                                broadcast_magic_effect(p, p->x, p->y, p->z, EFFECT_TELEPORT);
-                            }
-                        }
-                    } else if ((x == 33221 || x == 33226) && y == 31671 && z == 13) {
-                        for (uint16_t cx = 33219; cx <= 33224; ++cx) {
-                            for (uint16_t cy = 31657; cy <= 31661; ++cy) {
-                                WorldMapTile ctile;
-                                if (get_tile(s->world, cx, cy, 13, &ctile)) {
-                                    for (int ci = ctile.count - 1; ci >= 0; --ci) {
-                                        if (ctile.items[ci].id == 1772) {
-                                            world_map_remove_item(cx, cy, 13, (uint8_t)ci);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        int idx = 0;
-                        for (int i = 0; i < s->world->session_count; ++i) {
-                            GameSession* p = &s->world->sessions[i];
-                            if (p->active && p->logged_in && !p->dead && p->z == 13 &&
-                                p->x >= 33221 && p->x <= 33226 && p->y == 31671) {
-                                broadcast_magic_effect(p, p->x, p->y, p->z, EFFECT_TELEPORT);
-                                teleport_player(p, 33222 - (idx % 4), 31659, 13);
-                                broadcast_magic_effect(p, p->x, p->y, p->z, EFFECT_TELEPORT);
-                                idx++;
-                            }
-                        }
-                        const MonsterDefinition* demon = monster_catalog_find_name("Demon");
-                        if (demon) {
-                            static const uint16_t demon_coords[][2] = {
-                                {33219, 31657}, {33221, 31657}, {33220, 31661}, {33222, 31661}
-                            };
-                            for (int d = 0; d < 4; ++d) {
-                                for (int m = 0; m < MAX_MONSTERS; ++m) {
-                                    if (!s->world->monsters[m].active) {
-                                        initialize_monster_at(s->world, (uint8_t)m, demon,
-                                                              demon_coords[d][0], demon_coords[d][1], 13,
-                                                              MONSTER_HOME_NONE, now);
-                                        broadcast_tile_refresh(s->world, demon_coords[d][0], demon_coords[d][1], 13, 0);
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    trigger_special_lever_quest(s, x, y, z, now);
                     return;
                 }
                 if (s->world->floor_items[index].item.type == 3481) {
