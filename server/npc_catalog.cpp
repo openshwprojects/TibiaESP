@@ -279,17 +279,45 @@ static int parse_home(const char* value, uint16_t* x, uint16_t* y, uint8_t* z)
     return 1;
 }
 
+struct NdbCacheEntry {
+    char     name[NPC_CATALOG_FILE_CAPACITY];
+    uint32_t offset;
+    uint32_t length;
+};
+static NdbCacheEntry g_ndb_cache[64];
+static int g_ndb_cache_count = 0;
+
 static void cache_ndb_lines(const char* ndb_name, uint32_t start_offset, int* can_cache)
 {
+    if (!*can_cache) {
+        return;
+    }
+    for (int i = 0; i < g_ndb_cache_count; ++i) {
+        if (ascii_equal(g_ndb_cache[i].name, ndb_name)) {
+            uint32_t len = g_ndb_cache[i].length;
+            if (g_script_pool_used + len > NPC_SCRIPT_POOL_CAPACITY) {
+                g_script_pool_used = start_offset;
+                *can_cache = 0;
+                return;
+            }
+            if (len > 0) {
+                memmove(g_script_pool + g_script_pool_used,
+                        g_script_pool + g_ndb_cache[i].offset, len);
+                g_script_pool_used += len;
+            }
+            return;
+        }
+    }
     char ndb_path[NPC_PATH_CAPACITY];
     char ndb_line[NPC_LINE_CAPACITY];
-    if (!*can_cache || !join_path(ndb_path, sizeof(ndb_path), g_npc_dir, ndb_name)) {
+    if (!join_path(ndb_path, sizeof(ndb_path), g_npc_dir, ndb_name)) {
         return;
     }
     FILE* nf = fopen(ndb_path, "rb");
     if (!nf) {
         return;
     }
+    uint32_t ndb_start = g_script_pool_used;
     while (*can_cache && fgets(ndb_line, sizeof(ndb_line), nf)) {
         char* content = trim(ndb_line);
         if (!find_arrow(content)) {
@@ -305,6 +333,13 @@ static void cache_ndb_lines(const char* ndb_name, uint32_t start_offset, int* ca
         g_script_pool_used += (uint32_t)len + 1u;
     }
     fclose(nf);
+    if (*can_cache && g_ndb_cache_count < 64) {
+        copy_text(g_ndb_cache[g_ndb_cache_count].name,
+                  sizeof(g_ndb_cache[g_ndb_cache_count].name), ndb_name);
+        g_ndb_cache[g_ndb_cache_count].offset = ndb_start;
+        g_ndb_cache[g_ndb_cache_count].length = g_script_pool_used - ndb_start;
+        ++g_ndb_cache_count;
+    }
 }
 
 static int read_definition_header(const char* file_name,
@@ -579,6 +614,7 @@ static void invalidate_catalog(void)
         memset(g_definitions, 0, sizeof(NpcDefinition) * NPC_CATALOG_MAX_NPCS);
     }
     g_script_pool_used = 0;
+    g_ndb_cache_count = 0;
     g_npc_dir[0] = 0;
     g_count = 0;
     g_ready = 0;

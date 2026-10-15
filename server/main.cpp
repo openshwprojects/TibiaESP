@@ -159,6 +159,7 @@ static int self_test(void)
     }
 
     printf(failed ? "SELF TEST FAILED\n" : "SELF TEST PASSED\n");
+    fflush(stdout);
     return failed;
 }
 
@@ -222,9 +223,11 @@ static void pending_login_on_readable(PendingLogin* login)
     pending_login_close(login);
 }
 
+static char g_stdout_buf[8192];
+
 int main(int argc, char** argv)
 {
-    setvbuf(stdout, 0, _IONBF, 0);          /* log lines show up immediately */
+    setvbuf(stdout, g_stdout_buf, _IOFBF, sizeof(g_stdout_buf));
 
     printf("TibiaESP server (Tibia 7.7 protocol)\n");
 
@@ -401,6 +404,7 @@ int main(int argc, char** argv)
             if (hc_timeout < timeout_ms) timeout_ms = hc_timeout;
         }
 
+        fflush(stdout);
         uint8_t ready_flags[3 + MAX_PENDING_LOGINS + MAX_GAME_SESSIONS + HTTP_SERVER_MAX_CLIENTS];
         int ready = net_select_ex(socks, count, timeout_ms, ready_flags);
         if (ready < 0) {

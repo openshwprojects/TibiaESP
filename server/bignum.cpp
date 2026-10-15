@@ -189,12 +189,9 @@ static void mont_mul(const MontCtx* ctx, BigNum* r, const BigNum* a, const BigNu
     }
 
     /* t < 2n here; one conditional subtraction finishes the reduction. */
-    BigNum tmp;
-    memcpy(tmp.limb, t, BN_BYTES);
-    if (t[BN_LIMBS] != 0 || bn_cmp(&tmp, ctx->n) >= 0) {
-        bn_sub(r, &tmp, ctx->n);
-    } else {
-        *r = tmp;
+    memcpy(r->limb, t, BN_BYTES);
+    if (t[BN_LIMBS] != 0 || bn_cmp(r, ctx->n) >= 0) {
+        bn_sub(r, r, ctx->n);
     }
 }
 
@@ -204,8 +201,16 @@ int bn_mod_exp(BigNum* r, const BigNum* base, const BigNum* exp, const BigNum* m
         return 0;                   /* Montgomery needs an odd modulus */
     }
 
-    MontCtx ctx;
-    mont_init(&ctx, m);
+    static MontCtx s_cached_ctx;
+    static BigNum  s_cached_mod;
+    static int     s_cached_valid = 0;
+
+    if (!s_cached_valid || bn_cmp(&s_cached_mod, m) != 0) {
+        s_cached_mod = *m;
+        mont_init(&s_cached_ctx, &s_cached_mod);
+        s_cached_valid = 1;
+    }
+    const MontCtx* ctx = &s_cached_ctx;
 
     BigNum a = *base;
     if (bn_cmp(&a, m) >= 0) {
@@ -216,19 +221,52 @@ int bn_mod_exp(BigNum* r, const BigNum* base, const BigNum* exp, const BigNum* m
     bn_set_u32(&one, 1);
 
     BigNum am;                      /* base in Montgomery form */
-    mont_mul(&ctx, &am, &a, &ctx.rr);
+    mont_mul(ctx, &am, &a, &ctx->rr);
 
     BigNum res;                     /* 1 in Montgomery form (= R mod n) */
-    mont_mul(&ctx, &res, &one, &ctx.rr);
+    mont_mul(ctx, &res, &one, &ctx->rr);
 
-    /* Left-to-right binary exponentiation. */
-    for (int bit = bn_bit_length(exp) - 1; bit >= 0; --bit) {
-        mont_mul(&ctx, &res, &res, &res);
-        if (bn_get_bit(exp, bit)) {
-            mont_mul(&ctx, &res, &res, &am);
+    int bits = bn_bit_length(exp);
+    if (bits > 64) {
+        /* 4-bit fixed window exponentiation (~20% fewer mont_mul calls). */
+        BigNum win[16];
+        win[0] = res;
+        win[1] = am;
+        for (int i = 2; i < 16; ++i) {
+            mont_mul(ctx, &win[i], &win[i - 1], &am);
+        }
+        int bit = bits - 1;
+        while (bit >= 3) {
+            uint32_t nib = ((uint32_t)bn_get_bit(exp, bit) << 3) |
+                           ((uint32_t)bn_get_bit(exp, bit - 1) << 2) |
+                           ((uint32_t)bn_get_bit(exp, bit - 2) << 1) |
+                           (uint32_t)bn_get_bit(exp, bit - 3);
+            mont_mul(ctx, &res, &res, &res);
+            mont_mul(ctx, &res, &res, &res);
+            mont_mul(ctx, &res, &res, &res);
+            mont_mul(ctx, &res, &res, &res);
+            if (nib != 0) {
+                mont_mul(ctx, &res, &res, &win[nib]);
+            }
+            bit -= 4;
+        }
+        while (bit >= 0) {
+            mont_mul(ctx, &res, &res, &res);
+            if (bn_get_bit(exp, bit)) {
+                mont_mul(ctx, &res, &res, &am);
+            }
+            --bit;
+        }
+    } else {
+        /* Left-to-right binary exponentiation for small exponents. */
+        for (int bit = bits - 1; bit >= 0; --bit) {
+            mont_mul(ctx, &res, &res, &res);
+            if (bn_get_bit(exp, bit)) {
+                mont_mul(ctx, &res, &res, &am);
+            }
         }
     }
 
-    mont_mul(&ctx, r, &res, &one);  /* back from Montgomery form */
+    mont_mul(ctx, r, &res, &one);   /* back from Montgomery form */
     return 1;
 }

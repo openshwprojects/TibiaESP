@@ -623,7 +623,7 @@ static void handle_get_status(HttpServer* srv, HttpClient* client)
 #endif
 
     StrBuf jb;
-    strbuf_init(&jb, json_body, sizeof(json_body));
+    strbuf_init(&jb, json_body + 256, sizeof(json_body) - 256);
     strbuf_printf(&jb,
                   "{"
                   "\"server\":\"TibiaESP\","
@@ -695,10 +695,13 @@ static void handle_get_status(HttpServer* srv, HttpClient* client)
                         "Content-Length: %u\r\n"
                         "Connection: close\r\n\r\n",
                         (unsigned)jb.len);
-    if (hlen > 0) {
-        net_send_all(client->sock, (const uint8_t*)header, hlen, CLIENT_SEND_TIMEOUT_MS);
+    if (hlen > 0 && hlen <= 256) {
+        char* full_resp = jb.buf - hlen;
+        memcpy(full_resp, header, (size_t)hlen);
+        net_send_all(client->sock, (const uint8_t*)full_resp, hlen + (int)jb.len, CLIENT_SEND_TIMEOUT_MS);
+    } else {
+        net_send_all(client->sock, (const uint8_t*)jb.buf, (int)jb.len, CLIENT_SEND_TIMEOUT_MS);
     }
-    net_send_all(client->sock, (const uint8_t*)jb.buf, (int)jb.len, CLIENT_SEND_TIMEOUT_MS);
 }
 
 static void handle_post_broadcast(HttpServer* srv, HttpClient* client, const char* body, int is_json_accept)
@@ -712,9 +715,8 @@ static void handle_post_broadcast(HttpServer* srv, HttpClient* client, const cha
 
     if (msg[0] != '\0') {
         printf("[HTTP] Broadcast message: '%s'\n", msg);
-        /* Red center warning (0x12) and white console event (0x14) */
-        broadcast_server_message(srv->world, 0x12, msg);
-        broadcast_server_message(srv->world, 0x14, msg);
+        /* Coalesce red center warning (0x12) + white console event (0x14) into one packet per player */
+        broadcast_server_message(srv->world, 0xFF, msg);
     }
 
     char resp[384];

@@ -21,14 +21,20 @@ static void wr32(uint8_t* p, uint32_t v)
 
 void xtea_encrypt(uint8_t* buf, int len, const uint32_t key[4])
 {
+    uint32_t k0[XTEA_ROUNDS];
+    uint32_t k1[XTEA_ROUNDS];
+    uint32_t sum = 0;
+    for (int i = 0; i < XTEA_ROUNDS; ++i) {
+        k0[i] = sum + key[sum & 3];
+        sum += XTEA_DELTA;
+        k1[i] = sum + key[(sum >> 11) & 3];
+    }
     for (int pos = 0; pos + 8 <= len; pos += 8) {
         uint32_t v0 = rd32(buf + pos);
         uint32_t v1 = rd32(buf + pos + 4);
-        uint32_t sum = 0;
         for (int i = 0; i < XTEA_ROUNDS; ++i) {
-            v0 += (((v1 << 4) ^ (v1 >> 5)) + v1) ^ (sum + key[sum & 3]);
-            sum += XTEA_DELTA;
-            v1 += (((v0 << 4) ^ (v0 >> 5)) + v0) ^ (sum + key[(sum >> 11) & 3]);
+            v0 += (((v1 << 4) ^ (v1 >> 5)) + v1) ^ k0[i];
+            v1 += (((v0 << 4) ^ (v0 >> 5)) + v0) ^ k1[i];
         }
         wr32(buf + pos, v0);
         wr32(buf + pos + 4, v1);
@@ -37,14 +43,20 @@ void xtea_encrypt(uint8_t* buf, int len, const uint32_t key[4])
 
 void xtea_decrypt(uint8_t* buf, int len, const uint32_t key[4])
 {
+    uint32_t k0[XTEA_ROUNDS];
+    uint32_t k1[XTEA_ROUNDS];
+    uint32_t sum = (uint32_t)(XTEA_DELTA * XTEA_ROUNDS);
+    for (int i = 0; i < XTEA_ROUNDS; ++i) {
+        k1[i] = sum + key[(sum >> 11) & 3];
+        sum -= XTEA_DELTA;
+        k0[i] = sum + key[sum & 3];
+    }
     for (int pos = 0; pos + 8 <= len; pos += 8) {
         uint32_t v0 = rd32(buf + pos);
         uint32_t v1 = rd32(buf + pos + 4);
-        uint32_t sum = (uint32_t)(XTEA_DELTA * XTEA_ROUNDS);
         for (int i = 0; i < XTEA_ROUNDS; ++i) {
-            v1 -= (((v0 << 4) ^ (v0 >> 5)) + v0) ^ (sum + key[(sum >> 11) & 3]);
-            sum -= XTEA_DELTA;
-            v0 -= (((v1 << 4) ^ (v1 >> 5)) + v1) ^ (sum + key[sum & 3]);
+            v1 -= (((v0 << 4) ^ (v0 >> 5)) + v0) ^ k1[i];
+            v0 -= (((v1 << 4) ^ (v1 >> 5)) + v1) ^ k0[i];
         }
         wr32(buf + pos, v0);
         wr32(buf + pos + 4, v1);

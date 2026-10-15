@@ -197,6 +197,50 @@ static int deserialize_item(FILE* f, InventoryStore* store, InventoryItem* out_i
     return 1;
 }
 
+struct MemWriter {
+    uint8_t* buf;
+    size_t   pos;
+    size_t   cap;
+};
+
+static inline int mw_write(MemWriter* mw, const void* src, size_t len)
+{
+    if (mw->pos + len > mw->cap) {
+        return 0;
+    }
+    memcpy(mw->buf + mw->pos, src, len);
+    mw->pos += len;
+    return 1;
+}
+
+static int serialize_item_mem(MemWriter* mw, const InventoryStore* store, const InventoryItem* item)
+{
+    if (!item || item->type == 0) {
+        uint16_t zero_type = 0;
+        return mw_write(mw, &zero_type, sizeof(uint16_t));
+    }
+
+    if (!mw_write(mw, &item->type, sizeof(uint16_t))) return 0;
+    if (!mw_write(mw, &item->subtype, sizeof(uint8_t))) return 0;
+    if (!mw_write(mw, &item->action_id, sizeof(uint16_t))) return 0;
+
+    uint8_t is_container = (item->container < INVENTORY_CONTAINER_COUNT &&
+                           store && store->containers[item->container].used) ? 1 : 0;
+    if (!mw_write(mw, &is_container, sizeof(uint8_t))) return 0;
+
+    if (is_container) {
+        const InventoryContainer* c = &store->containers[item->container];
+        uint8_t count = c->size;
+        if (!mw_write(mw, &count, sizeof(uint8_t))) return 0;
+        for (uint8_t i = 0; i < count; ++i) {
+            if (!serialize_item_mem(mw, store, &c->items[i])) {
+                return 0;
+            }
+        }
+    }
+    return 1;
+}
+
 int player_store_save(GameWorld* world, uint8_t player_index)
 {
     if (!world || player_index >= ACCOUNT_COUNT) {
@@ -211,17 +255,16 @@ int player_store_save(GameWorld* world, uint8_t player_index)
         return 0;
     }
 
-    char tmp_path[PATH_CAPACITY];
     char final_path[PATH_CAPACITY];
-    if (!make_character_path(tmp_path, sizeof(tmp_path), acc, "tmp") ||
-        !make_character_path(final_path, sizeof(final_path), acc, "dat")) {
+    if (!make_character_path(final_path, sizeof(final_path), acc, "dat")) {
         return 0;
     }
 
-    FILE* f = fopen(tmp_path, "wb");
-    if (!f) {
-        return 0;
-    }
+    static uint8_t s_save_buf[16384];
+    MemWriter mw;
+    mw.buf = s_save_buf;
+    mw.pos = 0;
+    mw.cap = sizeof(s_save_buf);
 
     /* 1. Header (64 bytes) */
     uint32_t version = PLAYER_STORE_VERSION;
@@ -230,45 +273,45 @@ int player_store_save(GameWorld* world, uint8_t player_index)
     memset(char_name, 0, sizeof(char_name));
     snprintf(char_name, sizeof(char_name), "%s", acc->character);
 
-    if (fwrite(PLAYER_STORE_MAGIC, 1, 8, f) != 8) goto fail;
-    if (fwrite(&version, 4, 1, f) != 1) goto fail;
-    if (fwrite(&acc_num, 4, 1, f) != 1) goto fail;
-    if (fwrite(char_name, 1, 32, f) != 32) goto fail;
+    if (!mw_write(&mw, PLAYER_STORE_MAGIC, 8)) return 0;
+    if (!mw_write(&mw, &version, 4)) return 0;
+    if (!mw_write(&mw, &acc_num, 4)) return 0;
+    if (!mw_write(&mw, char_name, 32)) return 0;
 
     /* 2. Position & Core Attributes */
-    if (fwrite(&ch->x, sizeof(uint16_t), 1, f) != 1) goto fail;
-    if (fwrite(&ch->y, sizeof(uint16_t), 1, f) != 1) goto fail;
-    if (fwrite(&ch->z, sizeof(uint8_t), 1, f) != 1) goto fail;
-    if (fwrite(&ch->dir, sizeof(uint8_t), 1, f) != 1) goto fail;
-    if (fwrite(&ch->health, sizeof(uint16_t), 1, f) != 1) goto fail;
-    if (fwrite(&ch->max_health, sizeof(uint16_t), 1, f) != 1) goto fail;
-    if (fwrite(&ch->mana, sizeof(uint16_t), 1, f) != 1) goto fail;
-    if (fwrite(&ch->max_mana, sizeof(uint16_t), 1, f) != 1) goto fail;
-    if (fwrite(&ch->experience, sizeof(uint32_t), 1, f) != 1) goto fail;
-    if (fwrite(&ch->level, sizeof(uint16_t), 1, f) != 1) goto fail;
-    if (fwrite(&ch->level_percent, sizeof(uint8_t), 1, f) != 1) goto fail;
-    if (fwrite(&ch->vocation, sizeof(uint8_t), 1, f) != 1) goto fail;
-    if (fwrite(&ch->looktype, sizeof(uint16_t), 1, f) != 1) goto fail;
-    if (fwrite(&ch->temple_x, sizeof(uint16_t), 1, f) != 1) goto fail;
-    if (fwrite(&ch->temple_y, sizeof(uint16_t), 1, f) != 1) goto fail;
-    if (fwrite(&ch->temple_z, sizeof(uint8_t), 1, f) != 1) goto fail;
-    if (fwrite(&ch->food_seconds, sizeof(uint16_t), 1, f) != 1) goto fail;
-    if (fwrite(&ch->food_regen_progress, sizeof(uint8_t), 1, f) != 1) goto fail;
-    if (fwrite(&ch->respawn_pending, sizeof(uint8_t), 1, f) != 1) goto fail;
+    if (!mw_write(&mw, &ch->x, sizeof(uint16_t))) return 0;
+    if (!mw_write(&mw, &ch->y, sizeof(uint16_t))) return 0;
+    if (!mw_write(&mw, &ch->z, sizeof(uint8_t))) return 0;
+    if (!mw_write(&mw, &ch->dir, sizeof(uint8_t))) return 0;
+    if (!mw_write(&mw, &ch->health, sizeof(uint16_t))) return 0;
+    if (!mw_write(&mw, &ch->max_health, sizeof(uint16_t))) return 0;
+    if (!mw_write(&mw, &ch->mana, sizeof(uint16_t))) return 0;
+    if (!mw_write(&mw, &ch->max_mana, sizeof(uint16_t))) return 0;
+    if (!mw_write(&mw, &ch->experience, sizeof(uint32_t))) return 0;
+    if (!mw_write(&mw, &ch->level, sizeof(uint16_t))) return 0;
+    if (!mw_write(&mw, &ch->level_percent, sizeof(uint8_t))) return 0;
+    if (!mw_write(&mw, &ch->vocation, sizeof(uint8_t))) return 0;
+    if (!mw_write(&mw, &ch->looktype, sizeof(uint16_t))) return 0;
+    if (!mw_write(&mw, &ch->temple_x, sizeof(uint16_t))) return 0;
+    if (!mw_write(&mw, &ch->temple_y, sizeof(uint16_t))) return 0;
+    if (!mw_write(&mw, &ch->temple_z, sizeof(uint8_t))) return 0;
+    if (!mw_write(&mw, &ch->food_seconds, sizeof(uint16_t))) return 0;
+    if (!mw_write(&mw, &ch->food_regen_progress, sizeof(uint8_t))) return 0;
+    if (!mw_write(&mw, &ch->respawn_pending, sizeof(uint8_t))) return 0;
 
     /* 3. Skills (7 skills) */
-    if (fwrite(ch->skills, sizeof(uint8_t), 7, f) != 7) goto fail;
-    if (fwrite(ch->skill_tries, sizeof(uint32_t), 7, f) != 7) goto fail;
-    if (fwrite(ch->skill_percents, sizeof(uint8_t), 7, f) != 7) goto fail;
+    if (!mw_write(&mw, ch->skills, 7 * sizeof(uint8_t))) return 0;
+    if (!mw_write(&mw, ch->skill_tries, 7 * sizeof(uint32_t))) return 0;
+    if (!mw_write(&mw, ch->skill_percents, 7 * sizeof(uint8_t))) return 0;
 
     /* 4. Quests (32 bytes) */
-    if (fwrite(ch->quests_completed, sizeof(uint8_t), 32, f) != 32) goto fail;
+    if (!mw_write(&mw, ch->quests_completed, 32 * sizeof(uint8_t))) return 0;
 
     /* 5. Inventory Slots 1..10 */
     for (int slot = INVENTORY_FIRST_SLOT; slot <= INVENTORY_LAST_SLOT; ++slot) {
         const InventoryItem* it = &ch->inventory.slots[slot];
-        if (!serialize_item(f, &world->inventory_store, it)) {
-            goto fail;
+        if (!serialize_item_mem(&mw, &world->inventory_store, it)) {
+            return 0;
         }
     }
 
@@ -279,53 +322,49 @@ int player_store_save(GameWorld* world, uint8_t player_index)
             world->inventory_store.containers[ch->depot_container_id].used) {
             has_depot = 1;
         }
-        if (fwrite(&has_depot, sizeof(uint8_t), 1, f) != 1) goto fail;
+        if (!mw_write(&mw, &has_depot, sizeof(uint8_t))) return 0;
         if (has_depot) {
             const InventoryContainer* dc = &world->inventory_store.containers[ch->depot_container_id];
             uint8_t dsize = dc->size;
-            if (fwrite(&dsize, sizeof(uint8_t), 1, f) != 1) goto fail;
+            if (!mw_write(&mw, &dsize, sizeof(uint8_t))) return 0;
             for (uint8_t i = 0; i < dsize; ++i) {
-                if (!serialize_item(f, &world->inventory_store, &dc->items[i])) {
-                    goto fail;
+                if (!serialize_item_mem(&mw, &world->inventory_store, &dc->items[i])) {
+                    return 0;
                 }
             }
         }
     }
 
     /* 7. PvP & Skull State & Blessings */
-    if (fwrite(&ch->skull, sizeof(uint8_t), 1, f) != 1) goto fail;
-    if (fwrite(&ch->skull_deadline_ms, sizeof(uint32_t), 1, f) != 1) goto fail;
-    if (fwrite(&ch->unjustified_kills, sizeof(uint8_t), 1, f) != 1) goto fail;
-    if (fwrite(&ch->blessings, sizeof(uint8_t), 1, f) != 1) goto fail;
+    if (!mw_write(&mw, &ch->skull, sizeof(uint8_t))) return 0;
+    if (!mw_write(&mw, &ch->skull_deadline_ms, sizeof(uint32_t))) return 0;
+    if (!mw_write(&mw, &ch->unjustified_kills, sizeof(uint8_t))) return 0;
+    if (!mw_write(&mw, &ch->blessings, sizeof(uint8_t))) return 0;
 
     /* 8. VIP List */
-    if (fwrite(&ch->vip_count, sizeof(uint8_t), 1, f) != 1) goto fail;
+    if (!mw_write(&mw, &ch->vip_count, sizeof(uint8_t))) return 0;
     for (uint8_t i = 0; i < ch->vip_count && i < MAX_VIP_ENTRIES; ++i) {
-        if (fwrite(&ch->vip_entries[i].creature_id, sizeof(uint32_t), 1, f) != 1) goto fail;
-        if (fwrite(ch->vip_entries[i].name, 1, 32, f) != 32) goto fail;
+        if (!mw_write(&mw, &ch->vip_entries[i].creature_id, sizeof(uint32_t))) return 0;
+        if (!mw_write(&mw, ch->vip_entries[i].name, 32)) return 0;
     }
 
     /* 9. Bank Balance (v3+) */
-    if (fwrite(&ch->bank_balance, sizeof(uint32_t), 1, f) != 1) goto fail;
+    if (!mw_write(&mw, &ch->bank_balance, sizeof(uint32_t))) return 0;
 
     /* 10. Extended Quests, Spells Known, and Guild State (v4+) */
-    if (fwrite(ch->quests_completed + 32, sizeof(uint8_t), 32, f) != 32) goto fail;
-    if (fwrite(ch->spells_known, sizeof(uint8_t), 16, f) != 16) goto fail;
-    if (fwrite(ch->guild_name, 1, 32, f) != 32) goto fail;
-    if (fwrite(ch->guild_rank, 1, 32, f) != 32) goto fail;
-    if (fwrite(ch->guild_nick, 1, 32, f) != 32) goto fail;
+    if (!mw_write(&mw, ch->quests_completed + 32, 32 * sizeof(uint8_t))) return 0;
+    if (!mw_write(&mw, ch->spells_known, 16 * sizeof(uint8_t))) return 0;
+    if (!mw_write(&mw, ch->guild_name, 32)) return 0;
+    if (!mw_write(&mw, ch->guild_rank, 32)) return 0;
+    if (!mw_write(&mw, ch->guild_nick, 32)) return 0;
 
-    fclose(f);
-    remove(final_path);
-    if (rename(tmp_path, final_path) != 0) {
+    FILE* f = fopen(final_path, "wb");
+    if (!f) {
         return 0;
     }
-    return 1;
-
-fail:
+    int ok = (fwrite(mw.buf, 1, mw.pos, f) == mw.pos);
     fclose(f);
-    remove(tmp_path);
-    return 0;
+    return ok;
 }
 
 int player_store_load(GameWorld* world, uint8_t player_index)

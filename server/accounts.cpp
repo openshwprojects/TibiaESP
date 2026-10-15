@@ -62,19 +62,27 @@ static void save_accounts_file(void)
     if (!g_accounts_path[0]) {
         return;
     }
-    FILE* f = fopen(g_accounts_path, "wb");
-    if (!f) {
-        return;
-    }
+    char buf[4096];
+    size_t pos = 0;
     for (int i = DEFAULT_ACCOUNT_COUNT; i < ACCOUNT_COUNT; ++i) {
         if (!g_account_active[i]) {
             continue;
         }
-        fprintf(f, "%d|%u|%s|%s\n",
-                i,
-                (unsigned)g_accounts[i].number,
-                g_passwords[i],
-                g_char_names[i]);
+        int n = snprintf(buf + pos, sizeof(buf) - pos, "%d|%u|%s|%s\n",
+                         i,
+                         (unsigned)g_accounts[i].number,
+                         g_passwords[i],
+                         g_char_names[i]);
+        if (n > 0 && pos + (size_t)n < sizeof(buf)) {
+            pos += (size_t)n;
+        }
+    }
+    FILE* f = fopen(g_accounts_path, "wb");
+    if (!f) {
+        return;
+    }
+    if (pos > 0) {
+        fwrite(buf, 1, pos, f);
     }
     fclose(f);
 }

@@ -838,11 +838,10 @@ static int compose_tile(const GameWorld* world, int x, int y, int z,
     return count;
 }
 
-static void add_tile(NetMsgWriter* w, GameSession* viewer, int x, int y, int z,
-                     const WorldMapTile* tile)
+static void write_composed_tile(NetMsgWriter* w, GameSession* viewer,
+                                const WorldMapTile* tile,
+                                const TileThing* things, int count)
 {
-    TileThing things[WORLD_MAP_TILE_ITEMS];
-    int count = compose_tile(viewer->world, x, y, z, tile, things);
     for (int i = 0; i < count; ++i) {
         const TileThing* thing = &things[i];
         if (thing->kind == TILE_THING_WORLD) {
@@ -859,6 +858,14 @@ static void add_tile(NetMsgWriter* w, GameSession* viewer, int x, int y, int z,
             inventory_write_item(w, &viewer->world->floor_items[thing->index].item);
         }
     }
+}
+
+static void add_tile(NetMsgWriter* w, GameSession* viewer, int x, int y, int z,
+                     const WorldMapTile* tile)
+{
+    TileThing things[WORLD_MAP_TILE_ITEMS];
+    int count = compose_tile(viewer->world, x, y, z, tile, things);
+    write_composed_tile(w, viewer, tile, things, count);
 }
 
 static void add_tile_refresh(NetMsgWriter* w, GameSession* s,
@@ -885,16 +892,33 @@ static int position_visible(const GameSession* viewer, int x, int y, int z)
 static void broadcast_tile_refresh(GameWorld* world, int x, int y, int z,
                                    const GameSession* exclude)
 {
+    WorldMapTile tile;
+    TileThing things[WORLD_MAP_TILE_ITEMS];
+    int count = 0;
+    int cached = 0;
     for (int i = 0; i < world->session_count; ++i) {
         GameSession* viewer = &world->sessions[i];
         if (!viewer->active || !position_visible(viewer, x, y, z) ||
             viewer == exclude) {
             continue;
         }
+        if (!cached) {
+            if (!get_tile(world, x, y, z, &tile)) {
+                return;
+            }
+            count = compose_tile(world, x, y, z, &tile, things);
+            cached = 1;
+        }
         NetMsgWriter w;
         out_begin(&w);
-        add_tile_refresh(&w, viewer, x, y, z);
-        out_send(viewer, &w);
+        nmw_u8(&w, SERVER_TILE_REFRESH);
+        add_position(&w, x, y, z);
+        write_composed_tile(&w, viewer, &tile, things, count);
+        nmw_u8(&w, 0);
+        nmw_u8(&w, 0xFF);
+        if (!out_send(viewer, &w)) {
+            cached = 0;
+        }
     }
 }
 
@@ -2479,6 +2503,11 @@ static void broadcast_spatial_speech(GameSession* s, uint8_t type,
                                      const char* text, uint32_t statement_id,
                                      const GameSession* exclude)
 {
+    uint8_t raw_pkt[512];
+    NetMsgWriter rw;
+    nmw_init(&rw, raw_pkt, sizeof(raw_pkt));
+    add_spatial_speech(&rw, s, statement_id, type, text);
+
     for (int pass = 0; pass < 2; ++pass) {
         for (int i = 0; i < s->world->session_count; ++i) {
             GameSession* viewer = &s->world->sessions[i];
@@ -2494,13 +2523,16 @@ static void broadcast_spatial_speech(GameSession* s, uint8_t type,
             if (!in_range) {
                 continue;
             }
-            const char* heard = text;
-            if (type == TALKTYPE_WHISPER && (dx > 1 || dy > 1)) {
-                heard = "pspsps";
-            }
             NetMsgWriter w;
             out_begin(&w);
-            add_spatial_speech(&w, s, statement_id, type, heard);
+            if (type == TALKTYPE_WHISPER && (dx > 1 || dy > 1)) {
+                add_spatial_speech(&w, s, statement_id, type, "pspsps");
+            } else if (!rw.error) {
+                memcpy(w.buf, raw_pkt, (size_t)rw.len);
+                w.len = rw.len;
+            } else {
+                add_spatial_speech(&w, s, statement_id, type, text);
+            }
             out_send(viewer, &w);
         }
     }
@@ -13604,6 +13636,7 @@ static void monster_act(GameWorld* world, Monster* monster,
 
     /* Fleeing creatures do not perform offensive attacks */
     if (fleeing || !victim) {
+        monster->next_attack_ms = now + MONSTER_STEP_MS;
         return;
     }
 
@@ -14093,7 +14126,11 @@ void game_world_tick(GameWorld* world, uint32_t now)
         world->next_raid_ms = now + (30 * 60 * 1000);
         trigger_world_raid(world, "random", now);
     }
-    release_stale_npc_focus(world, now);
+    static uint32_t s_last_npc_focus_ms = 0;
+    if ((int32_t)(now - s_last_npc_focus_ms) >= 500) {
+        s_last_npc_focus_ms = now;
+        release_stale_npc_focus(world, now);
+    }
     process_item_decay(world, now);
     int item_change_cleared = 0;
     for (int i = 0; i < (int)world->item_change_limit; ++i) {
@@ -14291,13 +14328,13 @@ void game_world_tick(GameWorld* world, uint32_t now)
                 monster->target_slot = acquire_monster_target(world, monster);
             }
         }
-        GameSession* target = (monster->target_slot < world->session_count)
-            ? &world->sessions[monster->target_slot] : 0;
-        int fleeing = monster_is_fleeing(monster);
-        if (target) {
-            move_monster_for_target(world, i, target, now, fleeing);
+        if (monster->target_slot >= world->session_count) {
+            continue;
         }
-        if (monster->active && (fleeing || target != 0)) {
+        GameSession* target = &world->sessions[monster->target_slot];
+        int fleeing = monster_is_fleeing(monster);
+        move_monster_for_target(world, i, target, now, fleeing);
+        if (monster->active) {
             monster_act(world, monster, target, now, fleeing);
         }
     }
@@ -14486,10 +14523,32 @@ void broadcast_server_message(GameWorld* world, uint8_t type, const char* text)
     if (!world || !world->sessions || !text) {
         return;
     }
+    uint8_t raw_pkt[512];
+    NetMsgWriter rw;
+    nmw_init(&rw, raw_pkt, sizeof(raw_pkt));
+    if (type == 0xFF) {
+        nmw_u8(&rw, SERVER_TEXT_MESSAGE);
+        nmw_u8(&rw, 0x12);
+        nmw_string(&rw, text);
+        nmw_u8(&rw, SERVER_TEXT_MESSAGE);
+        nmw_u8(&rw, 0x14);
+        nmw_string(&rw, text);
+    } else {
+        nmw_u8(&rw, SERVER_TEXT_MESSAGE);
+        nmw_u8(&rw, type);
+        nmw_string(&rw, text);
+    }
+    if (rw.error) {
+        return;
+    }
     for (int i = 0; i < world->session_count; ++i) {
         GameSession* s = &world->sessions[i];
         if (s->active && s->logged_in && !s->dead) {
-            send_text(s, type, text);
+            NetMsgWriter w;
+            out_begin(&w);
+            memcpy(w.buf, raw_pkt, (size_t)rw.len);
+            w.len = rw.len;
+            out_send(s, &w);
         }
     }
 }
