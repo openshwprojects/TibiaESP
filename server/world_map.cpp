@@ -21,8 +21,9 @@
 #if defined(ESP_PLATFORM)
 #define SECTOR_CACHE_COUNT      64
 #else
-#define SECTOR_CACHE_COUNT      128
+#define SECTOR_CACHE_COUNT      512
 #endif
+#define SECTOR_HASH_SIZE        2048
 #define OBJECT_ACTION_CACHE_COUNT 256
 #define OBJECT_NAME_CACHE_COUNT   128
 #define OBJECT_NAME_CACHE_CAPACITY 32
@@ -106,6 +107,7 @@ static int g_enabled;
 static char g_sector_path[WORLD_PATH_CAPACITY];
 static char g_snapshot_path[WORLD_PATH_CAPACITY];
 static int g_snapshot_enabled;
+static int g_snapshot_full;
 static char g_objects_path[WORLD_PATH_CAPACITY];
 static char g_moveuse_path[WORLD_PATH_CAPACITY];
 
@@ -151,6 +153,10 @@ struct WorldMapData {
     uint8_t type_source_liquids[WORLD_ITEM_TYPE_COUNT];
     long type_offsets[WORLD_ITEM_TYPE_COUNT];
     SectorCache caches[SECTOR_CACHE_COUNT];
+    SectorCache empty_sector;
+    int16_t sector_hash[SECTOR_HASH_SIZE];
+    uint64_t sector_missing_bits[1024];
+    uint64_t sector_no_delta_bits[1024];
     PakSectorEntry pak_entries[PAK_MAX_ENTRIES];
     uint32_t pak_entry_count;
     MoveUsePortal portals[MAX_MOVEUSE_PORTALS];
@@ -673,6 +679,10 @@ int world_map_init(const char* root, int start_x, int start_y, int start_z)
     g_enabled = 0;
     g_metadata_loaded = 0;
     memset(g_caches, 0, sizeof(g_caches));
+    memset(&g_map_data->empty_sector, 0, sizeof(g_map_data->empty_sector));
+    memset(g_map_data->sector_hash, 0xFF, sizeof(g_map_data->sector_hash));
+    memset(g_map_data->sector_missing_bits, 0, sizeof(g_map_data->sector_missing_bits));
+    memset(g_map_data->sector_no_delta_bits, 0, sizeof(g_map_data->sector_no_delta_bits));
     g_cache_age = 0;
     g_last_sector = 0;
     memset(g_object_action_cache, 0, sizeof(g_object_action_cache));
@@ -680,6 +690,7 @@ int world_map_init(const char* root, int start_x, int start_y, int start_z)
     memset(g_object_name_cache, 0, sizeof(g_object_name_cache));
     g_enabled = 0;
     g_snapshot_enabled = 0;
+    g_snapshot_full = 0;
     g_pak_entry_count = 0;
     memset(g_pak_path, 0, sizeof(g_pak_path));
     if (!root || !root[0] ||
@@ -701,6 +712,15 @@ int world_map_init(const char* root, int start_x, int start_y, int start_z)
             if (f_snap) {
                 fclose(f_snap);
                 g_snapshot_enabled = 1;
+                int n_main = snprintf(probe_snap, sizeof(probe_snap), "%s/1011-1007-07.sec",
+                                      g_snapshot_path);
+                if (n_main > 0 && n_main < (int)sizeof(probe_snap)) {
+                    FILE* f_main = fopen(probe_snap, "rb");
+                    if (f_main) {
+                        fclose(f_main);
+                        g_snapshot_full = 1;
+                    }
+                }
             }
         }
     }
@@ -1049,6 +1069,28 @@ static int load_pak_sector_content(const PakSectorEntry* entry, char* out_buf, s
     return 1;
 }
 
+static inline uint32_t sector_hash_bucket(int sx, int sy, int sz)
+{
+    uint32_t h = ((uint32_t)sx * 73856093u) ^
+                 ((uint32_t)sy * 19349663u) ^
+                 ((uint32_t)sz * 83492791u);
+    return h & (SECTOR_HASH_SIZE - 1);
+}
+
+static inline int sector_bitmap_index(int sx, int sy, int sz,
+                                      uint32_t* word_idx, uint64_t* bit_mask)
+{
+    int rx = sx - 992;
+    int ry = sy - 976;
+    if (rx < 0 || rx >= 64 || ry < 0 || ry >= 64 || sz < 0 || sz >= 16) {
+        return 0;
+    }
+    uint32_t bit = (uint32_t)((sz << 12) | (rx << 6) | ry);
+    *word_idx = bit >> 6;
+    *bit_mask = 1ULL << (bit & 63u);
+    return 1;
+}
+
 static void parse_sector_buffer(SectorCache* cache, const char* buffer, size_t len)
 {
     const char* p = buffer;
@@ -1058,41 +1100,80 @@ static void parse_sector_buffer(SectorCache* cache, const char* buffer, size_t l
         while (p < end && *p != '\n' && *p != '\r') {
             ++p;
         }
-        size_t line_len = (size_t)(p - line_start);
+        const char* line_end = p;
         if (p < end && *p == '\r') ++p;
         if (p < end && *p == '\n') ++p;
 
-        if (line_len >= sizeof(g_sector_line)) {
-            line_len = sizeof(g_sector_line) - 1;
+        const char* lp = line_start;
+        while (lp < line_end && (*lp == ' ' || *lp == '\t')) ++lp;
+        if (lp >= line_end || *lp < '0' || *lp > '9') {
+            continue;
         }
-        memcpy(g_sector_line, line_start, line_len);
-        g_sector_line[line_len] = '\0';
-
-        int local_x, local_y;
-        if (sscanf(g_sector_line, "%d-%d:", &local_x, &local_y) != 2 ||
+        int local_x = 0;
+        while (lp < line_end && *lp >= '0' && *lp <= '9') {
+            local_x = local_x * 10 + (*lp - '0');
+            ++lp;
+        }
+        if (lp >= line_end || *lp != '-') {
+            continue;
+        }
+        ++lp;
+        if (lp >= line_end || *lp < '0' || *lp > '9') {
+            continue;
+        }
+        int local_y = 0;
+        while (lp < line_end && *lp >= '0' && *lp <= '9') {
+            local_y = local_y * 10 + (*lp - '0');
+            ++lp;
+        }
+        if (lp >= line_end || *lp != ':' ||
             local_x < 0 || local_x >= SECTOR_SIZE ||
             local_y < 0 || local_y >= SECTOR_SIZE) {
             continue;
         }
-        char* content = strstr(g_sector_line, "Content={");
+        ++lp;
+
+        const char* content = 0;
+        while (lp + 9 <= line_end) {
+            if (lp[0] == 'C' && memcmp(lp, "Content={", 9) == 0) {
+                content = lp + 9;
+                break;
+            }
+            ++lp;
+        }
         if (!content) {
             continue;
         }
         SectorTileIndex* tile = &cache->tiles[local_x * SECTOR_SIZE + local_y];
         tile->first = cache->item_count;
-        parse_content(cache, tile, content + 9);
+        parse_content(cache, tile, content);
     }
 }
 
 static void apply_sector_delta(SectorCache* cache, int sector_x, int sector_y, int sector_z)
 {
+    if (!g_snapshot_path[0]) {
+        return;
+    }
+    uint32_t d_word = 0;
+    uint64_t d_bit = 0;
+    int in_bmap = sector_bitmap_index(sector_x, sector_y, sector_z, &d_word, &d_bit);
+    if (in_bmap && (g_map_data->sector_no_delta_bits[d_word] & d_bit)) {
+        return;
+    }
+
     char delta_file[WORLD_PATH_CAPACITY];
     int n = snprintf(delta_file, sizeof(delta_file), "%s/%04d-%04d-%02d.delta",
                      g_snapshot_path, sector_x, sector_y, sector_z);
     if (n <= 0 || n >= (int)sizeof(delta_file)) return;
 
     FILE* df = fopen(delta_file, "rb");
-    if (!df) return;
+    if (!df) {
+        if (in_bmap) {
+            g_map_data->sector_no_delta_bits[d_word] |= d_bit;
+        }
+        return;
+    }
 
     char magic[4];
     uint8_t version = 0;
@@ -1162,6 +1243,12 @@ static int save_sector_delta_internal(SectorCache* cache)
     FILE* df = fopen(delta_file, "wb");
     if (!df) return 0;
 
+    uint32_t d_word = 0;
+    uint64_t d_bit = 0;
+    if (sector_bitmap_index(cache->sector_x, cache->sector_y, cache->sector_z, &d_word, &d_bit)) {
+        g_map_data->sector_no_delta_bits[d_word] &= ~d_bit;
+    }
+
     uint8_t hdr[7];
     memcpy(hdr, DELTA_MAGIC, 4);
     hdr[4] = 1; /* version */
@@ -1208,10 +1295,11 @@ static int save_sector_delta_internal(SectorCache* cache)
     return 1;
 }
 
-static void load_sector(SectorCache* cache, int sector_x, int sector_y,
-                        int sector_z)
+static void load_sector_from(SectorCache* cache, int sector_x, int sector_y,
+                             int sector_z, const PakSectorEntry* pak_entry,
+                             FILE* file)
 {
-    cache->valid = 1;              /* cache missing sectors too */
+    cache->valid = 1;
     cache->exists = 0;
     cache->sector_x = sector_x;
     cache->sector_y = sector_y;
@@ -1223,54 +1311,31 @@ static void load_sector(SectorCache* cache, int sector_x, int sector_y,
     memset(cache->tiles, 0, sizeof(cache->tiles));
 
     int loaded_base = 0;
-    const PakSectorEntry* pak_entry = find_pak_entry(sector_x, sector_y, sector_z);
     if (pak_entry) {
         size_t uncomp_len = 0;
-        if (load_pak_sector_content(pak_entry, g_uncomp_buf, sizeof(g_uncomp_buf), &uncomp_len)) {
+        if (load_pak_sector_content(pak_entry, g_uncomp_buf, sizeof(g_uncomp_buf) - 1, &uncomp_len)) {
+            g_uncomp_buf[uncomp_len] = '\0';
             parse_sector_buffer(cache, g_uncomp_buf, uncomp_len);
             cache->exists = 1;
             loaded_base = 1;
         }
     }
 
-    if (!loaded_base) {
-        char filename[WORLD_PATH_CAPACITY];
-        FILE* file = 0;
-        if (g_snapshot_enabled) {
-            int n = snprintf(filename, sizeof(filename), "%s/%04d-%04d-%02d.sec",
-                             g_snapshot_path, sector_x, sector_y, sector_z);
-            if (n > 0 && n < (int)sizeof(filename)) {
-                file = fopen(filename, "rb");
-            }
-        }
-        if (!file) {
-            int n = snprintf(filename, sizeof(filename), "%s/%04d-%04d-%02d.sec",
-                             g_sector_path, sector_x, sector_y, sector_z);
-            if (n > 0 && n < (int)sizeof(filename)) {
-                file = fopen(filename, "rb");
-            }
-        }
-        if (file) {
+    if (!loaded_base && file) {
+        size_t nread = fread(g_uncomp_buf, 1, sizeof(g_uncomp_buf) - 1, file);
+        if (feof(file)) {
+            g_uncomp_buf[nread] = '\0';
+            parse_sector_buffer(cache, g_uncomp_buf, nread);
+        } else {
+            fseek(file, 0, SEEK_SET);
             while (fgets(g_sector_line, sizeof(g_sector_line), file)) {
-                int local_x;
-                int local_y;
-                if (sscanf(g_sector_line, "%d-%d:", &local_x, &local_y) != 2 ||
-                    local_x < 0 || local_x >= SECTOR_SIZE ||
-                    local_y < 0 || local_y >= SECTOR_SIZE) {
-                    continue;
-                }
-                char* content = strstr(g_sector_line, "Content={");
-                if (!content) {
-                    continue;
-                }
-                SectorTileIndex* tile =
-                    &cache->tiles[local_x * SECTOR_SIZE + local_y];
-                tile->first = cache->item_count;
-                parse_content(cache, tile, content + 9);
+                parse_sector_buffer(cache, g_sector_line, strlen(g_sector_line));
             }
-            fclose(file);
-            cache->exists = 1;
         }
+        fclose(file);
+        cache->exists = 1;
+    } else if (file) {
+        fclose(file);
     }
 
     if (cache->exists) {
@@ -1288,12 +1353,39 @@ static SectorCache* get_sector(int sector_x, int sector_y, int sector_z)
         g_last_sector->sector_z == sector_z) {
         return g_last_sector;
     }
+    uint32_t m_word = 0;
+    uint64_t m_bit = 0;
+    int in_bmap = sector_bitmap_index(sector_x, sector_y, sector_z, &m_word, &m_bit);
+    if (in_bmap && (g_map_data->sector_missing_bits[m_word] & m_bit)) {
+        SectorCache* empty = &g_map_data->empty_sector;
+        empty->valid = 1;
+        empty->exists = 0;
+        empty->sector_x = sector_x;
+        empty->sector_y = sector_y;
+        empty->sector_z = sector_z;
+        g_last_sector = empty;
+        return empty;
+    }
+
+    uint32_t h = sector_hash_bucket(sector_x, sector_y, sector_z);
+    int16_t h_idx = g_map_data->sector_hash[h];
+    if (h_idx >= 0 && h_idx < SECTOR_CACHE_COUNT) {
+        SectorCache* c = &g_caches[h_idx];
+        if (c->valid && c->sector_x == sector_x &&
+            c->sector_y == sector_y && c->sector_z == sector_z) {
+            c->age = ++g_cache_age;
+            g_last_sector = c;
+            return c;
+        }
+    }
+
     SectorCache* oldest = &g_caches[0];
     for (int i = 0; i < SECTOR_CACHE_COUNT; ++i) {
         SectorCache* cache = &g_caches[i];
         if (cache->valid && cache->sector_x == sector_x &&
             cache->sector_y == sector_y && cache->sector_z == sector_z) {
             cache->age = ++g_cache_age;
+            g_map_data->sector_hash[h] = (int16_t)i;
             g_last_sector = cache;
             return cache;
         }
@@ -1301,10 +1393,43 @@ static SectorCache* get_sector(int sector_x, int sector_y, int sector_z)
             oldest = cache;
         }
     }
+
+    const PakSectorEntry* pak_entry = find_pak_entry(sector_x, sector_y, sector_z);
+    FILE* sec_file = 0;
+    if (!pak_entry) {
+        char filename[WORLD_PATH_CAPACITY];
+        if (g_snapshot_enabled) {
+            int n = snprintf(filename, sizeof(filename), "%s/%04d-%04d-%02d.sec",
+                             g_snapshot_path, sector_x, sector_y, sector_z);
+            if (n > 0 && n < (int)sizeof(filename)) {
+                sec_file = fopen(filename, "rb");
+            }
+        }
+        if (!sec_file && !g_snapshot_full) {
+            int n = snprintf(filename, sizeof(filename), "%s/%04d-%04d-%02d.sec",
+                             g_sector_path, sector_x, sector_y, sector_z);
+            if (n > 0 && n < (int)sizeof(filename)) {
+                sec_file = fopen(filename, "rb");
+            }
+        }
+        if (!sec_file && in_bmap) {
+            g_map_data->sector_missing_bits[m_word] |= m_bit;
+            SectorCache* empty = &g_map_data->empty_sector;
+            empty->valid = 1;
+            empty->exists = 0;
+            empty->sector_x = sector_x;
+            empty->sector_y = sector_y;
+            empty->sector_z = sector_z;
+            g_last_sector = empty;
+            return empty;
+        }
+    }
+
     if (oldest->valid && oldest->dirty) {
         save_sector_delta_internal(oldest);
     }
-    load_sector(oldest, sector_x, sector_y, sector_z);
+    load_sector_from(oldest, sector_x, sector_y, sector_z, pak_entry, sec_file);
+    g_map_data->sector_hash[h] = (int16_t)(oldest - g_caches);
     g_last_sector = oldest;
     return oldest;
 }

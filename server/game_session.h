@@ -390,9 +390,14 @@ struct GameWorld {
     uint64_t floor_hash_mask;
     uint8_t fast_floor_active;
     uint8_t fast_floor_z;
+    uint8_t fast_floor_p_count;
+    uint16_t fast_floor_m_count;
+    uint8_t fast_floor_players[MAX_GAME_SESSIONS];
+    uint8_t fast_floor_monsters[MAX_MONSTERS];
     uint64_t fast_floor_p_hash;
     uint64_t fast_floor_m_hash;
     Monster monsters[MAX_MONSTERS];
+    uint16_t monster_limit;
     MonsterHomeRuntime monster_homes[MAX_ACTIVE_MONSTER_HOMES];
     uint16_t monster_home_count;
     uint32_t next_monster_home_tick_ms;

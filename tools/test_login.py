@@ -26,13 +26,18 @@ DELTA = 0x9E3779B9
 
 def xtea_decrypt(buf, key):
     out = bytearray()
-    for i in range(0, len(buf) - len(buf) % 8, 8):
-        v0, v1 = struct.unpack_from("<II", buf, i)
-        s = (DELTA * 32) & MASK
-        for _ in range(32):
-            v1 = (v1 - (((((v0 << 4) & MASK) ^ (v0 >> 5)) + v0) ^ ((s + key[(s >> 11) & 3]) & MASK))) & MASK
-            s = (s - DELTA) & MASK
-            v0 = (v0 - (((((v1 << 4) & MASK) ^ (v1 >> 5)) + v1) ^ ((s + key[s & 3]) & MASK))) & MASK
+    r_keys = []
+    s = (DELTA * 32) & MASK
+    for _ in range(32):
+        k_hi = (s + key[(s >> 11) & 3]) & MASK
+        s = (s - DELTA) & MASK
+        k_lo = (s + key[s & 3]) & MASK
+        r_keys.append((k_hi, k_lo))
+    n_bytes = len(buf) - (len(buf) & 7)
+    for v0, v1 in struct.iter_unpack("<II", memoryview(buf)[:n_bytes]):
+        for k_hi, k_lo in r_keys:
+            v1 = (v1 - (((((v0 << 4) & MASK) ^ (v0 >> 5)) + v0) ^ k_hi)) & MASK
+            v0 = (v0 - (((((v1 << 4) & MASK) ^ (v1 >> 5)) + v1) ^ k_lo)) & MASK
         out += struct.pack("<II", v0, v1)
     return bytes(out)
 

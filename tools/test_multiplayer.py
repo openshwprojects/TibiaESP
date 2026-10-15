@@ -261,15 +261,17 @@ class ProtocolClient(object):
         self.creature_removals.append((creature_id, tile_pos))
 
     def replace_tile(self, tile_pos, things):
-        previous = self.tile_things.get(tile_pos, [])
-        old_creatures = set(
-            thing[1] for thing in previous if thing[0] == "creature"
-        )
-        new_creatures = set(
-            thing[1] for thing in things if thing[0] == "creature"
-        )
-        for creature_id in old_creatures - new_creatures:
-            self.note_creature_removal(creature_id, tile_pos)
+        previous = self.tile_things.get(tile_pos)
+        if previous:
+            old_creatures = set(
+                thing[1] for thing in previous if thing[0] == "creature"
+            )
+            if old_creatures:
+                new_creatures = set(
+                    thing[1] for thing in things if thing[0] == "creature"
+                )
+                for creature_id in old_creatures - new_creatures:
+                    self.note_creature_removal(creature_id, tile_pos)
         self.tile_things[tile_pos] = things
 
     def parse_tile_description(self, body, pos, tile_pos):

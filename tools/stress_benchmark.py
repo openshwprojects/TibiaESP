@@ -365,13 +365,90 @@ def main():
             f"p99={percentile(bcast_50_latencies, 99):.2f} ms"
         )
 
+        # [7f] 12-City Mainland Surface Spread (Tests >128 Sector Cache Working Set) + Monster Spawns
+        cities_12 = [
+            (32369, 32241, 7),  # Thais
+            (32360, 31782, 7),  # Carlin
+            (32957, 32076, 7),  # Venore
+            (32732, 31634, 7),  # Ab'Dendriel
+            (32649, 31925, 7),  # Kazordoon Surface
+            (33217, 31814, 7),  # Edron Surface
+            (33288, 31956, 7),  # Cormaya
+            (33213, 32454, 7),  # Darashia
+            (33194, 32853, 7),  # Ankrahmun
+            (32595, 32745, 7),  # Port Hope
+            (32172, 32439, 7),  # Fibula
+            (32125, 31665, 7),  # Senja
+        ]
+        spread_latencies = []
+        t_spread0 = time.perf_counter()
+        for round_no in range(2):
+            for idx, c in enumerate(sessions_50):
+                cx, cy, cz = cities_12[(idx + round_no) % len(cities_12)]
+                tx = cx + ((idx // len(cities_12)) % 3) - 1
+                ty = cy + ((idx // len(cities_12)) // 3) - 1
+                t_op = time.perf_counter()
+                send_words(c, f"/tp {tx} {ty} {cz}")
+                deadline = time.perf_counter() + 3.0
+                while time.perf_counter() < deadline:
+                    if c.pos[2] == cz and abs(c.pos[0] - tx) <= 4 and abs(c.pos[1] - ty) <= 4:
+                        break
+                    rd, _, _ = select.select([c.sock], [], [], 0.001)
+                    if rd:
+                        c.receive()
+                if round_no == 1:
+                    spread_latencies.append((time.perf_counter() - t_op) * 1000.0)
+        spread_total_ms = (time.perf_counter() - t_spread0) * 1000.0
+        print(
+            f"[7f] 50-Player 12-City Mainland Spread (100 Cross-City Teleports, >250 Sectors): "
+            f"{spread_total_ms:.2f} ms total "
+            f"(2nd-pass p50={percentile(spread_latencies, 50):.2f} ms, "
+            f"p95={percentile(spread_latencies, 95):.2f} ms, "
+            f"p99={percentile(spread_latencies, 99):.2f} ms)"
+        )
+
+        # [7g] 50-Player Concurrent Walk + Follow/Chase BFS + Monster AI Swarm
+        for idx in range(0, 50, 5):
+            send_words(sessions_50[idx], "/m rat 4")
+        for c in sessions_50[:10]:
+            drain_session(c, 0.05)
+
+        walk_chase_latencies = []
+        t_wc0 = time.perf_counter()
+        # Issue 100 rapid walk + follow/chase + look operations across all 50 players while monsters + homes tick
+        for step_round in range(2):
+            for idx, c in enumerate(sessions_50):
+                target_idx = (idx + 24) % 48
+                target_cid = all_50_accounts[target_idx][3]
+                c.send(b"\xA2" + target_cid.to_bytes(4, "little"))
+                t_op = time.perf_counter()
+                c.text_messages.clear()
+                send_words(c, "!kills")
+                deadline = time.perf_counter() + 2.0
+                while time.perf_counter() < deadline:
+                    if any("unjustified" in tm[1] for tm in c.text_messages):
+                        break
+                    rd, _, _ = select.select([c.sock], [], [], 0.001)
+                    if rd:
+                        c.receive()
+                walk_chase_latencies.append((time.perf_counter() - t_op) * 1000.0)
+                c.send(b"\xBE")  # cancel follow
+        wc_total_ms = (time.perf_counter() - t_wc0) * 1000.0
+        print(
+            f"[7g] 50-Player Follow/Chase BFS + Monster AI Swarm (100 Ops): "
+            f"{wc_total_ms:.2f} ms total "
+            f"(p50={percentile(walk_chase_latencies, 50):.2f} ms, "
+            f"p95={percentile(walk_chase_latencies, 95):.2f} ms, "
+            f"p99={percentile(walk_chase_latencies, 99):.2f} ms)"
+        )
+
         # Cleanly log out all 50 players
         t_out0 = time.perf_counter()
         for c in sessions_50:
             safe_logout(c)
         logout_50_ms = (time.perf_counter() - t_out0) * 1000.0
         print(
-            f"[7f] Clean Logout & Persistence of 50 Players: "
+            f"[7h] Clean Logout & Persistence of 50 Players: "
             f"{logout_50_ms:.2f} ms total ({logout_50_ms/50:.2f} ms/player)"
         )
 

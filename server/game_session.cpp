@@ -361,6 +361,42 @@ static int tile_is_walkable(const GameWorld* world, int x, int y, int z)
     return 1;
 }
 
+static int tile_walkable_for_creature(const GameWorld* world, int x, int y, int z)
+{
+    WorldMapTile tile;
+    if (!get_tile(world, x, y, z, &tile)) {
+        return 0;
+    }
+    int before_count = 0;
+    for (int i = 0; i < tile.count; ++i) {
+        uint8_t flags = tile.items[i].flags;
+        if (flags & WORLD_MAP_ITEM_BLOCKS) {
+            return 0;
+        }
+        if (flags & WORLD_MAP_ITEM_BEFORE_CREATURE) {
+            ++before_count;
+        }
+    }
+    if (before_count >= WORLD_MAP_TILE_ITEMS) {
+        return 0;
+    }
+    if (world && world->floor_count > 0 && z >= 0 && z < 16 &&
+        (world->floor_z_mask & (1u << z)) &&
+        (world->floor_hash_mask & spatial_tile_bit(x, y))) {
+        for (int i = 0; i < world->floor_count; ++i) {
+            const FloorItem* fi = &world->floor_items[i];
+            if (fi->x == x && fi->y == y && fi->z == z) {
+                uint16_t ft = fi->item.type;
+                if (ft != 3497 && ft != 2593 && ft != 3981 &&
+                    (world_map_item_type_flags(ft) & WORLD_MAP_ITEM_BLOCKS)) {
+                    return 0;
+                }
+            }
+        }
+    }
+    return 1;
+}
+
 static int tile_is_protection_zone(const GameWorld* world, int x, int y, int z)
 {
     (void)world;
@@ -731,8 +767,18 @@ static int compose_tile(const GameWorld* world, int x, int y, int z,
         }
     }
     uint64_t tile_bit = spatial_tile_bit(x, y);
-    if (!world->fast_floor_active || world->fast_floor_z != z ||
-        (world->fast_floor_p_hash & tile_bit)) {
+    if (world->fast_floor_active && world->fast_floor_z == z) {
+        if (world->fast_floor_p_hash & tile_bit) {
+            for (int k = 0; k < world->fast_floor_p_count && count < WORLD_MAP_TILE_ITEMS; ++k) {
+                uint8_t idx = world->fast_floor_players[k];
+                const GameSession* player = &world->sessions[idx];
+                if (player->x == x && player->y == y) {
+                    things[count].kind = TILE_THING_PLAYER;
+                    things[count++].index = idx;
+                }
+            }
+        }
+    } else {
         for (int i = 0; i < world->session_count && count < WORLD_MAP_TILE_ITEMS; ++i) {
             const GameSession* player = &world->sessions[i];
             if (player->logged_in && player->x == x && player->y == y && player->z == z) {
@@ -750,8 +796,18 @@ static int compose_tile(const GameWorld* world, int x, int y, int z,
             things[count++].index = (uint16_t)i;
         }
     }
-    if (!world->fast_floor_active || world->fast_floor_z != z ||
-        (world->fast_floor_m_hash & tile_bit)) {
+    if (world->fast_floor_active && world->fast_floor_z == z) {
+        if (world->fast_floor_m_hash & tile_bit) {
+            for (int k = 0; k < world->fast_floor_m_count && count < WORLD_MAP_TILE_ITEMS; ++k) {
+                uint8_t idx = world->fast_floor_monsters[k];
+                const Monster* monster = &world->monsters[idx];
+                if (monster->x == x && monster->y == y) {
+                    things[count].kind = TILE_THING_MONSTER;
+                    things[count++].index = idx;
+                }
+            }
+        }
+    } else {
         for (int i = 0; i < MAX_MONSTERS && count < WORLD_MAP_TILE_ITEMS; ++i) {
             const Monster* monster = &world->monsters[i];
             if (monster->active && monster->x == x && monster->y == y &&
@@ -879,12 +935,15 @@ static void add_floor(NetMsgWriter* w, GameSession* s, int x, int y, int z,
     int max_y = min_y + height - 1;
     uint64_t p_hash = 0;
     uint64_t m_hash = 0;
+    uint8_t p_count = 0;
+    uint16_t m_count = 0;
     for (int i = 0; i < world->session_count; ++i) {
         const GameSession* p = &world->sessions[i];
         if (p->logged_in && p->z == z &&
             p->x >= min_x && p->x <= max_x &&
             p->y >= min_y && p->y <= max_y) {
             p_hash |= spatial_tile_bit(p->x, p->y);
+            world->fast_floor_players[p_count++] = (uint8_t)i;
         }
     }
     for (int i = 0; i < MAX_MONSTERS; ++i) {
@@ -893,10 +952,13 @@ static void add_floor(NetMsgWriter* w, GameSession* s, int x, int y, int z,
             m->x >= min_x && m->x <= max_x &&
             m->y >= min_y && m->y <= max_y) {
             m_hash |= spatial_tile_bit(m->x, m->y);
+            world->fast_floor_monsters[m_count++] = (uint8_t)i;
         }
     }
     world->fast_floor_active = 1;
     world->fast_floor_z = (uint8_t)z;
+    world->fast_floor_p_count = p_count;
+    world->fast_floor_m_count = m_count;
     world->fast_floor_p_hash = p_hash;
     world->fast_floor_m_hash = m_hash;
 
@@ -1561,8 +1623,7 @@ static int choose_spawn(GameSession* s)
     for (unsigned i = 0; i < sizeof(offsets) / sizeof(offsets[0]); ++i) {
         int x = base_x + offsets[i][0];
         int y = base_y + offsets[i][1];
-        if (tile_is_walkable(s->world, x, y, (uint8_t)base_z) &&
-            tile_can_show_creature(s->world, x, y, (uint8_t)base_z) &&
+        if (tile_walkable_for_creature(s->world, x, y, (uint8_t)base_z) &&
             !tile_has_creature(s->world, x, y, (uint8_t)base_z)) {
             s->x = (uint16_t)x;
             s->y = (uint16_t)y;
@@ -1579,8 +1640,7 @@ static int choose_spawn(GameSession* s)
                 }
                 int x = base_x + dx;
                 int y = base_y + dy;
-                if (tile_is_walkable(s->world, x, y, (uint8_t)base_z) &&
-                    tile_can_show_creature(s->world, x, y, (uint8_t)base_z) &&
+                if (tile_walkable_for_creature(s->world, x, y, (uint8_t)base_z) &&
                     !tile_has_creature(s->world, x, y, (uint8_t)base_z)) {
                     s->x = (uint16_t)x;
                     s->y = (uint16_t)y;
@@ -1594,8 +1654,7 @@ static int choose_spawn(GameSession* s)
     for (unsigned i = 0; i < sizeof(offsets) / sizeof(offsets[0]); ++i) {
         int x = base_x + offsets[i][0];
         int y = base_y + offsets[i][1];
-        if (tile_is_walkable(s->world, x, y, (uint8_t)base_z) &&
-            tile_can_show_creature(s->world, x, y, (uint8_t)base_z)) {
+        if (tile_walkable_for_creature(s->world, x, y, (uint8_t)base_z)) {
             s->x = (uint16_t)x;
             s->y = (uint16_t)y;
             s->z = (uint8_t)base_z;
@@ -2113,8 +2172,7 @@ static void do_step(GameSession* s, uint8_t dir, uint32_t now)
 
     int ox = s->x, oy = s->y, z = s->z;
     int nx = ox + dx, ny = oy + dy;
-    if (!tile_is_walkable(s->world, nx, ny, z) ||
-        !tile_can_show_creature(s->world, nx, ny, z) ||
+    if (!tile_walkable_for_creature(s->world, nx, ny, z) ||
         tile_has_creature(s->world, nx, ny, z)) {
         s->walk_count = 0;
         printf("[%s] %s cannot walk to %d,%d,%d (blocked)\n",
@@ -3396,8 +3454,7 @@ static int append_monster_spawn_point(
 {
     if (x < 0 || x > 65535 || y < 0 || y > 65535 ||
         *count >= MAX_MONSTERS ||
-        !tile_is_walkable(s->world, x, y, s->z) ||
-        !tile_can_show_creature(s->world, x, y, s->z) ||
+        !tile_walkable_for_creature(s->world, x, y, s->z) ||
         tile_has_creature(s->world, x, y, s->z)) {
         return 0;
     }
@@ -3630,8 +3687,7 @@ static int parse_spawn_arguments(const char* arguments, char* name,
 static int teleport_player(GameSession* s, int nx, int ny, int nz)
 {
     if (nx < 0 || nx > 65535 || ny < 0 || ny > 65535 || nz < 0 || nz > 15 ||
-        !tile_is_walkable(s->world, nx, ny, nz) ||
-        !tile_can_show_creature(s->world, nx, ny, nz) ||
+        !tile_walkable_for_creature(s->world, nx, ny, nz) ||
         tile_has_creature(s->world, nx, ny, nz)) {
         return 0;
     }
@@ -3721,8 +3777,7 @@ static int find_adjacent_walkable(GameWorld* world, int x, int y, int z, uint16_
         int nx = x + deltas[i][0];
         int ny = y + deltas[i][1];
         if (nx >= 0 && nx <= 65535 && ny >= 0 && ny <= 65535 &&
-            tile_is_walkable(world, nx, ny, z) &&
-            tile_can_show_creature(world, nx, ny, z) &&
+            tile_walkable_for_creature(world, nx, ny, z) &&
             !tile_has_creature(world, nx, ny, z)) {
             *out_x = (uint16_t)nx;
             *out_y = (uint16_t)ny;
@@ -3741,8 +3796,7 @@ static int teleport_monster(GameWorld* world, int slot, int nx, int ny, int nz)
     }
     Monster* monster = &world->monsters[slot];
     if (nx < 0 || nx > 65535 || ny < 0 || ny > 65535 || nz < 0 || nz > 15 ||
-        !tile_is_walkable(world, nx, ny, nz) ||
-        !tile_can_show_creature(world, nx, ny, nz) ||
+        !tile_walkable_for_creature(world, nx, ny, nz) ||
         tile_has_creature(world, nx, ny, nz)) {
         return 0;
     }
@@ -3781,8 +3835,7 @@ static int teleport_npc(GameWorld* world, int slot, int nx, int ny, int nz)
     }
     Npc* npc = &world->npcs[slot];
     if (nx < 0 || nx > 65535 || ny < 0 || ny > 65535 || nz < 0 || nz > 15 ||
-        !tile_is_walkable(world, nx, ny, nz) ||
-        !tile_can_show_creature(world, nx, ny, nz) ||
+        !tile_walkable_for_creature(world, nx, ny, nz) ||
         tile_has_creature(world, nx, ny, nz)) {
         return 0;
     }
@@ -10997,6 +11050,41 @@ static int chase_next_direction(GameSession* s, int target_x, int target_y,
     memset(g_chase_first_dir, 0xFF, sizeof(g_chase_first_dir));
     const uint16_t start = (uint16_t)(CHASE_RADIUS * CHASE_DIAMETER +
                                       CHASE_RADIUS);
+    const GameWorld* world = s->world;
+    const int base_x = (int)s->x - CHASE_RADIUS;
+    const int base_y = (int)s->y - CHASE_RADIUS;
+    for (int i = 0; i < world->session_count; ++i) {
+        const GameSession* player = &world->sessions[i];
+        if (player->logged_in && player->z == s->z) {
+            int lx = (int)player->x - base_x;
+            int ly = (int)player->y - base_y;
+            if ((unsigned)lx < CHASE_DIAMETER && (unsigned)ly < CHASE_DIAMETER) {
+                g_chase_visited[ly * CHASE_DIAMETER + lx] = 1;
+            }
+        }
+    }
+    int npc_start = 0, npc_end = 0;
+    get_npc_x_range(world, s->z, base_x, base_x + CHASE_DIAMETER - 1, &npc_start, &npc_end);
+    for (int i = npc_start; i < npc_end; ++i) {
+        const Npc* npc = &world->npcs[i];
+        if (npc->active && npc->z == s->z) {
+            int lx = (int)npc->x - base_x;
+            int ly = (int)npc->y - base_y;
+            if ((unsigned)lx < CHASE_DIAMETER && (unsigned)ly < CHASE_DIAMETER) {
+                g_chase_visited[ly * CHASE_DIAMETER + lx] = 1;
+            }
+        }
+    }
+    for (int i = 0; i < MAX_MONSTERS; ++i) {
+        const Monster* monster = &world->monsters[i];
+        if (monster->active && monster->z == s->z) {
+            int lx = (int)monster->x - base_x;
+            int ly = (int)monster->y - base_y;
+            if ((unsigned)lx < CHASE_DIAMETER && (unsigned)ly < CHASE_DIAMETER) {
+                g_chase_visited[ly * CHASE_DIAMETER + lx] = 1;
+            }
+        }
+    }
     uint16_t head = 0;
     uint16_t tail = 0;
     g_chase_queue[tail++] = start;
@@ -11006,8 +11094,8 @@ static int chase_next_direction(GameSession* s, int target_x, int target_y,
         uint16_t node = g_chase_queue[head++];
         int local_x = node % CHASE_DIAMETER;
         int local_y = node / CHASE_DIAMETER;
-        int world_x = (int)s->x + local_x - CHASE_RADIUS;
-        int world_y = (int)s->y + local_y - CHASE_RADIUS;
+        int world_x = base_x + local_x;
+        int world_y = base_y + local_y;
         if (node != start &&
             positions_in_attack_range(world_x, world_y, s->z,
                                       target_x, target_y, target_z, range)) {
@@ -11028,15 +11116,13 @@ static int chase_next_direction(GameSession* s, int target_x, int target_y,
             if (g_chase_visited[next]) {
                 continue;
             }
-            int nx = (int)s->x + next_x - CHASE_RADIUS;
-            int ny = (int)s->y + next_y - CHASE_RADIUS;
+            g_chase_visited[next] = 1;
+            int nx = base_x + next_x;
+            int ny = base_y + next_y;
             if (!position_visible(s, nx, ny, s->z) ||
-                !tile_is_walkable(s->world, nx, ny, s->z) ||
-                !tile_can_show_creature(s->world, nx, ny, s->z) ||
-                tile_has_creature(s->world, nx, ny, s->z)) {
+                !tile_walkable_for_creature(world, nx, ny, s->z)) {
                 continue;
             }
-            g_chase_visited[next] = 1;
             g_chase_first_dir[next] = node == start
                 ? directions[i] : g_chase_first_dir[node];
             g_chase_queue[tail++] = next;
@@ -12726,11 +12812,10 @@ static int find_home_spawn_point(GameWorld* world,
                 }
                 int x = (int)home->x + dx;
                 int y = (int)home->y + dy;
-                if (!tile_is_walkable(world, x, y, home->z) ||
-                    !tile_can_show_creature(world, x, y, home->z) ||
-                    tile_has_creature(world, x, y, home->z) ||
-                    (hide_from_players &&
-                     tile_visible_to_any_player(world, x, y, home->z))) {
+                if ((hide_from_players &&
+                     tile_visible_to_any_player(world, x, y, home->z)) ||
+                    !tile_walkable_for_creature(world, x, y, home->z) ||
+                    tile_has_creature(world, x, y, home->z)) {
                     continue;
                 }
                 *result_x = (uint16_t)x;
@@ -12752,16 +12837,6 @@ static int natural_monster_count(const GameWorld* world)
         }
     }
     return count;
-}
-
-static int free_monster_slot(const GameWorld* world)
-{
-    for (int i = 0; i < MAX_MONSTERS; ++i) {
-        if (!world->monsters[i].active) {
-            return i;
-        }
-    }
-    return -1;
 }
 
 static void unload_natural_monster(GameWorld* world, int slot)
@@ -12864,18 +12939,39 @@ static void process_monster_homes(GameWorld* world, uint32_t now)
         }
     }
 
-    while (natural_monster_count(world) < MAX_NATURAL_MONSTERS) {
-        int slot = free_monster_slot(world);
-        int best_rt_slot = -1;
-        int best_distance = MONSTER_HOME_ACTIVATION_RANGE + 1;
-        if (slot < 0) {
+    int16_t rt_distance[MAX_ACTIVE_MONSTER_HOMES];
+    for (int r = 0; r < MAX_ACTIVE_MONSTER_HOMES; ++r) {
+        MonsterHomeRuntime* runtime = &world->monster_homes[r];
+        if (!runtime->initialized) {
+            rt_distance[r] = MONSTER_HOME_ACTIVATION_RANGE + 1;
+            continue;
+        }
+        const MonsterHomeDefinition* home = monster_home_catalog_at(runtime->home_index);
+        rt_distance[r] = home
+            ? (int16_t)monster_home_player_distance(world, home, MONSTER_HOME_ACTIVATION_RANGE)
+            : (int16_t)(MONSTER_HOME_ACTIVATION_RANGE + 1);
+    }
+
+    int nat_count = natural_monster_count(world);
+    int search_slot = 0;
+    int spawned_this_tick = 0;
+    int failures_this_tick = 0;
+    while (nat_count < MAX_NATURAL_MONSTERS && spawned_this_tick < 24) {
+        while (search_slot < MAX_MONSTERS && world->monsters[search_slot].active) {
+            ++search_slot;
+        }
+        if (search_slot >= MAX_MONSTERS) {
             break;
         }
+        int slot = search_slot;
+        int best_rt_slot = -1;
+        int best_distance = MONSTER_HOME_ACTIVATION_RANGE + 1;
         for (int r = 0; r < MAX_ACTIVE_MONSTER_HOMES; ++r) {
-            MonsterHomeRuntime* runtime = &world->monster_homes[r];
-            if (!runtime->initialized) {
+            int distance = rt_distance[r];
+            if (distance > MONSTER_HOME_ACTIVATION_RANGE || distance >= best_distance) {
                 continue;
             }
+            MonsterHomeRuntime* runtime = &world->monster_homes[r];
             const MonsterHomeDefinition* home = monster_home_catalog_at(runtime->home_index);
             if (!home ||
                 runtime->active_monsters >= home->maximum ||
@@ -12885,13 +12981,8 @@ static void process_monster_homes(GameWorld* world, uint32_t now)
                  (int32_t)(now - runtime->next_spawn_ms) < 0)) {
                 continue;
             }
-            int distance = monster_home_player_distance(
-                world, home, MONSTER_HOME_ACTIVATION_RANGE);
-            if (distance <= MONSTER_HOME_ACTIVATION_RANGE &&
-                distance < best_distance) {
-                best_rt_slot = r;
-                best_distance = distance;
-            }
+            best_rt_slot = r;
+            best_distance = distance;
         }
         if (best_rt_slot < 0) {
             break;
@@ -12914,10 +13005,16 @@ static void process_monster_homes(GameWorld* world, uint32_t now)
                 schedule_monster_home_respawn(
                     world, best_home, now);
             }
-            break;
+            if (++failures_this_tick >= 4) {
+                break;
+            }
+            continue;
         }
         initialize_monster_at(world, (uint8_t)slot, type, x, y, home->z,
                               best_home, now);
+        ++nat_count;
+        ++search_slot;
+        ++spawned_this_tick;
         ++runtime->active_monsters;
         if (initial) {
             --runtime->initial_spawns_pending;
@@ -13103,8 +13200,7 @@ static void move_monster_towards(GameWorld* world, int slot,
                 }
             }
         }
-        if (!tile_is_walkable(world, nx, ny, monster->z) ||
-            !tile_can_show_creature(world, nx, ny, monster->z) ||
+        if (!tile_walkable_for_creature(world, nx, ny, monster->z) ||
             tile_has_creature(world, nx, ny, monster->z)) {
             continue;
         }
@@ -14045,6 +14141,9 @@ void game_world_tick(GameWorld* world, uint32_t now)
         if (monster->master_slot == 0xFF && monster->master_monster_slot == 0xFF &&
             monster->z < 16 && !(active_player_z_mask & (1u << monster->z))) {
             monster->target_slot = 0xFF;
+            if ((int32_t)(now - monster->next_ai_ms) >= 0) {
+                monster->next_ai_ms = now + MONSTER_AI_INTERVAL_MS;
+            }
             continue;
         }
         const MonsterDefinition* m_type = monster->definition
@@ -14065,12 +14164,19 @@ void game_world_tick(GameWorld* world, uint32_t now)
                 remove_dead_monster(world, i, 0, now);
                 continue;
             }
+            if ((int32_t)(now - monster->next_ai_ms) >= 0) {
+                monster->next_ai_ms = now + MONSTER_AI_INTERVAL_MS;
+            }
             int m_dist_x = monster->x > master->x ? monster->x - master->x : master->x - monster->x;
             int m_dist_y = monster->y > master->y ? monster->y - master->y : master->y - monster->y;
             if (monster->z != master->z || m_dist_x > 15 || m_dist_y > 15) {
                 uint16_t adj_x = master->x, adj_y = master->y;
                 find_adjacent_walkable(world, master->x, master->y, master->z, &adj_x, &adj_y);
                 teleport_monster(world, i, adj_x, adj_y, master->z);
+                continue;
+            }
+            if ((int32_t)(now - monster->next_step_ms) < 0 &&
+                (int32_t)(now - monster->next_attack_ms) < 0) {
                 continue;
             }
             if (master->attack_target_id != 0) {
@@ -14110,11 +14216,17 @@ void game_world_tick(GameWorld* world, uint32_t now)
                     monster_attack_monster(world, i, enemy_slot, now);
                 }
             } else {
+                if ((int32_t)(now - monster->next_attack_ms) >= 0) {
+                    monster->next_attack_ms = now + COMBAT_INTERVAL_MS;
+                }
                 if (!positions_adjacent(monster->x, monster->y, monster->z,
                                         master->x, master->y, master->z)) {
                     move_monster_towards(world, i, master->x, master->y, master->z, now, 0);
                 } else {
                     turn_monster_toward(world, i, master);
+                    if ((int32_t)(now - monster->next_step_ms) >= 0) {
+                        monster->next_step_ms = now + MONSTER_STEP_MS;
+                    }
                 }
             }
             continue;
@@ -14127,6 +14239,9 @@ void game_world_tick(GameWorld* world, uint32_t now)
                 broadcast_magic_effect_world(world, monster->x, monster->y, monster->z, EFFECT_PUFF);
                 remove_dead_monster(world, i, 0, now);
                 continue;
+            }
+            if ((int32_t)(now - monster->next_ai_ms) >= 0) {
+                monster->next_ai_ms = now + MONSTER_AI_INTERVAL_MS;
             }
             Monster* master_m = &world->monsters[monster->master_monster_slot];
             if (master_m->target_slot < world->session_count) {

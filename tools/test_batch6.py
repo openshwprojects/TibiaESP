@@ -48,7 +48,7 @@ SERVER_EXE = os.path.join(REPO_ROOT, "server", "tibiaesp.exe")
 
 def drain_session(session, timeout=0.3):
     deadline = time.time() + timeout
-    while time.time() < deadline:
+    while time.time() < deadline and not session.closed:
         rem = deadline - time.time()
         if rem <= 0:
             break

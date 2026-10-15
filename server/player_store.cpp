@@ -25,6 +25,8 @@ static const char HOUSE_ITEMS_MAGIC[8]  = {'T', 'I', 'B', 'H', 'S', 'E', '0', '1
 
 static char g_players_dir[PATH_CAPACITY] = {0};
 static int g_enabled = 0;
+static uint64_t g_last_house_items_hash = 0;
+static int g_house_items_saved_once = 0;
 
 static int make_account_path(char* out, size_t out_cap, uint32_t account_number, const char* ext)
 {
@@ -60,6 +62,8 @@ static int make_path(char* out, size_t out_cap, uint32_t account_number)
 int player_store_init(const char* base_dir)
 {
     g_enabled = 0;
+    g_last_house_items_hash = 0;
+    g_house_items_saved_once = 0;
     memset(g_players_dir, 0, sizeof(g_players_dir));
 
     if (!base_dir || !base_dir[0]) {
@@ -479,11 +483,46 @@ fail:
     return 0;
 }
 
+static uint64_t hash_house_item(uint64_t h, const InventoryStore* store, const InventoryItem* item)
+{
+    if (!item || item->type == 0) {
+        return (h ^ 0u) * 1099511628211ULL;
+    }
+    h = (h ^ item->type) * 1099511628211ULL;
+    h = (h ^ item->subtype) * 1099511628211ULL;
+    h = (h ^ item->action_id) * 1099511628211ULL;
+    if (item->container < INVENTORY_CONTAINER_COUNT && store && store->containers[item->container].used) {
+        const InventoryContainer* c = &store->containers[item->container];
+        h = (h ^ c->size) * 1099511628211ULL;
+        for (uint8_t i = 0; i < c->size; ++i) {
+            h = hash_house_item(h, store, &c->items[i]);
+        }
+    }
+    return h;
+}
+
 int player_store_save_house_items(GameWorld* world)
 {
     if (!world || !g_enabled || !g_players_dir[0]) {
         return 0;
     }
+    uint16_t match_indices[FLOOR_ITEM_CAPACITY];
+    uint16_t house_item_count = 0;
+    uint64_t cur_hash = 14695981039346656037ULL;
+    for (uint16_t i = 0; i < world->floor_count; ++i) {
+        const FloorItem* fi = &world->floor_items[i];
+        if (fi->item.type != 0 && house_find_by_tile(fi->x, fi->y, fi->z) != 0) {
+            match_indices[house_item_count++] = i;
+            cur_hash = (cur_hash ^ fi->x) * 1099511628211ULL;
+            cur_hash = (cur_hash ^ fi->y) * 1099511628211ULL;
+            cur_hash = (cur_hash ^ fi->z) * 1099511628211ULL;
+            cur_hash = hash_house_item(cur_hash, &world->inventory_store, &fi->item);
+        }
+    }
+    if (g_house_items_saved_once && cur_hash == g_last_house_items_hash) {
+        return 1;
+    }
+
     char tmp_path[PATH_CAPACITY];
     char final_path[PATH_CAPACITY];
     int n1 = snprintf(tmp_path, sizeof(tmp_path), "%s/house_items.tmp", g_players_dir);
@@ -497,25 +536,15 @@ int player_store_save_house_items(GameWorld* world)
         return 0;
     }
 
-    uint16_t house_item_count = 0;
-    for (uint16_t i = 0; i < world->floor_count; ++i) {
-        const FloorItem* fi = &world->floor_items[i];
-        if (fi->item.type != 0 && house_find_by_tile(fi->x, fi->y, fi->z) != 0) {
-            ++house_item_count;
-        }
-    }
-
     if (fwrite(HOUSE_ITEMS_MAGIC, 1, 8, f) != 8) goto fail;
     if (fwrite(&house_item_count, sizeof(uint16_t), 1, f) != 1) goto fail;
 
-    for (uint16_t i = 0; i < world->floor_count; ++i) {
-        const FloorItem* fi = &world->floor_items[i];
-        if (fi->item.type != 0 && house_find_by_tile(fi->x, fi->y, fi->z) != 0) {
-            if (fwrite(&fi->x, sizeof(uint16_t), 1, f) != 1) goto fail;
-            if (fwrite(&fi->y, sizeof(uint16_t), 1, f) != 1) goto fail;
-            if (fwrite(&fi->z, sizeof(uint8_t), 1, f) != 1) goto fail;
-            if (!serialize_item(f, &world->inventory_store, &fi->item)) goto fail;
-        }
+    for (uint16_t m = 0; m < house_item_count; ++m) {
+        const FloorItem* fi = &world->floor_items[match_indices[m]];
+        if (fwrite(&fi->x, sizeof(uint16_t), 1, f) != 1) goto fail;
+        if (fwrite(&fi->y, sizeof(uint16_t), 1, f) != 1) goto fail;
+        if (fwrite(&fi->z, sizeof(uint8_t), 1, f) != 1) goto fail;
+        if (!serialize_item(f, &world->inventory_store, &fi->item)) goto fail;
     }
 
     fclose(f);
@@ -523,6 +552,8 @@ int player_store_save_house_items(GameWorld* world)
     if (rename(tmp_path, final_path) != 0) {
         return 0;
     }
+    g_last_house_items_hash = cur_hash;
+    g_house_items_saved_once = 1;
     return 1;
 
 fail:
