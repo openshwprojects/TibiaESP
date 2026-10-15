@@ -269,6 +269,7 @@ struct GameSession {
     uint32_t light_step_ms;
     uint32_t next_spell_ms;
     uint32_t attack_target_id;
+    uint32_t follow_target_id;
     uint32_t next_attack_ms;
     uint32_t next_defense_ms;
     uint8_t  fight_mode;

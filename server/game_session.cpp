@@ -62,6 +62,7 @@
 #define CLIENT_CHANNELS_REQUEST 0x9A
 #define CLIENT_FIGHT_MODES      0xA0
 #define CLIENT_ATTACK           0xA1
+#define CLIENT_FOLLOW           0xA2
 #define CLIENT_INVITE_PARTY     0xA3
 #define CLIENT_JOIN_PARTY       0xA4
 #define CLIENT_REVOKE_PARTY     0xA5
@@ -6551,6 +6552,7 @@ static void handle_move_thing(GameSession* s, NetMsgReader* r)
          * dies while receiving its inventory update. */
         broadcast_tile_refresh(s->world, to_x, to_y, to_z, s);
         broadcast_world_container_windows(s->world, s);
+        execute_moveuse_coord_rules(s, to_x, to_y, to_z, 0, MOVEUSE_TRIGGER_COLLISION, net_now_ms());
         return;
     }
 
@@ -6693,6 +6695,7 @@ static void handle_move_thing(GameSession* s, NetMsgReader* r)
             broadcast_tile_refresh(s->world, from_x, from_y, from_z, s);
             broadcast_tile_refresh(s->world, to_x, to_y, to_z, s);
             broadcast_world_container_windows(s->world, s);
+            execute_moveuse_coord_rules(s, to_x, to_y, to_z, 0, MOVEUSE_TRIGGER_COLLISION, now);
             return;
         }
     }
@@ -7807,8 +7810,12 @@ static int execute_moveuse_coord_rules(GameSession* s, int x, int y, int z,
             } else if (name_len == 7 && strncmp(name_start, "MoveTop", 7) == 0) {
                 unsigned uid = 0, dx = 0, dy = 0, dz = 0;
                 const char* comma = strchr(args_start, ',');
+                const char* br = strchr(args_start, '[');
                 if (comma && comma < args_end && sscanf(comma + 1, "%u,[%u,%u,%u]", &uid, &dx, &dy, &dz) == 4) {
                     move_top_on_map_action(s->world, x, y, z, (uint16_t)uid,
+                                           (int)dx, (int)dy, (int)dz);
+                } else if (br && br < args_end && sscanf(br, "[%u,%u,%u]", &dx, &dy, &dz) == 3) {
+                    move_top_on_map_action(s->world, x, y, z, 0,
                                            (int)dx, (int)dy, (int)dz);
                 }
             } else if (name_len == 10 && strncmp(name_start, "MoveTopRel", 10) == 0) {
@@ -8631,6 +8638,31 @@ static void handle_use_item(GameSession* s, NetMsgReader* r, uint32_t now)
             add_stats(&cw, s);
             out_send(s, &cw);
             return;
+        }
+        /* Helmet of the Ancients 7-piece assembly (3222..3228 -> 3229) */
+        if (inv_item->type >= 3222 && inv_item->type <= 3228) {
+            int has_all_seven = 1;
+            for (uint16_t pid = 3222; pid <= 3228; ++pid) {
+                if (inventory_count_item(&s->inventory, pid) < 1) {
+                    has_all_seven = 0;
+                    break;
+                }
+            }
+            if (has_all_seven) {
+                for (uint16_t pid = 3222; pid <= 3228; ++pid) {
+                    inventory_delete_item(&s->inventory, pid, 1);
+                }
+                player_give_or_drop_item(s, 3229, 1);
+                broadcast_magic_effect(s, s->x, s->y, s->z, 13);
+                NetMsgWriter cw;
+                out_begin(&cw);
+                append_container_window_sync(s, &cw, 1);
+                inventory_write_state(&s->inventory, &cw);
+                add_stats(&cw, s);
+                out_send(s, &cw);
+                send_text(s, MESSAGE_EVENT_DEFAULT, "You have assembled the Helmet of the Ancients!");
+                return;
+            }
         }
     }
 
@@ -9558,6 +9590,68 @@ static void handle_use_item_ex(GameSession* s, NetMsgReader* r, uint32_t now)
         }
     }
 
+    /* 4b. Helmet of the Ancients (3229) + Small Ruby (3030) / Soul Ruby (3233) -> Full HotA (3230) */
+    if ((source_id == 3229 && (target_id == 3030 || target_id == 3233)) ||
+        ((source_id == 3030 || source_id == 3233) && target_id == 3229)) {
+        uint16_t ruby_id = (source_id == 3229) ? target_id : source_id;
+        int ruby_removed = 0;
+        if (inventory_count_item(&s->inventory, ruby_id) >= 1) {
+            ruby_removed = inventory_delete_item(&s->inventory, ruby_id, 1);
+        } else {
+            uint16_t rx = (source_id == 3229) ? to_x : from_x;
+            uint16_t ry = (source_id == 3229) ? to_y : from_y;
+            uint8_t rz = (source_id == 3229) ? to_z : from_z;
+            uint8_t rstack = (source_id == 3229) ? target_stack : from_stack;
+            GroundItemSource rsrc;
+            if (rx != 0xFFFF && resolve_ground_source(s, rx, ry, rz, rstack, ruby_id, &rsrc)) {
+                remove_ground_source(s, &rsrc, rx, ry, rz, 1, now);
+                broadcast_tile_refresh(s->world, rx, ry, rz, 0);
+                ruby_removed = 1;
+            }
+        }
+        if (ruby_removed) {
+            int helm_transformed = 0;
+            uint16_t hx = (source_id == 3229) ? from_x : to_x;
+            uint16_t hy = (source_id == 3229) ? from_y : to_y;
+            uint8_t hz = (source_id == 3229) ? from_z : to_z;
+            uint8_t hstack = (source_id == 3229) ? from_stack : target_stack;
+            if (hx == 0xFFFF) {
+                InventoryItem* h_item = inventory_find_mut(&s->inventory, hx, hy, hz);
+                if (h_item && h_item->type == 3229) {
+                    h_item->type = 3230;
+                    h_item->subtype = 0;
+                    helm_transformed = 1;
+                }
+            }
+            if (!helm_transformed && inventory_count_item(&s->inventory, 3229) >= 1) {
+                if (inventory_delete_item(&s->inventory, 3229, 1)) {
+                    player_give_or_drop_item(s, 3230, 1);
+                    helm_transformed = 1;
+                }
+            }
+            if (!helm_transformed && hx != 0xFFFF) {
+                GroundItemSource hsrc;
+                if (resolve_ground_source(s, hx, hy, hz, hstack, 3229, &hsrc)) {
+                    remove_ground_source(s, &hsrc, hx, hy, hz, 1, now);
+                    InventoryItem full_hota;
+                    if (inventory_make_item(3230, 0, &full_hota)) {
+                        floor_add(s->world, hx, hy, hz, full_hota);
+                    }
+                    broadcast_tile_refresh(s->world, hx, hy, hz, 0);
+                    helm_transformed = 1;
+                }
+            }
+            broadcast_magic_effect(s, s->x, s->y, s->z, 13);
+            NetMsgWriter inv_w;
+            out_begin(&inv_w);
+            append_container_window_sync(s, &inv_w, 1);
+            inventory_write_state(&s->inventory, &inv_w);
+            add_stats(&inv_w, s);
+            out_send(s, &inv_w);
+            return;
+        }
+    }
+
     /* 5. Bunch of wheat (3605) on Millstone (1943..1946) -> Flour (3603) */
     if (source_id == 3605 && (target_id >= 1943 && target_id <= 1946)) {
         if (from_x == 0xFFFF) {
@@ -10467,6 +10561,18 @@ static Monster* monster_by_id(GameWorld* world, uint32_t id, int* slot)
     return 0;
 }
 
+static Npc* npc_by_id(GameWorld* world, uint32_t id)
+{
+    if (!world || id == 0) return 0;
+    for (uint16_t i = 0; i < world->npc_count; ++i) {
+        Npc* npc = &world->npcs[i];
+        if (npc->active && npc->id == id) {
+            return npc;
+        }
+    }
+    return 0;
+}
+
 static void send_cancel_target(GameSession* s)
 {
     NetMsgWriter w;
@@ -10477,8 +10583,9 @@ static void send_cancel_target(GameSession* s)
 
 static void clear_target(GameSession* s, int notify)
 {
-    int had_target = s->attack_target_id != 0;
+    int had_target = (s->attack_target_id != 0 || s->follow_target_id != 0);
     s->attack_target_id = 0;
+    s->follow_target_id = 0;
     if (notify && (had_target || s->active)) {
         send_cancel_target(s);
     }
@@ -10851,6 +10958,7 @@ static void handle_attack(GameSession* s, NetMsgReader* r, uint32_t now)
         return;
     }
     s->walk_count = 0;
+    s->follow_target_id = 0;
     s->attack_target_id = id;
     /* Selecting or switching a target must not erase a future attack delay
      * established by a fight-mode change or an earlier swing. */
@@ -10939,7 +11047,9 @@ static int chase_next_direction(GameSession* s, int target_x, int target_y,
 
 static void process_chase(GameSession* s, uint32_t now)
 {
-    if (!s->chase_mode || !s->attack_target_id || s->walk_count > 0 ||
+    uint32_t chase_id = s->follow_target_id ? s->follow_target_id
+        : (s->chase_mode ? s->attack_target_id : 0);
+    if (!chase_id || s->walk_count > 0 ||
         (int32_t)(now - s->next_step_ms) < 0) {
         return;
     }
@@ -10947,30 +11057,39 @@ static void process_chase(GameSession* s, uint32_t now)
     int target_x;
     int target_y;
     int target_z;
-    GameSession* player = player_by_creature_id(s->world,
-                                                 s->attack_target_id);
+    GameSession* player = player_by_creature_id(s->world, chase_id);
     if (player) {
         if (player == s ||
             !position_visible(s, player->x, player->y, player->z)) {
             clear_target(s, 1);
             return;
         }
-        if (secure_mode_blocks(s, player, 1)) {
+        if (s->attack_target_id != 0 && secure_mode_blocks(s, player, 1)) {
             return;
         }
         target_x = player->x;
         target_y = player->y;
         target_z = player->z;
     } else {
-        Monster* monster = monster_by_id(s->world, s->attack_target_id, 0);
-        if (!monster ||
-            !position_visible(s, monster->x, monster->y, monster->z)) {
-            clear_target(s, 1);
-            return;
+        Monster* monster = monster_by_id(s->world, chase_id, 0);
+        if (monster) {
+            if (!position_visible(s, monster->x, monster->y, monster->z)) {
+                clear_target(s, 1);
+                return;
+            }
+            target_x = monster->x;
+            target_y = monster->y;
+            target_z = monster->z;
+        } else {
+            Npc* npc = npc_by_id(s->world, chase_id);
+            if (!npc || !position_visible(s, npc->x, npc->y, npc->z)) {
+                clear_target(s, 1);
+                return;
+            }
+            target_x = npc->x;
+            target_y = npc->y;
+            target_z = npc->z;
         }
-        target_x = monster->x;
-        target_y = monster->y;
-        target_z = monster->z;
     }
 
     /* The classic chase flag is CHASE_MODE_CLOSE: it follows to adjacency
@@ -10987,6 +11106,40 @@ static void process_chase(GameSession* s, uint32_t now)
         do_step(s, direction, now);
     } else {
         s->next_step_ms = now + COMBAT_RANGE_RETRY_MS;
+    }
+}
+
+static void handle_follow(GameSession* s, NetMsgReader* r, uint32_t now)
+{
+    uint32_t id = nmr_u32(r);
+    if (r->error) {
+        return;
+    }
+    if (id == 0) {
+        clear_target(s, 1);
+        return;
+    }
+    GameSession* player = player_by_creature_id(s->world, id);
+    int monster_slot = -1;
+    Monster* monster = monster_by_id(s->world, id, &monster_slot);
+    Npc* npc = npc_by_id(s->world, id);
+    int valid = player && player != s &&
+        position_visible(s, player->x, player->y, player->z);
+    if (!valid && monster) {
+        valid = position_visible(s, monster->x, monster->y, monster->z);
+    }
+    if (!valid && npc) {
+        valid = position_visible(s, npc->x, npc->y, npc->z);
+    }
+    if (!valid) {
+        clear_target(s, 1);
+        return;
+    }
+    s->walk_count = 0;
+    s->attack_target_id = 0;
+    s->follow_target_id = id;
+    if ((int32_t)(now - s->next_step_ms) >= 0) {
+        process_chase(s, now);
     }
 }
 
@@ -11813,6 +11966,7 @@ static void handle_packet(GameSession* s, const uint8_t* in, int inlen, uint32_t
                s->peer_ip, s->name, (unsigned)s->x, (unsigned)s->y,
                (unsigned)s->z, s->walk_count);
         s->walk_count = 0;
+        s->follow_target_id = 0;
         /* Nostalrius reaches Player::onWalkAborted after stopWalk(), which
          * answers with 0xB5. The original client keeps its pre-walk latch set
          * until this acknowledgement arrives. */
@@ -11896,6 +12050,10 @@ static void handle_packet(GameSession* s, const uint8_t* in, int inlen, uint32_t
 
     case CLIENT_ATTACK:
         handle_attack(s, &r, now);
+        break;
+
+    case CLIENT_FOLLOW:
+        handle_follow(s, &r, now);
         break;
 
     case CLIENT_CANCEL_TARGET:
@@ -14168,7 +14326,7 @@ int game_session_timeout_ms(const GameSession* s, uint32_t now)
     if (idle < wait) {
         wait = idle;
     }
-    if (s->walk_count > 0 ||
+    if (s->walk_count > 0 || s->follow_target_id != 0 ||
         (s->chase_mode && s->attack_target_id != 0)) {
         int32_t step = (int32_t)(s->next_step_ms - now);
         if (step < wait) {

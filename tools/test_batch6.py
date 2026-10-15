@@ -683,8 +683,78 @@ def test_10_realots_parsers_and_spatial_structures(host, http_port, server_logs)
     drain_session(s_hero, 0.3)
     send_words(s_hero, "/m dworc voodoomaster")
     drain_session(s_hero, 1.5)
-    safe_logout(s_hero)
     print("      OK: Dworc Voodoomaster spawned and executed condition AI loop cleanly!")
+
+    # 10.14 Test Follow Creature Mode (Client Opcode 0xA2)
+    print("  10.14 Testing Follow Creature Mode (0xA2)...")
+    s_pal2 = ProtocolClient(host, 111111, "secret123", "PaladinHero", pal_cid)
+    s_pal2.connect()
+    wait_for_spawn(s_pal2)
+    send_words(s_pal2, "/tp 32095 32220 7")
+    send_words(s_hero, "/tp 32095 32217 7")
+    drain_session(s_pal2, 0.3)
+    drain_session(s_hero, 0.3)
+    s_hero.send(struct.pack("<BI", 0xA2, pal_cid))
+    for _ in range(8):
+        drain_session(s_hero, 0.15)
+        drain_session(s_pal2, 0.05)
+        if abs(s_hero.pos[0] - s_pal2.pos[0]) <= 1 and abs(s_hero.pos[1] - s_pal2.pos[1]) <= 1:
+            break
+    require(
+        abs(s_hero.pos[0] - s_pal2.pos[0]) <= 1 and abs(s_hero.pos[1] - s_pal2.pos[1]) <= 1,
+        f"Expected s_hero to follow s_pal2 to adjacency, got hero={s_hero.pos}, pal={s_pal2.pos}",
+    )
+    s_hero.send(b"\xBE")  # Cancel target/follow
+    drain_session(s_hero, 0.2)
+    safe_logout(s_pal2)
+    print(f"      OK: Follow mode (0xA2) pathfound and walked player to adjacency {s_hero.pos}!")
+
+    # 10.15 Test Pharaoh Tomb Sacrificial Basin, MoveTop Portal, and Helmet of the Ancients
+    print("  10.15 Testing Pharaoh Sacrificial Basin, MoveTop Seal Portal & Helmet of the Ancients...")
+    send_words(s_hero, "/give 3042 1")
+    send_words(s_hero, "/tp 33293 32742 13")
+    drain_session(s_hero, 0.3)
+    coin_src = find_item_source(s_hero, 3042)
+    require(coin_src is not None, "Scarab Coin (3042) not found in inventory")
+    s_hero.send(move_thing(coin_src, 3042, coin_src[2], (33293, 32741, 13), 1))
+    drain_session(s_hero, 0.4)
+    require(
+        s_hero.pos == (33299, 32742, 13),
+        f"Expected Pharaoh Sacrificial Basin to teleport player to (33299, 32742, 13), got {s_hero.pos}",
+    )
+    print("      OK: Scarab Coin (3042) sacrifice on Coal Basin [33293,32741,13] teleported player to Pharaoh Sanctum!")
+
+    # Test MoveTop(Obj1,[dx,dy,dz]) seal portal at [33263,32668,13] -> [33164,32694,14]
+    send_words(s_hero, "/tp 33263 32669 13")
+    drain_session(s_hero, 0.3)
+    s_hero.send(b"\x65")  # Step North onto [33263,32668,13]
+    drain_session(s_hero, 0.4)
+    require(
+        s_hero.pos == (33164, 32694, 14),
+        f"Expected MoveTop portal at [33263,32668,13] to teleport to (33164, 32694, 14), got {s_hero.pos}",
+    )
+    print("      OK: MoveTop(Obj1,[33164,32694,14]) Tomb Seal teleporter executed and set quest value!")
+
+    # Test Helmet of the Ancients 7-piece assembly (3222..3228 -> 3229) and Small Ruby infusion (3229 + 3030 -> 3230)
+    send_words(s_hero, "/tp 32097 32219 7")
+    for pid in range(3222, 3229):
+        send_words(s_hero, f"/give {pid} 1")
+    send_words(s_hero, "/give 3030 1")
+    drain_session(s_hero, 0.4)
+    p3222_src = find_item_source(s_hero, 3222)
+    require(p3222_src is not None, "Helmet piece 3222 not found in inventory")
+    s_hero.send(use_item(p3222_src, 3222, p3222_src[2], 0))
+    drain_session(s_hero, 0.4)
+    hota_src = find_item_source(s_hero, 3229)
+    require(hota_src is not None, "Assembled Helmet of the Ancients (3229) not found in inventory")
+    ruby_src = find_item_source(s_hero, 3030)
+    require(ruby_src is not None, "Small Ruby (3030) not found in inventory")
+    s_hero.send(use_item_ex(hota_src, 3229, hota_src[2], ruby_src, 3030, ruby_src[2]))
+    drain_session(s_hero, 0.4)
+    full_hota_src = find_item_source(s_hero, 3230)
+    require(full_hota_src is not None, "Full Helmet of the Ancients (3230) not found after Small Ruby infusion")
+    print("      OK: Helmet of the Ancients assembled (3222..3228 -> 3229) and infused with Small Ruby (-> 3230)!")
+    safe_logout(s_hero)
 
 
 def main():
