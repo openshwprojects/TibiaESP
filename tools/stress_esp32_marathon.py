@@ -38,7 +38,17 @@ SAFE_WAYPOINTS = [
 ]
 
 MONSTER_TYPES = ["rat", "cave rat", "spider", "snake", "wolf", "troll", "orc", "skeleton"]
-GIVE_ITEMS = ["gold 20", "meat 2", "sword 1", "shield 1", "uh 2", "hmm 2", "arrow 10"]
+GIVE_ITEMS = [
+    "gold 20",
+    "meat 2",
+    "sword 1",
+    "shield 1",
+    "uh 2",
+    "hmm 2",
+    "arrow 10",
+    '"plate armor" 1',
+    '"brass legs" 1',
+]
 SPELLS_POOL = [
     "utevo lux",
     "utevo gran lux",
@@ -75,6 +85,8 @@ CONSOLE_CMDS = [
     "!findnpc cipfried",
     "!findmon rat",
     "!bench",
+    "!guild",
+    "/house list",
 ]
 
 

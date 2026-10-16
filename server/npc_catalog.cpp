@@ -52,6 +52,7 @@ struct NpcRuleAction {
     uint16_t quest_id;
     uint8_t  quest_value;
     uint16_t spell_id;
+    uint16_t target_hp;
 };
 
 #if defined(ESP_PLATFORM)
@@ -1107,6 +1108,22 @@ static int match_rule(char* lhs, uint8_t situation,
             if (!compare_level(condition, context->level)) return 0;
         } else if (ascii_equal(clean, "PZBlock")) {
             if (!context->pz_block) return 0;
+        } else if (ascii_starts_with(clean, "HP<")) {
+            char* end = 0;
+            unsigned long h = strtoul(clean + 3, &end, 10);
+            if (end == clean + 3 || context->hp >= (uint16_t)h) return 0;
+        } else if (ascii_starts_with(clean, "HP>")) {
+            char* end = 0;
+            unsigned long h = strtoul(clean + 3, &end, 10);
+            if (end == clean + 3 || context->hp <= (uint16_t)h) return 0;
+        } else if (ascii_starts_with(clean, "Burning>")) {
+            char* end = 0;
+            unsigned long b = strtoul(clean + 8, &end, 10);
+            if (end == clean + 8 || context->burning <= (uint8_t)b) return 0;
+        } else if (ascii_starts_with(clean, "Poison>")) {
+            char* end = 0;
+            unsigned long p = strtoul(clean + 7, &end, 10);
+            if (end == clean + 7 || context->poison <= (uint8_t)p) return 0;
         } else if (ascii_starts_with(clean, "Topic=")) {
             char* end = 0;
             unsigned long t = strtoul(clean + 6, &end, 10);
@@ -1376,6 +1393,13 @@ static int parse_rule_action(const char* rhs,
                 action->quest_id = (uint16_t)qid;
                 action->quest_value = (uint8_t)qval;
             }
+        } else if (ascii_starts_with(token, "HP=")) {
+            action->action_flags |= NPC_ACTION_SET_HP;
+            action->target_hp = (uint16_t)strtoul(token + 3, 0, 10);
+        } else if (ascii_starts_with(token, "Burning(")) {
+            action->action_flags |= NPC_ACTION_CURE_BURNING;
+        } else if (ascii_starts_with(token, "Poison(")) {
+            action->action_flags |= NPC_ACTION_CURE_POISON;
         }
     }
     return 1;
@@ -1623,6 +1647,7 @@ int npc_catalog_reply(const NpcDefinition* definition,
         result->quest_id = best.quest_id;
         result->quest_value = best.quest_value;
         result->spell_id = best.spell_id;
+        result->target_hp = best.target_hp;
     }
     return 1;
 }

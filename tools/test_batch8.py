@@ -119,6 +119,7 @@ def run_batch8(host: str):
     wait_for_spawn(c2)
 
     # Set both players up on open walkable non-PZ tiles in Rookgaard town square (32097,32219,7)
+    say_and_drain(c1, "/clean")
     say_and_drain(c1, "!clearinv")
     say_and_drain(c2, "!clearinv")
     say_and_drain(c1, "/level 100")

@@ -73,7 +73,10 @@ enum NpcActionKind {
     NPC_ACTION_TELEPORT     = 1 << 6,
     NPC_ACTION_EFFECT_OPP   = 1 << 7,
     NPC_ACTION_SET_QUEST    = 1 << 8,
-    NPC_ACTION_TEACH_SPELL  = 1 << 9
+    NPC_ACTION_TEACH_SPELL  = 1 << 9,
+    NPC_ACTION_SET_HP       = 1 << 10,
+    NPC_ACTION_CURE_BURNING = 1 << 11,
+    NPC_ACTION_CURE_POISON  = 1 << 12
 };
 
 struct NpcReplyResult {
@@ -101,6 +104,7 @@ struct NpcReplyResult {
     uint16_t quest_id;
     uint8_t  quest_value;
     uint16_t spell_id;
+    uint16_t target_hp;
 };
 
 struct NpcReplyContext {
@@ -121,6 +125,9 @@ struct NpcReplyContext {
     uint32_t (*get_quest_callback)(void* user_data, uint16_t quest_id);
     int (*spell_known_callback)(void* user_data, uint16_t spell_id);
     uint8_t blessings;
+    uint16_t hp;
+    uint8_t burning;
+    uint8_t poison;
     void* user_data;
 
     NpcReplyContext()
@@ -128,7 +135,7 @@ struct NpcReplyContext {
           topic(0), data(0), trade_type(0), trade_amount(0), trade_price(0),
           player_money(0), item_count(0),
           count_item_callback(0), get_quest_callback(0), spell_known_callback(0),
-          blessings(0), user_data(0)
+          blessings(0), hp(0), burning(0), poison(0), user_data(0)
     {
     }
 };

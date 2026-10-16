@@ -132,6 +132,7 @@ def run_batch9(host: str):
     say_and_drain(c2, "!cure")
     say_and_drain(c1, "!leavehouse")
     say_and_drain(c2, "!leavehouse")
+    say_and_drain(c1, "/clean")
     say_and_drain(c1, "!leaveguild")
     say_and_drain(c2, "!leaveguild")
     say_and_drain(c1, "/level 100")

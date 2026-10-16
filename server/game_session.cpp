@@ -1516,7 +1516,7 @@ static void send_outfit_dialog(GameSession* s)
     nmw_u8(&w, s->look_body);
     nmw_u8(&w, s->look_legs);
     nmw_u8(&w, s->look_feet);
-    if (s->looktype >= 136 && s->looktype <= 139) {
+    if (s->looktype >= 136 && s->looktype <= 142) {
         nmw_u16(&w, 136);
         nmw_u16(&w, 139);
     } else {
@@ -3011,6 +3011,9 @@ static void handle_npc_speech(GameSession* speaker, const char* text,
         context.get_quest_callback = npc_get_quest_cb;
         context.spell_known_callback = npc_spell_known_cb;
         context.blessings = speaker->blessings;
+        context.hp = speaker->health;
+        context.burning = speaker->burn_ticks;
+        context.poison = speaker->poison_ticks;
         context.user_data = speaker;
 
         char response[256];
@@ -3098,9 +3101,26 @@ static void handle_npc_speech(GameSession* speaker, const char* text,
                         speaker->world->characters[speaker->player_index].temple_z = result.start_z;
                     }
                 }
+                if (result.action_flags & NPC_ACTION_SET_HP) {
+                    if (speaker->health < result.target_hp) {
+                        speaker->health = result.target_hp > speaker->max_health
+                            ? speaker->max_health : result.target_hp;
+                        broadcast_health(speaker);
+                        send_stats(speaker);
+                    }
+                }
+                if (result.action_flags & NPC_ACTION_CURE_BURNING) {
+                    speaker->burn_ticks = 0;
+                    send_icons(speaker);
+                }
+                if (result.action_flags & NPC_ACTION_CURE_POISON) {
+                    speaker->poison_ticks = 0;
+                    speaker->poison_damage = 0;
+                    send_icons(speaker);
+                }
                 if (result.action_flags & NPC_ACTION_EFFECT_OPP) {
-                    broadcast_magic_effect(speaker, speaker->x, speaker->y, speaker->z,
-                                           result.effect_opp ? result.effect_opp : EFFECT_TELEPORT);
+                    uint8_t eff = result.effect_opp > 0 ? (uint8_t)(result.effect_opp - 1) : EFFECT_TELEPORT;
+                    broadcast_magic_effect(speaker, speaker->x, speaker->y, speaker->z, eff);
                 }
                 if (response[0] && (result.action_flags & NPC_ACTION_TELEPORT)) {
                     printf("[NPC] %s says to %s: %s\n", npc->definition->name,
@@ -3111,8 +3131,8 @@ static void handle_npc_speech(GameSession* speaker, const char* text,
                 if (result.action_flags & NPC_ACTION_TELEPORT) {
                     teleport_player(speaker, result.teleport_x, result.teleport_y, result.teleport_z);
                     if (result.action_flags & NPC_ACTION_EFFECT_OPP) {
-                        broadcast_magic_effect(speaker, speaker->x, speaker->y, speaker->z,
-                                               result.effect_opp ? result.effect_opp : EFFECT_TELEPORT);
+                        uint8_t eff = result.effect_opp > 0 ? (uint8_t)(result.effect_opp - 1) : EFFECT_TELEPORT;
+                        broadcast_magic_effect(speaker, speaker->x, speaker->y, speaker->z, eff);
                     }
                 }
                 if (result.action_flags & NPC_ACTION_SET_QUEST) {
@@ -4482,15 +4502,16 @@ static int handle_slash_command(GameSession* s, const char* text)
         send_text(s, MESSAGE_EVENT_DEFAULT, "A mailbox has been placed.");
         return 1;
     }
-    if (strcmp(text, "/clearfight") == 0 || strcmp(text, "/unskull") == 0) {
+    if (strcmp(text, "/clearfight") == 0 || strcmp(text, "/unskull") == 0 || strcmp(text, "/pk clear") == 0) {
         s->skull = SKULL_NONE;
         s->infight_deadline_ms = 0;
+        s->attacked_by_players_mask = 0;
         send_icons(s);
         broadcast_creature_skull(s);
         send_text(s, MESSAGE_EVENT_DEFAULT, "Combat status and skulls cleared.");
         return 1;
     }
-    if (strcmp(text, "/bless") == 0) {
+    if (strcmp(text, "/bless") == 0 || strcmp(text, "/bless all") == 0) {
         s->blessings = BLESSING_ALL;
         if (s->player_index < ACCOUNT_COUNT &&
             s->world->characters[s->player_index].initialized) {
@@ -4500,7 +4521,7 @@ static int handle_slash_command(GameSession* s, const char* text)
         send_text(s, MESSAGE_EVENT_DEFAULT, "You have been blessed with all 5 sacred blessings.");
         return 1;
     }
-    if (strcmp(text, "/unbless") == 0) {
+    if (strcmp(text, "/unbless") == 0 || strcmp(text, "/bless remove") == 0) {
         s->blessings = BLESSING_NONE;
         if (s->player_index < ACCOUNT_COUNT &&
             s->world->characters[s->player_index].initialized) {
@@ -4573,8 +4594,27 @@ static int handle_slash_command(GameSession* s, const char* text)
                 it->type = ITEM_LETTER_STAMPED;
                 stamped++;
             }
+            if (s->inventory.store && inventory_item_is_container(it) &&
+                it->container < INVENTORY_CONTAINER_COUNT &&
+                s->inventory.store->containers[it->container].used) {
+                InventoryContainer* c = &s->inventory.store->containers[it->container];
+                for (uint8_t i = 0; i < c->size; ++i) {
+                    if (c->items[i].type == ITEM_PARCEL_UNSTAMPED) {
+                        c->items[i].type = ITEM_PARCEL_STAMPED;
+                        stamped++;
+                    } else if (c->items[i].type == ITEM_LETTER_UNSTAMPED) {
+                        c->items[i].type = ITEM_LETTER_STAMPED;
+                        stamped++;
+                    }
+                }
+            }
         }
         if (stamped) {
+            NetMsgWriter cw;
+            out_begin(&cw);
+            append_container_window_sync(s, &cw, 1);
+            inventory_write_state(&s->inventory, &cw);
+            out_send(s, &cw);
             send_text(s, MESSAGE_EVENT_DEFAULT, "You stamped your parcel/letter.");
         } else {
             send_text(s, MESSAGE_EVENT_DEFAULT, "You do not have any unstamped parcels or letters in your inventory.");
@@ -4910,8 +4950,11 @@ static int handle_slash_command(GameSession* s, const char* text)
         int fi = 0;
         while (fi < s->world->floor_count) {
             FloorItem* fl = &s->world->floor_items[fi];
-            if (!house_is_tile_inside(fl->x, fl->y, fl->z)) {
+            House* h = house_find_by_tile(fl->x, fl->y, fl->z);
+            if (!h || !h->owner[0]) {
+                int rx = fl->x, ry = fl->y, rz = fl->z;
                 floor_remove_world(s->world, fi);
+                broadcast_tile_refresh(s->world, rx, ry, rz, 0);
             } else {
                 fi++;
             }
@@ -5487,7 +5530,34 @@ static int handle_debug_command(GameSession* s, const char* text)
             send_text(s, MESSAGE_EVENT_DEFAULT, msg);
             return 1;
         }
-        /* 7. !spells / /spells */
+        /* 7. !spells / /spells and !learnspell / /learnspell */
+        if (strncasecmp(cmd, "learnspell", 10) == 0 &&
+            (cmd[10] == '\0' || cmd[10] == ' ' || cmd[10] == '\t')) {
+            char sp_arg[48];
+            if (!extract_spell_or_cmd_arg(cmd, 10, sp_arg, sizeof(sp_arg))) {
+                send_text(s, MESSAGE_FAILURE, "Usage: !learnspell <spell words/name/all>");
+                return 1;
+            }
+            int learned = 0;
+            for (uint16_t sid = 1; sid < 120; ++sid) {
+                const char* sname = npc_spell_name(sid);
+                const char* swords = npc_spell_words(sid);
+                if (!sname) continue;
+                if (strcasecmp(sp_arg, "all") == 0 ||
+                    strcasecmp(sp_arg, sname) == 0 ||
+                    (swords && strcasecmp(sp_arg, swords) == 0) ||
+                    atoi(sp_arg) == (int)sid) {
+                    player_learn_spell(s, (uint8_t)sid);
+                    learned++;
+                }
+            }
+            if (learned > 0) {
+                send_text(s, MESSAGE_EVENT_DEFAULT, "You have learned the spell.");
+            } else {
+                send_text(s, MESSAGE_FAILURE, "Spell not found.");
+            }
+            return 1;
+        }
         if (strcasecmp(cmd, "spells") == 0) {
             int scount = 0;
             for (uint16_t sid = 1; sid < 120; ++sid) {
@@ -9066,7 +9136,8 @@ static void handle_use_item(GameSession* s, NetMsgReader* r, uint32_t now)
                          is_spellbook_item(fl->item.type) ||
                          is_writable_book_or_scroll(fl->item.type) ||
                          world_map_item_is_rotatable(fl->item.type) ||
-                         fl->item.type == 2772 || fl->item.type == 2773)) {
+                         fl->item.type == 2772 || fl->item.type == 2773 ||
+                         fl->item.type == 3481 || fl->item.type == 3482)) {
                         index = fi;
                         break;
                     }
@@ -9558,7 +9629,7 @@ static void handle_use_item_ex(GameSession* s, NetMsgReader* r, uint32_t now)
     uint8_t target_stack = nmr_u8(r);
 
     int is_self_target = (to_x == 0xFFFF || (to_x == s->x && to_y == s->y && to_z == s->z));
-    if (is_self_target) {
+    if (to_x == 0xFFFF && (is_rune_item(source_id) || target_id == 99)) {
         to_x = s->x;
         to_y = s->y;
         to_z = s->z;
@@ -10301,8 +10372,13 @@ static void handle_use_item_ex(GameSession* s, NetMsgReader* r, uint32_t now)
                     }
                 }
             }
-            broadcast_magic_effect(s, to_x, to_y, to_z, EFFECT_PUFF);
-            broadcast_tile_refresh(s->world, to_x, to_y, to_z, 0);
+            int eff_x = (to_x == 0xFFFF) ? s->x : to_x;
+            int eff_y = (to_x == 0xFFFF) ? s->y : to_y;
+            int eff_z = (to_x == 0xFFFF) ? s->z : to_z;
+            broadcast_magic_effect(s, eff_x, eff_y, eff_z, EFFECT_PUFF);
+            if (to_x != 0xFFFF) {
+                broadcast_tile_refresh(s->world, to_x, to_y, to_z, 0);
+            }
             send_text(s, MESSAGE_EVENT_DEFAULT, "You make dough.");
             return;
         }
@@ -10569,6 +10645,12 @@ static void handle_look(GameSession* s, NetMsgReader* r)
     if (r->error) {
         return;
     }
+    uint16_t sprite_id = 0;
+    uint8_t stackpos = 0xFF;
+    if (r->len - r->pos >= 3) {
+        sprite_id = nmr_u16(r);
+        stackpos = nmr_u8(r);
+    }
 
     sync_container_windows(s, 0);
     if (!s->active || !s->logged_in) {
@@ -10598,9 +10680,26 @@ static void handle_look(GameSession* s, NetMsgReader* r)
             return;
         }
 
-        /* Opcode 0x8C in the classic protocol contains only a position. The
-         * server therefore resolves the authoritative top-visible thing. */
         const TileThing* thing = &things[count - 1];
+        if (sprite_id == 99) {
+            if (stackpos < count &&
+                (things[stackpos].kind == TILE_THING_PLAYER ||
+                 things[stackpos].kind == TILE_THING_MONSTER ||
+                 things[stackpos].kind == TILE_THING_NPC)) {
+                thing = &things[stackpos];
+            } else {
+                for (int i = count - 1; i >= 0; --i) {
+                    if (things[i].kind == TILE_THING_PLAYER ||
+                        things[i].kind == TILE_THING_MONSTER ||
+                        things[i].kind == TILE_THING_NPC) {
+                        thing = &things[i];
+                        break;
+                    }
+                }
+            }
+        } else if (stackpos < count) {
+            thing = &things[stackpos];
+        }
         char text[1400];
         if (thing->kind == TILE_THING_PLAYER) {
             const GameSession* subject = &s->world->sessions[thing->index];
@@ -10617,7 +10716,7 @@ static void handle_look(GameSession* s, NetMsgReader* r)
             default: break;
             }
             const char* subj_pronoun = (subject == s) ? "You are" :
-                ((subject->looktype >= 136 && subject->looktype <= 139) ? "She is" : "He is");
+                ((subject->looktype >= 136 && subject->looktype <= 142) ? "She is" : "He is");
             if (subject == s) {
                 snprintf(text, sizeof(text), "You see yourself (Level %u). %s %s.",
                          (unsigned)subject->level, subj_pronoun, voc_str);
@@ -11231,14 +11330,17 @@ static void leave_party_internal(GameSession* s)
 
     if (s->party_leader_slot == s->slot) {
         uint8_t new_leader_slot = 0xFF;
+        int other_members = 0;
         for (int i = 0; i < world->session_count; ++i) {
             GameSession* other = &world->sessions[i];
             if (other != s && other->active && other->logged_in && other->party_leader_slot == s->slot) {
-                new_leader_slot = (uint8_t)i;
-                break;
+                if (new_leader_slot == 0xFF) {
+                    new_leader_slot = (uint8_t)i;
+                }
+                other_members++;
             }
         }
-        if (new_leader_slot != 0xFF) {
+        if (other_members >= 2 && new_leader_slot != 0xFF) {
             for (int i = 0; i < world->session_count; ++i) {
                 GameSession* other = &world->sessions[i];
                 if (other->active && other->logged_in && other->party_leader_slot == s->slot) {
@@ -12654,13 +12756,14 @@ static void handle_packet(GameSession* s, const uint8_t* in, int inlen, uint32_t
         uint8_t body = nmr_u8(&r);
         uint8_t legs = nmr_u8(&r);
         uint8_t feet = nmr_u8(&r);
-        if (!r.error && ((looktype >= 128 && looktype <= 131) ||
-                         (looktype >= 136 && looktype <= 139))) {
+        if (!r.error && ((looktype >= 128 && looktype <= 134) ||
+                         (looktype >= 136 && looktype <= 142))) {
             s->looktype = looktype;
             s->look_head = head;
             s->look_body = body;
             s->look_legs = legs;
             s->look_feet = feet;
+            s->illusion_until_ms = 0;
             if (s->player_index < ACCOUNT_COUNT && s->world->characters[s->player_index].initialized) {
                 s->world->characters[s->player_index].looktype = s->looktype;
             }
