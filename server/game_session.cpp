@@ -5871,6 +5871,51 @@ static int handle_debug_command(GameSession* s, const char* text)
     return 0;
 }
 
+static GameSession* find_online_player_by_name(GameWorld* world, const char* name)
+{
+    if (!world || !name || !name[0]) {
+        return 0;
+    }
+    for (int i = 0; i < world->session_count; ++i) {
+        GameSession* p = &world->sessions[i];
+        if (p->active && p->logged_in && !p->dead &&
+            strcasecmp(p->name, name) == 0) {
+            return p;
+        }
+    }
+    return 0;
+}
+
+static void cure_player_paralysis(GameSession* p)
+{
+    if (p && p->paralyze_until_ms) {
+        p->paralyze_until_ms = 0;
+        p->speed = calculate_player_speed(p);
+        broadcast_speed(p);
+        send_icons(p);
+    }
+}
+
+static int spell_fail_puff(GameSession* s, const char* msg)
+{
+    send_text(s, MESSAGE_EVENT_DEFAULT, msg);
+    if (s->active && s->logged_in) {
+        broadcast_magic_effect(s, s->x, s->y, s->z, EFFECT_PUFF);
+    }
+    return 1;
+}
+
+static int spell_check_exhaust_and_mana(GameSession* s, uint32_t now, uint16_t mana_cost)
+{
+    if ((int32_t)(now - s->next_spell_ms) < 0) {
+        return spell_fail_puff(s, "You are exhausted.");
+    }
+    if (s->mana < mana_cost) {
+        return spell_fail_puff(s, "You do not have enough mana.");
+    }
+    return 0;
+}
+
 static int handle_spell(GameSession* s, const char* text, uint32_t now)
 {
     /* Find Person: exiva "Player" or exiva Player */
@@ -5880,29 +5925,12 @@ static int handle_spell(GameSession* s, const char* text, uint32_t now)
         if (!extract_spell_or_cmd_arg(text, 5, target_name, sizeof(target_name))) {
             return 0;
         }
-        if ((int32_t)(now - s->next_spell_ms) < 0) {
-            send_text(s, MESSAGE_EVENT_DEFAULT, "You are exhausted.");
-            broadcast_magic_effect(s, s->x, s->y, s->z, EFFECT_PUFF);
+        if (spell_check_exhaust_and_mana(s, now, 20)) {
             return 1;
         }
-        if (s->mana < 20) {
-            send_text(s, MESSAGE_EVENT_DEFAULT, "You do not have enough mana.");
-            broadcast_magic_effect(s, s->x, s->y, s->z, EFFECT_PUFF);
-            return 1;
-        }
-        GameSession* target = 0;
-        for (int i = 0; i < s->world->session_count; ++i) {
-            GameSession* p = &s->world->sessions[i];
-            if (p->active && p->logged_in && !p->dead &&
-                strcasecmp(p->name, target_name) == 0) {
-                target = p;
-                break;
-            }
-        }
+        GameSession* target = find_online_player_by_name(s->world, target_name);
         if (!target) {
-            send_text(s, MESSAGE_EVENT_DEFAULT, "A player with this name is not online.");
-            broadcast_magic_effect(s, s->x, s->y, s->z, EFFECT_PUFF);
-            return 1;
+            return spell_fail_puff(s, "A player with this name is not online.");
         }
         s->mana = (uint16_t)(s->mana - 20);
         s->next_spell_ms = now + SPELL_EXHAUSTION_MS;
@@ -5965,43 +5993,21 @@ static int handle_spell(GameSession* s, const char* text, uint32_t now)
         if (!extract_spell_or_cmd_arg(text, 9, target_name, sizeof(target_name))) {
             return 0;
         }
-        if ((int32_t)(now - s->next_spell_ms) < 0) {
-            send_text(s, MESSAGE_EVENT_DEFAULT, "You are exhausted.");
-            broadcast_magic_effect(s, s->x, s->y, s->z, EFFECT_PUFF);
+        if (spell_check_exhaust_and_mana(s, now, 70)) {
             return 1;
         }
-        if (s->mana < 70) {
-            send_text(s, MESSAGE_EVENT_DEFAULT, "You do not have enough mana.");
-            broadcast_magic_effect(s, s->x, s->y, s->z, EFFECT_PUFF);
-            return 1;
-        }
-        GameSession* target = 0;
-        for (int i = 0; i < s->world->session_count; ++i) {
-            GameSession* p = &s->world->sessions[i];
-            if (p->active && p->logged_in && !p->dead &&
-                strcasecmp(p->name, target_name) == 0) {
-                target = p;
-                break;
-            }
-        }
+        GameSession* target = find_online_player_by_name(s->world, target_name);
         if (!target || target->z != s->z ||
             abs((int)target->x - (int)s->x) > 7 ||
             abs((int)target->y - (int)s->y) > 7) {
-            send_text(s, MESSAGE_EVENT_DEFAULT, "Player is not in range.");
-            broadcast_magic_effect(s, s->x, s->y, s->z, EFFECT_PUFF);
-            return 1;
+            return spell_fail_puff(s, "Player is not in range.");
         }
         s->mana = (uint16_t)(s->mana - 70);
         s->next_spell_ms = now + SPELL_EXHAUSTION_MS;
         uint32_t heal = 120u + (uint32_t)s->level * 2u;
         uint32_t nhp = (uint32_t)target->health + heal;
         target->health = (uint16_t)(nhp < target->max_health ? nhp : target->max_health);
-        if (target->paralyze_until_ms) {
-            target->paralyze_until_ms = 0;
-            target->speed = calculate_player_speed(target);
-            broadcast_speed(target);
-            send_icons(target);
-        }
+        cure_player_paralysis(target);
         broadcast_health(target);
         send_stats(target);
         send_spatial_speech(s, TALKTYPE_SAY, text);
@@ -6017,14 +6023,7 @@ static int handle_spell(GameSession* s, const char* text, uint32_t now)
         if (!extract_spell_or_cmd_arg(text, 9, arg, sizeof(arg))) {
             return 0;
         }
-        if ((int32_t)(now - s->next_spell_ms) < 0) {
-            send_text(s, MESSAGE_EVENT_DEFAULT, "You are exhausted.");
-            broadcast_magic_effect(s, s->x, s->y, s->z, EFFECT_PUFF);
-            return 1;
-        }
-        if (s->mana < 50) {
-            send_text(s, MESSAGE_EVENT_DEFAULT, "You do not have enough mana.");
-            broadcast_magic_effect(s, s->x, s->y, s->z, EFFECT_PUFF);
+        if (spell_check_exhaust_and_mana(s, now, 50)) {
             return 1;
         }
         int dx = 0, dy = 0;
@@ -6032,9 +6031,7 @@ static int handle_spell(GameSession* s, const char* text, uint32_t now)
         int nz = (strcasecmp(arg, "up") == 0) ? ((int)s->z - 1)
                : (strcasecmp(arg, "down") == 0) ? ((int)s->z + 1) : -1;
         if (nz < 0 || nz > 15 || !teleport_player(s, (int)s->x + dx, (int)s->y + dy, nz)) {
-            send_text(s, MESSAGE_EVENT_DEFAULT, "Sorry, not possible.");
-            broadcast_magic_effect(s, s->x, s->y, s->z, EFFECT_PUFF);
-            return 1;
+            return spell_fail_puff(s, "Sorry, not possible.");
         }
         s->mana = (uint16_t)(s->mana - 50);
         s->next_spell_ms = now + SPELL_EXHAUSTION_MS;
@@ -6046,14 +6043,7 @@ static int handle_spell(GameSession* s, const char* text, uint32_t now)
 
     /* Magic Rope: exani tera */
     if (strcasecmp(text, "exani tera") == 0) {
-        if ((int32_t)(now - s->next_spell_ms) < 0) {
-            send_text(s, MESSAGE_EVENT_DEFAULT, "You are exhausted.");
-            broadcast_magic_effect(s, s->x, s->y, s->z, EFFECT_PUFF);
-            return 1;
-        }
-        if (s->mana < 20) {
-            send_text(s, MESSAGE_EVENT_DEFAULT, "You do not have enough mana.");
-            broadcast_magic_effect(s, s->x, s->y, s->z, EFFECT_PUFF);
+        if (spell_check_exhaust_and_mana(s, now, 20)) {
             return 1;
         }
         int has_rope_spot = 0;
@@ -6068,9 +6058,7 @@ static int handle_spell(GameSession* s, const char* text, uint32_t now)
             }
         }
         if (!has_rope_spot || !teleport_player(s, s->x, (int)s->y + 1, (int)s->z - 1)) {
-            send_text(s, MESSAGE_EVENT_DEFAULT, "Sorry, not possible.");
-            broadcast_magic_effect(s, s->x, s->y, s->z, EFFECT_PUFF);
-            return 1;
+            return spell_fail_puff(s, "Sorry, not possible.");
         }
         s->mana = (uint16_t)(s->mana - 20);
         s->next_spell_ms = now + SPELL_EXHAUSTION_MS;
@@ -6087,14 +6075,7 @@ static int handle_spell(GameSession* s, const char* text, uint32_t now)
         if (!extract_spell_or_cmd_arg(text, 13, mname, sizeof(mname))) {
             return 0;
         }
-        if ((int32_t)(now - s->next_spell_ms) < 0) {
-            send_text(s, MESSAGE_EVENT_DEFAULT, "You are exhausted.");
-            broadcast_magic_effect(s, s->x, s->y, s->z, EFFECT_PUFF);
-            return 1;
-        }
-        if (s->mana < 100) {
-            send_text(s, MESSAGE_EVENT_DEFAULT, "You do not have enough mana.");
-            broadcast_magic_effect(s, s->x, s->y, s->z, EFFECT_PUFF);
+        if (spell_check_exhaust_and_mana(s, now, 100)) {
             return 1;
         }
         const MonsterDefinition* mdef = monster_catalog_find_name(mname);
@@ -6102,9 +6083,7 @@ static int handle_spell(GameSession* s, const char* text, uint32_t now)
             mdef = monster_catalog_fallback();
         }
         if (!mdef || (mdef->outfit.look_type == 0 && mdef->outfit.look_item == 0)) {
-            send_text(s, MESSAGE_EVENT_DEFAULT, "Sorry, not possible.");
-            broadcast_magic_effect(s, s->x, s->y, s->z, EFFECT_PUFF);
-            return 1;
+            return spell_fail_puff(s, "Sorry, not possible.");
         }
         s->mana = (uint16_t)(s->mana - 100);
         s->next_spell_ms = now + SPELL_EXHAUSTION_MS;
@@ -6127,23 +6106,17 @@ static int handle_spell(GameSession* s, const char* text, uint32_t now)
             return 0;
         }
         if ((int32_t)(now - s->next_spell_ms) < 0) {
-            send_text(s, MESSAGE_EVENT_DEFAULT, "You are exhausted.");
-            broadcast_magic_effect(s, s->x, s->y, s->z, EFFECT_PUFF);
-            return 1;
+            return spell_fail_puff(s, "You are exhausted.");
         }
         const MonsterDefinition* mdef = monster_catalog_find_name(mname);
         if (!mdef && (strcasecmp(mname, "rat") == 0)) {
             mdef = monster_catalog_fallback();
         }
         if (!mdef || mdef->summon_cost == 0) {
-            send_text(s, MESSAGE_EVENT_DEFAULT, "You cannot summon this creature.");
-            broadcast_magic_effect(s, s->x, s->y, s->z, EFFECT_PUFF);
-            return 1;
+            return spell_fail_puff(s, "You cannot summon this creature.");
         }
         if (s->mana < mdef->summon_cost) {
-            send_text(s, MESSAGE_EVENT_DEFAULT, "You do not have enough mana.");
-            broadcast_magic_effect(s, s->x, s->y, s->z, EFFECT_PUFF);
-            return 1;
+            return spell_fail_puff(s, "You do not have enough mana.");
         }
         uint8_t master_summons = 0;
         for (int i = 0; i < MAX_MONSTERS; ++i) {
@@ -6152,15 +6125,11 @@ static int handle_spell(GameSession* s, const char* text, uint32_t now)
             }
         }
         if (master_summons >= 2) {
-            send_text(s, MESSAGE_EVENT_DEFAULT, "You cannot summon more creatures.");
-            broadcast_magic_effect(s, s->x, s->y, s->z, EFFECT_PUFF);
-            return 1;
+            return spell_fail_puff(s, "You cannot summon more creatures.");
         }
         uint8_t spawned = 0;
         if (!spawn_monsters_ext(s, mdef, 1, &spawned, now, s->slot)) {
-            send_text(s, MESSAGE_EVENT_DEFAULT, "There is not enough room.");
-            broadcast_magic_effect(s, s->x, s->y, s->z, EFFECT_PUFF);
-            return 1;
+            return spell_fail_puff(s, "There is not enough room.");
         }
         s->mana = (uint16_t)(s->mana - mdef->summon_cost);
         s->next_spell_ms = now + SPELL_EXHAUSTION_MS;
@@ -6178,11 +6147,7 @@ static int handle_spell(GameSession* s, const char* text, uint32_t now)
         return 0;
     }
     if (spell->kind == SPELL_RUNE_CONJURE && s->level < spell->min_level) {
-        send_text(s, MESSAGE_EVENT_DEFAULT, "You do not have enough level to cast this spell.");
-        if (s->active && s->logged_in) {
-            broadcast_magic_effect(s, s->x, s->y, s->z, EFFECT_PUFF);
-        }
-        return 1;
+        return spell_fail_puff(s, "You do not have enough level to cast this spell.");
     }
     InventoryItem* hand_blank = 0;
     if (spell->kind == SPELL_RUNE_CONJURE) {
@@ -6191,25 +6156,10 @@ static int handle_spell(GameSession* s, const char* text, uint32_t now)
         } else if (s->inventory.slots[6].type == 3147) {
             hand_blank = &s->inventory.slots[6];
         } else if (inventory_count_item(&s->inventory, 3147) == 0) {
-            send_text(s, MESSAGE_EVENT_DEFAULT, "You need a blank rune to cast this spell.");
-            if (s->active && s->logged_in) {
-                broadcast_magic_effect(s, s->x, s->y, s->z, EFFECT_PUFF);
-            }
-            return 1;
+            return spell_fail_puff(s, "You need a blank rune to cast this spell.");
         }
     }
-    if ((int32_t)(now - s->next_spell_ms) < 0) {
-        send_text(s, MESSAGE_EVENT_DEFAULT, "You are exhausted.");
-        if (s->active && s->logged_in) {
-            broadcast_magic_effect(s, s->x, s->y, s->z, EFFECT_PUFF);
-        }
-        return 1;
-    }
-    if (s->mana < spell->mana_cost) {
-        send_text(s, MESSAGE_EVENT_DEFAULT, "You do not have enough mana.");
-        if (s->active && s->logged_in) {
-            broadcast_magic_effect(s, s->x, s->y, s->z, EFFECT_PUFF);
-        }
+    if (spell_check_exhaust_and_mana(s, now, spell->mana_cost)) {
         return 1;
     }
 
@@ -6227,12 +6177,7 @@ static int handle_spell(GameSession* s, const char* text, uint32_t now)
         }
         refresh_player_light(s);
     } else if (spell->kind == SPELL_HEAL) {
-        if (s->paralyze_until_ms) {
-            s->paralyze_until_ms = 0;
-            s->speed = calculate_player_speed(s);
-            broadcast_speed(s);
-            send_icons(s);
-        }
+        cure_player_paralysis(s);
         unsigned health = (unsigned)s->health + spell->power;
         uint16_t healed = (uint16_t)(health < s->max_health ? health : s->max_health);
         if (healed != s->health) {
@@ -6254,11 +6199,7 @@ static int handle_spell(GameSession* s, const char* text, uint32_t now)
     } else if (spell->kind == SPELL_ANTIDOTE) {
         s->poison_ticks = 0;
         s->poison_damage = 0;
-        if (s->paralyze_until_ms) {
-            s->paralyze_until_ms = 0;
-            s->speed = calculate_player_speed(s);
-            broadcast_speed(s);
-        }
+        cure_player_paralysis(s);
         broadcast_magic_effect(s, s->x, s->y, s->z, spell->effect);
         send_icons(s);
     } else if (spell->kind == SPELL_HASTE) {
@@ -6337,6 +6278,7 @@ static int handle_spell(GameSession* s, const char* text, uint32_t now)
                 broadcast_magic_effect(s, tx, ty, s->z, spell->effect);
                 GameSession* p = find_player_at(s->world, tx, ty, s->z);
                 if (p) {
+                    cure_player_paralysis(p);
                     uint32_t nhp = (uint32_t)p->health + heal;
                     p->health = (uint16_t)(nhp < p->max_health ? nhp : p->max_health);
                     broadcast_health(p);
@@ -6445,15 +6387,7 @@ static void handle_say(GameSession* s, NetMsgReader* r)
     }
 
     if (type == TALKTYPE_PRIVATE || type == TALKTYPE_PRIVATE_RED) {
-        GameSession* target = NULL;
-        for (int i = 0; i < s->world->session_count; ++i) {
-            GameSession* p = &s->world->sessions[i];
-            if (p->active && p->logged_in && !p->dead &&
-                strcasecmp(p->name, receiver) == 0) {
-                target = p;
-                break;
-            }
-        }
+        GameSession* target = find_online_player_by_name(s->world, receiver);
         if (!target) {
             send_text(s, MESSAGE_FAILURE, "A player with this name is not online.");
             return;
@@ -9729,8 +9663,8 @@ static void handle_use_item_ex(GameSession* s, NetMsgReader* r, uint32_t now)
             return;
         }
 
-        /* 1. Ultimate Healing (UH - 3160) */
-        if (source_id == 3160) {
+        /* 1. Ultimate Healing (UH - 3160) & Intense Healing (IH - 3152) */
+        if (source_id == 3160 || source_id == 3152) {
             GameSession* target_player = find_player_at(s->world, to_x, to_y, to_z);
             int mslot = -1;
             Monster* target_monster = target_player ? 0 : find_monster_at(s->world, to_x, to_y, to_z, &mslot);
@@ -9738,21 +9672,15 @@ static void handle_use_item_ex(GameSession* s, NetMsgReader* r, uint32_t now)
                 target_player = s;
                 to_x = s->x; to_y = s->y; to_z = s->z;
             }
-            uint16_t heal = (uint16_t)(250 + s->level * 2);
+            uint16_t heal = (source_id == 3160)
+                ? (uint16_t)(250 + s->level * 2)
+                : (uint16_t)(100 + s->level);
             if (target_player) {
-                if (target_player->paralyze_until_ms) {
-                    target_player->paralyze_until_ms = 0;
-                    target_player->speed = calculate_player_speed(target_player);
-                    broadcast_speed(target_player);
-                    send_icons(target_player);
-                }
+                cure_player_paralysis(target_player);
                 unsigned hp = (unsigned)target_player->health + heal;
                 target_player->health = (uint16_t)(hp < target_player->max_health ? hp : target_player->max_health);
                 broadcast_health(target_player);
-                NetMsgWriter stat_w;
-                out_begin(&stat_w);
-                add_stats(&stat_w, target_player);
-                out_send(target_player, &stat_w);
+                send_stats(target_player);
                 broadcast_magic_effect(s, target_player->x, target_player->y, target_player->z, EFFECT_MAGIC_ENERGY);
             } else if (target_monster) {
                 unsigned hp = target_monster->health + heal;
@@ -9865,40 +9793,6 @@ static void handle_use_item_ex(GameSession* s, NetMsgReader* r, uint32_t now)
                 }
             }
         }
-        /* 8. Intense Healing (IH - 3152) */
-        else if (source_id == 3152) {
-            GameSession* target_player = find_player_at(s->world, to_x, to_y, to_z);
-            int mslot = -1;
-            Monster* target_monster = target_player ? 0 : find_monster_at(s->world, to_x, to_y, to_z, &mslot);
-            if (!target_player && !target_monster) {
-                target_player = s;
-                to_x = s->x; to_y = s->y; to_z = s->z;
-            }
-            uint16_t heal = (uint16_t)(100 + s->level);
-            if (target_player) {
-                if (target_player->paralyze_until_ms) {
-                    target_player->paralyze_until_ms = 0;
-                    target_player->speed = calculate_player_speed(target_player);
-                    broadcast_speed(target_player);
-                    send_icons(target_player);
-                }
-                unsigned hp = (unsigned)target_player->health + heal;
-                target_player->health = (uint16_t)(hp < target_player->max_health ? hp : target_player->max_health);
-                broadcast_health(target_player);
-                NetMsgWriter stat_w;
-                out_begin(&stat_w);
-                add_stats(&stat_w, target_player);
-                out_send(target_player, &stat_w);
-                broadcast_magic_effect(s, target_player->x, target_player->y, target_player->z, EFFECT_MAGIC_ENERGY);
-            } else if (target_monster) {
-                unsigned hp = target_monster->health + heal;
-                const MonsterDefinition* mdef = target_monster->definition ? target_monster->definition : monster_catalog_fallback();
-                uint32_t max_hp = mdef ? (uint32_t)mdef->max_hit_points : 100;
-                target_monster->health = (hp < max_hp ? hp : max_hp);
-                broadcast_monster_health(s->world, target_monster);
-                broadcast_magic_effect(s, target_monster->x, target_monster->y, target_monster->z, EFFECT_MAGIC_ENERGY);
-            }
-        }
         /* 9. Antidote Rune (3153) */
         else if (source_id == 3153) {
             GameSession* target_player = find_player_at(s->world, to_x, to_y, to_z);
@@ -9908,88 +9802,44 @@ static void handle_use_item_ex(GameSession* s, NetMsgReader* r, uint32_t now)
             }
             target_player->poison_ticks = 0;
             target_player->poison_damage = 0;
-            if (target_player->paralyze_until_ms) {
-                target_player->paralyze_until_ms = 0;
-                target_player->speed = calculate_player_speed(target_player);
-                broadcast_speed(target_player);
-            }
+            cure_player_paralysis(target_player);
             send_icons(target_player);
             broadcast_magic_effect(s, target_player->x, target_player->y, target_player->z, 12);
         }
-        /* 10. Fire Field (3188) */
-        else if (source_id == 3188) {
-            broadcast_distance_shoot(s, s->x, s->y, s->z, to_x, to_y, to_z, MISSILE_FIRE);
-            broadcast_magic_effect(s, to_x, to_y, to_z, EFFECT_FIRE_AREA);
-            if (!create_ground_field(s, to_x, to_y, to_z, 2118, now)) {
-                send_text(s, MESSAGE_EVENT_DEFAULT, "Sorry, not possible.");
-                return;
-            }
-        }
-        /* 11. Poison Field (3172) */
-        else if (source_id == 3172) {
-            broadcast_distance_shoot(s, s->x, s->y, s->z, to_x, to_y, to_z, 10);
-            broadcast_magic_effect(s, to_x, to_y, to_z, 14);
-            if (!create_ground_field(s, to_x, to_y, to_z, 2121, now)) {
-                send_text(s, MESSAGE_EVENT_DEFAULT, "Sorry, not possible.");
-                return;
-            }
-        }
-        /* 12. Energy Field (3164) */
-        else if (source_id == 3164) {
-            broadcast_distance_shoot(s, s->x, s->y, s->z, to_x, to_y, to_z, MISSILE_ENERGY);
-            broadcast_magic_effect(s, to_x, to_y, to_z, 11);
-            if (!create_ground_field(s, to_x, to_y, to_z, 2122, now)) {
-                send_text(s, MESSAGE_EVENT_DEFAULT, "Sorry, not possible.");
-                return;
-            }
-        }
-        /* 13. Fire Bomb (3192) */
-        else if (source_id == 3192) {
-            broadcast_distance_shoot(s, s->x, s->y, s->z, to_x, to_y, to_z, MISSILE_FIRE);
-            broadcast_magic_effect(s, to_x, to_y, to_z, EFFECT_FIRE_AREA);
-            for (int dy = -1; dy <= 1; ++dy) {
-                for (int dx = -1; dx <= 1; ++dx) {
-                    create_ground_field(s, to_x + dx, to_y + dy, to_z, 2118, now);
+        /* 10-15. Fire/Poison/Energy Field (3188, 3172, 3164) & Bomb (3192, 3173, 3149) */
+        else if (source_id == 3188 || source_id == 3172 || source_id == 3164 ||
+                 source_id == 3192 || source_id == 3173 || source_id == 3149) {
+            int is_bomb = (source_id == 3192 || source_id == 3173 || source_id == 3149);
+            int is_fire = (source_id == 3188 || source_id == 3192);
+            int is_poison = (source_id == 3172 || source_id == 3173);
+            uint8_t missile = is_fire ? MISSILE_FIRE : (is_poison ? 10 : MISSILE_ENERGY);
+            uint8_t fx = is_fire ? EFFECT_FIRE_AREA : (is_poison ? 14 : 11);
+            uint16_t field_id = is_fire ? 2118 : (is_poison ? 2121 : 2122);
+            broadcast_distance_shoot(s, s->x, s->y, s->z, to_x, to_y, to_z, missile);
+            broadcast_magic_effect(s, to_x, to_y, to_z, fx);
+            if (!is_bomb) {
+                if (!create_ground_field(s, to_x, to_y, to_z, field_id, now)) {
+                    send_text(s, MESSAGE_EVENT_DEFAULT, "Sorry, not possible.");
+                    return;
+                }
+            } else {
+                for (int dy = -1; dy <= 1; ++dy) {
+                    for (int dx = -1; dx <= 1; ++dx) {
+                        create_ground_field(s, to_x + dx, to_y + dy, to_z, field_id, now);
+                    }
                 }
             }
         }
-        /* 14. Poison Bomb (3173) */
-        else if (source_id == 3173) {
-            broadcast_distance_shoot(s, s->x, s->y, s->z, to_x, to_y, to_z, 10);
-            broadcast_magic_effect(s, to_x, to_y, to_z, 14);
-            for (int dy = -1; dy <= 1; ++dy) {
-                for (int dx = -1; dx <= 1; ++dx) {
-                    create_ground_field(s, to_x + dx, to_y + dy, to_z, 2121, now);
-                }
-            }
-        }
-        /* 15. Energy Bomb (3149) */
-        else if (source_id == 3149) {
-            broadcast_distance_shoot(s, s->x, s->y, s->z, to_x, to_y, to_z, MISSILE_ENERGY);
-            broadcast_magic_effect(s, to_x, to_y, to_z, 11);
-            for (int dy = -1; dy <= 1; ++dy) {
-                for (int dx = -1; dx <= 1; ++dx) {
-                    create_ground_field(s, to_x + dx, to_y + dy, to_z, 2122, now);
-                }
-            }
-        }
-        /* 16. Magic Wall (3180) */
-        else if (source_id == 3180) {
+        /* 16. Magic Wall (3180) & 17. Wild Growth (3156) */
+        else if (source_id == 3180 || source_id == 3156) {
+            uint16_t wall_id = (source_id == 3180) ? 2128 : 2130;
+            uint8_t fx = (source_id == 3180) ? 11 : 14;
             if (tile_has_creature_at(s->world, to_x, to_y, to_z) ||
-                !create_ground_field(s, to_x, to_y, to_z, 2128, now)) {
+                !create_ground_field(s, to_x, to_y, to_z, wall_id, now)) {
                 send_text(s, MESSAGE_EVENT_DEFAULT, "Sorry, not possible.");
                 return;
             }
-            broadcast_magic_effect(s, to_x, to_y, to_z, 11);
-        }
-        /* 17. Wild Growth (3156) */
-        else if (source_id == 3156) {
-            if (tile_has_creature_at(s->world, to_x, to_y, to_z) ||
-                !create_ground_field(s, to_x, to_y, to_z, 2130, now)) {
-                send_text(s, MESSAGE_EVENT_DEFAULT, "Sorry, not possible.");
-                return;
-            }
-            broadcast_magic_effect(s, to_x, to_y, to_z, 14);
+            broadcast_magic_effect(s, to_x, to_y, to_z, fx);
         }
         /* 18. Chameleon Rune (3178) */
         else if (source_id == 3178) {
@@ -10052,7 +9902,7 @@ static void handle_use_item_ex(GameSession* s, NetMsgReader* r, uint32_t now)
             broadcast_magic_effect(s, to_x, to_y, to_z, EFFECT_PUFF);
         }
 
-        /* Decrement rune charges or consume */
+        /* Decrement rune charges or consume (inventory or ground) */
         if (from_x == 0xFFFF) {
             InventoryItem* rune_item = inventory_find_mut(&s->inventory, from_x, from_y, from_z);
             if (rune_item) {
@@ -10066,6 +9916,22 @@ static void handle_use_item_ex(GameSession* s, NetMsgReader* r, uint32_t now)
                 append_container_window_sync(s, &inv_w, 1);
                 inventory_write_state(&s->inventory, &inv_w);
                 out_send(s, &inv_w);
+            }
+        } else {
+            GroundItemSource rsrc;
+            if (resolve_ground_source(s, from_x, from_y, from_z, from_stack, source_id, &rsrc)) {
+                if (rsrc.item.subtype > 1) {
+                    uint8_t next_sub = (uint8_t)(rsrc.item.subtype - 1);
+                    if (rsrc.floor_index >= 0) {
+                        s->world->floor_items[rsrc.floor_index].item.subtype = next_sub;
+                    } else if (rsrc.world_item_index >= 0) {
+                        world_map_set_subtype(from_x, from_y, from_z, (uint8_t)rsrc.world_item_index, next_sub);
+                    }
+                    broadcast_tile_refresh(s->world, from_x, from_y, from_z, 0);
+                } else {
+                    remove_ground_source(s, &rsrc, from_x, from_y, from_z, 1, now);
+                    broadcast_tile_refresh(s->world, from_x, from_y, from_z, 0);
+                }
             }
         }
         s->next_spell_ms = now + SPELL_EXHAUSTION_MS;
@@ -11257,16 +11123,7 @@ static void handle_open_privatelog(GameSession* s, NetMsgReader* r)
         return;
     }
 
-    GameSession* target = NULL;
-    int i;
-    for (i = 0; i < s->world->session_count; ++i) {
-        GameSession* p = &s->world->sessions[i];
-        if (p->active && p->logged_in && !p->dead &&
-            strcasecmp(p->name, receiver) == 0) {
-            target = p;
-            break;
-        }
-    }
+    GameSession* target = find_online_player_by_name(s->world, receiver);
     if (!target) {
         send_text(s, MESSAGE_FAILURE, "A player with this name is not online.");
         return;
@@ -15229,15 +15086,7 @@ int game_world_admin_update_player(GameWorld* world, const char* name,
     }
     const AccountRecord* acc = account_by_name(name);
     int player_index = acc ? (int)acc->player_index : -1;
-    GameSession* online = 0;
-    for (int i = 0; i < world->session_count; ++i) {
-        GameSession* s = &world->sessions[i];
-        if (s->active && s->logged_in && !s->dead &&
-            strcasecmp(s->name, name) == 0) {
-            online = s;
-            break;
-        }
-    }
+    GameSession* online = find_online_player_by_name(world, name);
     if (online) {
         if (vocation >= 0 && vocation <= 8) {
             online->vocation = (uint8_t)vocation;

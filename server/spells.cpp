@@ -35,6 +35,7 @@ static const SpellDefinition g_spells[] = {
     {"exevo pan",           120, SPELL_CONJURE_ITEM,     0, 12, 0,   0,       0u, 14, 3577,  2}, /* Create Food (2x Meat) */
     {"exevo con",           100, SPELL_CONJURE_ITEM,     0, 12, 0,   0,       0u, 13, 3447, 15}, /* Conjure Arrow */
     {"exevo con pox",       130, SPELL_CONJURE_ITEM,     0, 12, 0,   0,       0u, 16, 3448,  5}, /* Poisoned Arrow */
+    {"exevo con vis",       140, SPELL_CONJURE_ITEM,     0, 12, 0,   0,       0u, 17, 3446, 10}, /* Conjure Bolt */
     {"exevo con flam",      290, SPELL_CONJURE_ITEM,     0, 12, 0,   0,       0u, 25, 3449,  5}, /* Explosive Arrow */
     {"exevo con mort",      700, SPELL_CONJURE_ITEM,     0, 12, 0,   0,       0u, 59, 3450,  1}, /* Power Bolt */
 
