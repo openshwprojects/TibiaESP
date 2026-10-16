@@ -711,57 +711,43 @@ int house_leave(House* h, const char* current_owner)
     return 1;
 }
 
-int house_set_guests_string(House* h, const char* guest_names)
+static void parse_name_list(const char* src, char dst[][MAX_HOUSE_OWNER_LEN],
+                            uint8_t* out_count, uint8_t max_count)
 {
-    if (!h) return 0;
-    h->guest_count = 0;
-    if (!guest_names || !guest_names[0]) {
-        houses_save();
-        return 1;
-    }
+    if (!out_count) return;
+    *out_count = 0;
+    if (!src || !src[0]) return;
     char buf[MAX_DOOR_TEXT_LEN];
-    strncpy(buf, guest_names, sizeof(buf) - 1);
+    strncpy(buf, src, sizeof(buf) - 1);
     buf[sizeof(buf) - 1] = '\0';
     char* tok = strtok(buf, ",\n\r");
-    while (tok && h->guest_count < MAX_HOUSE_GUESTS) {
+    while (tok && *out_count < max_count) {
         trim_string(tok);
         if (tok[0]) {
-            strncpy(h->guests[h->guest_count], tok, sizeof(h->guests[0]) - 1);
-            h->guests[h->guest_count][sizeof(h->guests[0]) - 1] = '\0';
-            h->guest_count++;
+            strncpy(dst[*out_count], tok, MAX_HOUSE_OWNER_LEN - 1);
+            dst[*out_count][MAX_HOUSE_OWNER_LEN - 1] = '\0';
+            (*out_count)++;
         }
         tok = strtok(0, ",\n\r");
     }
-    houses_save();
-    return 1;
 }
 
-int house_set_subowners_string(House* h, const char* subowner_names)
+static void format_name_list(const char src[][MAX_HOUSE_OWNER_LEN], uint8_t count,
+                             char* out_buf, size_t out_cap)
 {
-    if (!h) return 0;
-    h->subowner_count = 0;
-    if (!subowner_names || !subowner_names[0]) {
-        houses_save();
-        return 1;
+    if (!out_buf || out_cap == 0) return;
+    out_buf[0] = '\0';
+    size_t pos = 0;
+    for (uint8_t i = 0; i < count && pos + 2 < out_cap; ++i) {
+        int n = snprintf(out_buf + pos, out_cap - pos, "%s%s",
+                         i > 0 ? "\n" : "", src[i]);
+        if (n <= 0) break;
+        size_t adv = (size_t)n;
+        pos = (pos + adv < out_cap) ? (pos + adv) : (out_cap - 1);
     }
-    char buf[MAX_DOOR_TEXT_LEN];
-    strncpy(buf, subowner_names, sizeof(buf) - 1);
-    buf[sizeof(buf) - 1] = '\0';
-    char* tok = strtok(buf, ",\n\r");
-    while (tok && h->subowner_count < MAX_HOUSE_SUBOWNERS) {
-        trim_string(tok);
-        if (tok[0]) {
-            strncpy(h->subowners[h->subowner_count], tok, sizeof(h->subowners[0]) - 1);
-            h->subowners[h->subowner_count][sizeof(h->subowners[0]) - 1] = '\0';
-            h->subowner_count++;
-        }
-        tok = strtok(0, ",\n\r");
-    }
-    houses_save();
-    return 1;
 }
 
-int house_set_door_string(House* h, int door_idx, const char* door_names)
+static int house_set_door_string_no_save(House* h, int door_idx, const char* door_names)
 {
     if (!h || door_idx < 0 || door_idx >= h->door_count) return 0;
     if (!door_names) {
@@ -769,34 +755,48 @@ int house_set_door_string(House* h, int door_idx, const char* door_names)
     } else {
         snprintf(h->doors[door_idx].allowed_names, sizeof(h->doors[door_idx].allowed_names), "%s", door_names);
     }
+    return 1;
+}
+
+int house_set_guests_string(House* h, const char* guest_names)
+{
+    if (!h) return 0;
+    parse_name_list(guest_names, h->guests, &h->guest_count, MAX_HOUSE_GUESTS);
+    houses_save();
+    return 1;
+}
+
+int house_set_subowners_string(House* h, const char* subowner_names)
+{
+    if (!h) return 0;
+    parse_name_list(subowner_names, h->subowners, &h->subowner_count, MAX_HOUSE_SUBOWNERS);
+    houses_save();
+    return 1;
+}
+
+int house_set_door_string(House* h, int door_idx, const char* door_names)
+{
+    if (!house_set_door_string_no_save(h, door_idx, door_names)) return 0;
     houses_save();
     return 1;
 }
 
 void house_get_guests_string(const House* h, char* out_buf, size_t out_cap)
 {
-    if (!out_buf || out_cap == 0) return;
-    out_buf[0] = '\0';
-    if (!h) return;
-    for (uint8_t i = 0; i < h->guest_count; ++i) {
-        if (i > 0) {
-            strncat(out_buf, "\n", out_cap - strlen(out_buf) - 1);
-        }
-        strncat(out_buf, h->guests[i], out_cap - strlen(out_buf) - 1);
+    if (!h) {
+        if (out_buf && out_cap > 0) out_buf[0] = '\0';
+        return;
     }
+    format_name_list(h->guests, h->guest_count, out_buf, out_cap);
 }
 
 void house_get_subowners_string(const House* h, char* out_buf, size_t out_cap)
 {
-    if (!out_buf || out_cap == 0) return;
-    out_buf[0] = '\0';
-    if (!h) return;
-    for (uint8_t i = 0; i < h->subowner_count; ++i) {
-        if (i > 0) {
-            strncat(out_buf, "\n", out_cap - strlen(out_buf) - 1);
-        }
-        strncat(out_buf, h->subowners[i], out_cap - strlen(out_buf) - 1);
+    if (!h) {
+        if (out_buf && out_cap > 0) out_buf[0] = '\0';
+        return;
     }
+    format_name_list(h->subowners, h->subowner_count, out_buf, out_cap);
 }
 
 void house_get_door_string(const House* h, int door_idx, char* out_buf, size_t out_cap)
@@ -813,6 +813,11 @@ int houses_save(void)
     if (!g_owners_file[0]) return 0;
     FILE* f = fopen(g_owners_file, "w");
     if (!f) return 0;
+#if defined(ESP_PLATFORM)
+    if (g_house_line_buf) {
+        setvbuf(f, g_house_line_buf, _IOFBF, 12288);
+    }
+#endif
 
     for (int i = 0; i < g_house_count; ++i) {
         const House* h = &g_houses[i];
@@ -852,6 +857,11 @@ int houses_load(void)
     if (!g_owners_file[0]) return 0;
     FILE* f = fopen(g_owners_file, "r");
     if (!f) return 0;
+#if defined(ESP_PLATFORM)
+    if (g_house_line_buf) {
+        setvbuf(f, g_house_line_buf, _IOFBF, 12288);
+    }
+#endif
 
     char line[512];
     House* curr = 0;
@@ -887,14 +897,14 @@ int houses_load(void)
             char* cb = strchr(p, '}');
             if (ob && cb && cb > ob) {
                 *cb = '\0';
-                house_set_guests_string(curr, ob + 1);
+                parse_name_list(ob + 1, curr->guests, &curr->guest_count, MAX_HOUSE_GUESTS);
             }
         } else if (curr && strncmp(p, "Subowners", 9) == 0) {
             char* ob = strchr(p, '{');
             char* cb = strchr(p, '}');
             if (ob && cb && cb > ob) {
                 *cb = '\0';
-                house_set_subowners_string(curr, ob + 1);
+                parse_name_list(ob + 1, curr->subowners, &curr->subowner_count, MAX_HOUSE_SUBOWNERS);
             }
         } else if (curr && strncmp(p, "Door_", 5) == 0) {
             int d_idx = atoi(p + 5);
@@ -904,7 +914,7 @@ int houses_load(void)
                 strncpy(val, eq + 1, sizeof(val) - 1);
                 val[sizeof(val) - 1] = '\0';
                 trim_string(val);
-                house_set_door_string(curr, d_idx, val);
+                house_set_door_string_no_save(curr, d_idx, val);
             }
         }
     }

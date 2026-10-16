@@ -4300,6 +4300,136 @@ static uint8_t count_blessings(uint8_t blessings)
     return count;
 }
 
+static const char* vocation_name(uint8_t voc)
+{
+    static const char* const kVocNames[9] = {
+        "None", "Knight", "Paladin", "Sorcerer", "Druid",
+        "Elite Knight", "Royal Paladin", "Master Sorcerer", "Elder Druid"
+    };
+    return voc <= 8 ? kVocNames[voc] : "Unknown";
+}
+
+static Npc* find_matching_npc(GameWorld* world, const char* target_name,
+                              int allow_contains, int* slot_out)
+{
+    if (slot_out) *slot_out = -1;
+    if (!world || !target_name || !*target_name) return 0;
+    for (int pass = 0; pass < (allow_contains ? 2 : 1); ++pass) {
+        for (int i = 0; i < world->npc_count; ++i) {
+            Npc* npc = &world->npcs[i];
+            if (!npc->active || !npc->definition) continue;
+            int match = (pass == 0)
+                ? (strcasecmp(npc->definition->name, target_name) == 0)
+                : ci_contains(npc->definition->name, target_name);
+            if (match) {
+                if (slot_out) *slot_out = i;
+                return npc;
+            }
+        }
+    }
+    return 0;
+}
+
+static int find_nearest_matching_monster(GameWorld* world, int x, int y, int z,
+                                         const char* target_name, int allow_contains)
+{
+    if (!world || !target_name || !*target_name) return -1;
+    int best_dist = 0x7FFFFFFF;
+    int best_slot = -1;
+    int any_monster = allow_contains && (strcasecmp(target_name, "monster") == 0);
+    for (int i = 0; i < MAX_MONSTERS; ++i) {
+        const Monster* m = &world->monsters[i];
+        if (!m->active || !m->definition) continue;
+        if (any_monster || strcasecmp(m->definition->name, target_name) == 0 ||
+            (allow_contains && ci_contains(m->definition->name, target_name))) {
+            int dx = abs((int)m->x - x);
+            int dy = abs((int)m->y - y);
+            int dz = abs((int)m->z - z);
+            int dist = dx + dy + dz * 50;
+            if (dist < best_dist) {
+                best_dist = dist;
+                best_slot = i;
+            }
+        }
+    }
+    return best_slot;
+}
+
+static uint16_t resolve_give_item_alias(const char* name_buf, unsigned* io_action_id)
+{
+    struct ItemAlias {
+        const char* alias;
+        uint16_t id;
+        uint8_t liquid;
+    };
+    static const ItemAlias kAliases[] = {
+        { "gold", 3031, 0 }, { "platinum", 3035, 0 }, { "crystal", 3043, 0 },
+        { "rope", 3003, 0 }, { "shovel", 3457, 0 }, { "pick", 3456, 0 },
+        { "rod", 3483, 0 }, { "fishingrod", 3483, 0 },
+        { "worm", 3492, 0 }, { "worms", 3492, 0 }, { "fish", 3578, 0 },
+        { "scythe", 3453, 0 }, { "sickle", 3296, 0 }, { "machete", 3308, 0 },
+        { "key", 2969, 0 }, { "torch", 2856, 0 }, { "rapier", 3272, 0 },
+        { "sword", 3264, 0 }, { "shield", 3412, 0 },
+        { "meat", 3577, 0 }, { "cheese", 3607, 0 },
+        { "backpack", 2854, 0 }, { "bag", 2853, 0 },
+        { "rune", 3147, 0 }, { "blank", 3147, 0 }, { "trap", 3481, 0 },
+        { "wheat", 3605, 0 }, { "flour", 3603, 0 }, { "dough", 3604, 0 }, { "bread", 3600, 0 },
+        { "vial", 2874, 0 }, { "bucket", 2873, 0 }, { "pot", 3465, 0 },
+        { "jug", 2882, 0 }, { "mug", 2880, 0 }, { "waterskin", 2901, 0 },
+        { "bow", 3350, 0 }, { "arrow", 3447, 0 }, { "arrows", 3447, 0 },
+        { "crossbow", 3349, 0 }, { "bolt", 3446, 0 }, { "bolts", 3446, 0 },
+        { "spear", 3277, 0 }, { "spears", 3277, 0 },
+        { "uh", 3160, 0 }, { "hmm", 3198, 0 }, { "sd", 3155, 0 }, { "gfb", 3191, 0 },
+        { "explo", 3200, 0 }, { "explosion", 3200, 0 },
+        { "destroyfield", 3148, 0 }, { "df", 3148, 0 },
+        { "lmm", 3174, 0 }, { "fireball", 3189, 0 },
+        { "mwall", 3180, 0 }, { "magicwall", 3180, 0 },
+        { "wild", 3156, 0 }, { "wildgrowth", 3156, 0 },
+        { "firebomb", 3192, 0 }, { "poisonbomb", 3173, 0 }, { "energybomb", 3149, 0 },
+        { "firefield", 3188, 0 }, { "poisonfield", 3172, 0 }, { "energyfield", 3164, 0 },
+        { "parcel", ITEM_PARCEL_STAMPED, 0 }, { "label", ITEM_LABEL, 0 },
+        { "letter", ITEM_LETTER_STAMPED, 0 }, { "mailbox", ITEM_MAILBOX_BLUE, 0 },
+        { "stealth", ITEM_STEALTH_RING, 0 }, { "power", ITEM_POWER_RING, 0 },
+        { "energy", ITEM_ENERGY_RING, 0 }, { "life", ITEM_LIFE_RING, 0 },
+        { "time", ITEM_TIME_RING, 0 }, { "swordring", ITEM_SWORD_RING, 0 },
+        { "axering", ITEM_AXE_RING, 0 }, { "clubring", ITEM_CLUB_RING, 0 },
+        { "dwarven", ITEM_DWARVEN_RING, 0 }, { "roh", ITEM_RING_OF_HEALING, 0 },
+        { "aol", ITEM_AMULET_OF_LOSS, 0 },
+        { "paralyze", ITEM_PARALYZE_RUNE, 0 }, { "para", ITEM_PARALYZE_RUNE, 0 },
+        { "ih", ITEM_INTENSE_HEALING_RUNE, 0 }, { "antidoterune", ITEM_ANTIDOTE_RUNE, 0 },
+        { "chameleon", 3178, 0 }, { "convince", 3177, 0 },
+        { "scroll", 2821, 0 }, { "book", 2815, 0 }, { "spellbook", 3059, 0 },
+        { "lute", 2950, 0 }, { "lyre", 2953, 0 }, { "bed", 2489, 0 },
+        { "beer", ITEM_MUG, LIQUID_BEER }, { "wine", ITEM_MUG, LIQUID_WINE },
+    };
+    for (size_t i = 0; i < sizeof(kAliases) / sizeof(kAliases[0]); ++i) {
+        if (strcasecmp(name_buf, kAliases[i].alias) == 0) {
+            if (kAliases[i].liquid && io_action_id && *io_action_id == 0) {
+                *io_action_id = kAliases[i].liquid;
+            }
+            return kAliases[i].id;
+        }
+    }
+    uint16_t found_id = 0;
+    char found_name[32];
+    if (world_map_search_items(name_buf, &found_id, &found_name, 1) > 0) {
+        return found_id;
+    }
+    return 0;
+}
+
+static void clear_negative_conditions(GameSession* s)
+{
+    s->paralyze_until_ms = 0;
+    s->drunk_until_ms = 0;
+    s->poison_ticks = 0;
+    s->poison_damage = 0;
+    s->burn_ticks = 0;
+    s->energy_ticks = 0;
+    s->speed = calculate_player_speed(s);
+    broadcast_speed(s);
+}
+
 static int handle_slash_command(GameSession* s, const char* text)
 {
     char extra;
@@ -4521,49 +4651,24 @@ static int handle_slash_command(GameSession* s, const char* text)
 
         for (int i = 0; i < s->world->session_count; ++i) {
             GameSession* other = &s->world->sessions[i];
-            if (other != s && other->active && other->logged_in && !other->dead) {
-                if (strcasecmp(other->name, target_name) == 0) {
-                    tx = other->x; ty = other->y; tz = other->z;
-                    found_label = other->name;
-                    found = 1;
-                    break;
-                }
+            if (other != s && other->active && other->logged_in && !other->dead &&
+                strcasecmp(other->name, target_name) == 0) {
+                tx = other->x; ty = other->y; tz = other->z;
+                found_label = other->name;
+                found = 1;
+                break;
             }
         }
         if (!found) {
-            for (int i = 0; i < s->world->npc_count; ++i) {
-                Npc* npc = &s->world->npcs[i];
-                if (npc->active && npc->definition) {
-                    if (strcasecmp(npc->definition->name, target_name) == 0 ||
-                        ci_contains(npc->definition->name, target_name)) {
-                        tx = npc->x; ty = npc->y; tz = npc->z;
-                        found_label = npc->definition->name;
-                        found = 1;
-                        break;
-                    }
-                }
+            Npc* npc = find_matching_npc(s->world, target_name, 1, 0);
+            if (npc) {
+                tx = npc->x; ty = npc->y; tz = npc->z;
+                found_label = npc->definition->name;
+                found = 1;
             }
         }
         if (!found) {
-            int best_dist = 0x7FFFFFFF;
-            int best_slot = -1;
-            int any_monster = (strcasecmp(target_name, "monster") == 0);
-            for (int i = 0; i < MAX_MONSTERS; ++i) {
-                Monster* m = &s->world->monsters[i];
-                if (m->active && m->definition) {
-                    if (any_monster || strcasecmp(m->definition->name, target_name) == 0 ||
-                        ci_contains(m->definition->name, target_name)) {
-                        int dx = m->x > s->x ? m->x - s->x : s->x - m->x;
-                        int dy = m->y > s->y ? m->y - s->y : s->y - m->y;
-                        int dz = m->z > s->z ? m->z - s->z : s->z - m->z;
-                        int dist = dx + dy + dz * 50;
-                        if (dist < best_dist) {
-                            best_dist = dist;
-                            best_slot = i;
-                        }
-                    }
-                }
-            }
+            int best_slot = find_nearest_matching_monster(s->world, s->x, s->y, s->z, target_name, 1);
             if (best_slot >= 0) {
                 Monster* bm = &s->world->monsters[best_slot];
                 tx = bm->x; ty = bm->y; tz = bm->z;
@@ -4573,14 +4678,14 @@ static int handle_slash_command(GameSession* s, const char* text)
             }
         }
         if (found) {
-            int cdx = s->x > tx ? s->x - tx : tx - s->x;
-            int cdy = s->y > ty ? s->y - ty : ty - s->y;
+            int cdx = abs((int)s->x - tx);
+            int cdy = abs((int)s->y - ty);
             if (cdx <= 1 && cdy <= 1 && s->z == tz) {
                 char msg[96];
                 snprintf(msg, sizeof(msg), "Warped to %s.", found_label);
                 send_text(s, MESSAGE_EVENT_DEFAULT, msg);
             } else {
-                uint16_t dest_x = tx, dest_y = ty;
+                uint16_t dest_x = (uint16_t)tx, dest_y = (uint16_t)ty;
                 find_adjacent_walkable(s->world, tx, ty, tz, &dest_x, &dest_y);
                 if (teleport_player(s, dest_x, dest_y, tz)) {
                     char msg[96];
@@ -4608,78 +4713,36 @@ static int handle_slash_command(GameSession* s, const char* text)
 
         for (int i = 0; i < s->world->session_count; ++i) {
             GameSession* other = &s->world->sessions[i];
-            if (other != s && other->active && other->logged_in && !other->dead) {
-                if (strcasecmp(other->name, target_name) == 0 || ci_contains(other->name, target_name)) {
-                    int cdx = other->x > s->x ? other->x - s->x : s->x - other->x;
-                    int cdy = other->y > s->y ? other->y - s->y : s->y - other->y;
-                    if (cdx <= 1 && cdy <= 1 && other->z == s->z) {
-                        char msg[96];
-                        snprintf(msg, sizeof(msg), "Warped %s to you.", other->name);
-                        send_text(s, MESSAGE_EVENT_DEFAULT, msg);
-                        return 1;
-                    }
+            if (other != s && other->active && other->logged_in && !other->dead &&
+                (strcasecmp(other->name, target_name) == 0 || ci_contains(other->name, target_name))) {
+                if (abs((int)other->x - (int)s->x) > 1 || abs((int)other->y - (int)s->y) > 1 || other->z != s->z) {
                     teleport_player(other, dest_x, dest_y, s->z);
-                    char msg[96];
-                    snprintf(msg, sizeof(msg), "Warped %s to you.", other->name);
-                    send_text(s, MESSAGE_EVENT_DEFAULT, msg);
-                    return 1;
                 }
-            }
-        }
-        for (int i = 0; i < s->world->npc_count; ++i) {
-            Npc* npc = &s->world->npcs[i];
-            if (npc->active && npc->definition) {
-                if (strcasecmp(npc->definition->name, target_name) == 0 ||
-                    ci_contains(npc->definition->name, target_name)) {
-                    int cdx = npc->x > s->x ? npc->x - s->x : s->x - npc->x;
-                    int cdy = npc->y > s->y ? npc->y - s->y : s->y - npc->y;
-                    if (cdx <= 1 && cdy <= 1 && npc->z == s->z) {
-                        char msg[96];
-                        snprintf(msg, sizeof(msg), "Warped %s to you.", npc->definition->name);
-                        send_text(s, MESSAGE_EVENT_DEFAULT, msg);
-                        return 1;
-                    }
-                    teleport_npc(s->world, i, dest_x, dest_y, s->z);
-                    char msg[96];
-                    snprintf(msg, sizeof(msg), "Warped %s to you.", npc->definition->name);
-                    send_text(s, MESSAGE_EVENT_DEFAULT, msg);
-                    return 1;
-                }
-            }
-        }
-        int best_dist = 0x7FFFFFFF;
-        int best_slot = -1;
-        int any_monster = (strcasecmp(target_name, "monster") == 0);
-        for (int i = 0; i < MAX_MONSTERS; ++i) {
-            Monster* m = &s->world->monsters[i];
-            if (m->active && m->definition) {
-                if (any_monster || strcasecmp(m->definition->name, target_name) == 0 ||
-                    ci_contains(m->definition->name, target_name)) {
-                    int dx = m->x > s->x ? m->x - s->x : s->x - m->x;
-                    int dy = m->y > s->y ? m->y - s->y : s->y - m->y;
-                    int dz = m->z > s->z ? m->z - s->z : s->z - m->z;
-                    int dist = dx + dy + dz * 50;
-                    if (dist < best_dist) {
-                        best_dist = dist;
-                        best_slot = i;
-                    }
-                }
-            }
-        }
-        if (best_slot >= 0) {
-            Monster* bm = &s->world->monsters[best_slot];
-            int cdx = bm->x > s->x ? bm->x - s->x : s->x - bm->x;
-            int cdy = bm->y > s->y ? bm->y - s->y : s->y - bm->y;
-            if (cdx <= 1 && cdy <= 1 && bm->z == s->z) {
                 char msg[96];
-                snprintf(msg, sizeof(msg), "Warped %s to you.", bm->definition->name);
+                snprintf(msg, sizeof(msg), "Warped %s to you.", other->name);
                 send_text(s, MESSAGE_EVENT_DEFAULT, msg);
                 return 1;
             }
-            teleport_monster(s->world, best_slot, dest_x, dest_y, s->z);
+        }
+        int npc_slot = -1;
+        Npc* npc = find_matching_npc(s->world, target_name, 1, &npc_slot);
+        if (npc && npc_slot >= 0) {
+            if (abs((int)npc->x - (int)s->x) > 1 || abs((int)npc->y - (int)s->y) > 1 || npc->z != s->z) {
+                teleport_npc(s->world, npc_slot, dest_x, dest_y, s->z);
+            }
             char msg[96];
-            snprintf(msg, sizeof(msg), "Warped %s to you.",
-                     bm->definition->name);
+            snprintf(msg, sizeof(msg), "Warped %s to you.", npc->definition->name);
+            send_text(s, MESSAGE_EVENT_DEFAULT, msg);
+            return 1;
+        }
+        int best_slot = find_nearest_matching_monster(s->world, s->x, s->y, s->z, target_name, 1);
+        if (best_slot >= 0) {
+            Monster* bm = &s->world->monsters[best_slot];
+            if (abs((int)bm->x - (int)s->x) > 1 || abs((int)bm->y - (int)s->y) > 1 || bm->z != s->z) {
+                teleport_monster(s->world, best_slot, dest_x, dest_y, s->z);
+            }
+            char msg[96];
+            snprintf(msg, sizeof(msg), "Warped %s to you.", bm->definition->name);
             send_text(s, MESSAGE_EVENT_DEFAULT, msg);
             return 1;
         }
@@ -4753,10 +4816,7 @@ static int handle_slash_command(GameSession* s, const char* text)
             s->health = s->max_health;
             s->max_mana = (uint16_t)((lvl > 1) ? (lvl - 1) * 30 : 0);
             s->mana = s->max_mana;
-            NetMsgWriter w;
-            out_begin(&w);
-            add_stats(&w, s);
-            out_send(s, &w);
+            send_stats(s);
             char msg[64];
             snprintf(msg, sizeof(msg), "Level set to %u (HP: %u, Mana: %u)",
                      lvl, (unsigned)s->health, (unsigned)s->mana);
@@ -4788,14 +4848,9 @@ static int handle_slash_command(GameSession* s, const char* text)
                 s->world->characters[s->player_index].vocation = s->vocation;
             }
         }
-        static const char* voc_names[9] = {
-            "None", "Knight", "Paladin", "Sorcerer", "Druid",
-            "Elite Knight", "Royal Paladin", "Master Sorcerer", "Elder Druid"
-        };
         char msg[80];
         snprintf(msg, sizeof(msg), "Vocation: %u (%s)",
-                 (unsigned)s->vocation,
-                 s->vocation <= 8 ? voc_names[s->vocation] : "Unknown");
+                 (unsigned)s->vocation, vocation_name(s->vocation));
         send_text(s, MESSAGE_EVENT_DEFAULT, msg);
         return 1;
     }
@@ -4805,10 +4860,7 @@ static int handle_slash_command(GameSession* s, const char* text)
         if (sscanf(text + 5, "%u", &m) == 1 && m <= 10000) {
             s->mana = (uint16_t)m;
             if (s->mana > s->max_mana) s->max_mana = s->mana;
-            NetMsgWriter w;
-            out_begin(&w);
-            add_stats(&w, s);
-            out_send(s, &w);
+            send_stats(s);
             return 1;
         }
     }
@@ -4818,10 +4870,7 @@ static int handle_slash_command(GameSession* s, const char* text)
         if (sscanf(text + 3, "%u", &h) == 1 && h > 0 && h <= 10000) {
             s->health = (uint16_t)h;
             broadcast_health(s);
-            NetMsgWriter w;
-            out_begin(&w);
-            add_stats(&w, s);
-            out_send(s, &w);
+            send_stats(s);
             return 1;
         }
     }
@@ -4908,91 +4957,7 @@ static int handle_slash_command(GameSession* s, const char* text)
         if (sscanf(args, "%u %u %u", &item_id, &count, &action_id) >= 1) {
             /* numeric id parsed */
         } else if (sscanf(args, "%63s %u %u", name_buf, &count, &action_id) >= 1) {
-            for (char* p = name_buf; *p; ++p) {
-                if (*p >= 'A' && *p <= 'Z') *p = (char)(*p - 'A' + 'a');
-            }
-            if (strcmp(name_buf, "gold") == 0) item_id = 3031;
-            else if (strcmp(name_buf, "platinum") == 0) item_id = 3035;
-            else if (strcmp(name_buf, "crystal") == 0) item_id = 3043;
-            else if (strcmp(name_buf, "rope") == 0) item_id = 3003;
-            else if (strcmp(name_buf, "shovel") == 0) item_id = 3457;
-            else if (strcmp(name_buf, "pick") == 0) item_id = 3456;
-            else if (strcmp(name_buf, "rod") == 0 || strcmp(name_buf, "fishingrod") == 0) item_id = 3483;
-            else if (strcmp(name_buf, "worm") == 0 || strcmp(name_buf, "worms") == 0) item_id = 3492;
-            else if (strcmp(name_buf, "fish") == 0) item_id = 3578;
-            else if (strcmp(name_buf, "scythe") == 0) item_id = 3453;
-            else if (strcmp(name_buf, "sickle") == 0) item_id = 3296;
-            else if (strcmp(name_buf, "machete") == 0) item_id = 3308;
-            else if (strcmp(name_buf, "key") == 0) item_id = 2969;
-            else if (strcmp(name_buf, "torch") == 0) item_id = 2856;
-            else if (strcmp(name_buf, "rapier") == 0) item_id = 3272;
-            else if (strcmp(name_buf, "sword") == 0) item_id = 3264;
-            else if (strcmp(name_buf, "shield") == 0) item_id = 3412;
-            else if (strcmp(name_buf, "meat") == 0) item_id = 3577;
-            else if (strcmp(name_buf, "cheese") == 0) item_id = 3607;
-            else if (strcmp(name_buf, "backpack") == 0) item_id = 2854;
-            else if (strcmp(name_buf, "bag") == 0) item_id = 2853;
-            else if (strcmp(name_buf, "rune") == 0 || strcmp(name_buf, "blank") == 0) item_id = 3147;
-            else if (strcmp(name_buf, "trap") == 0) item_id = 3481;
-            else if (strcmp(name_buf, "wheat") == 0) item_id = 3605;
-            else if (strcmp(name_buf, "flour") == 0) item_id = 3603;
-            else if (strcmp(name_buf, "dough") == 0) item_id = 3604;
-            else if (strcmp(name_buf, "bread") == 0) item_id = 3600;
-            else if (strcmp(name_buf, "vial") == 0) item_id = 2874;
-            else if (strcmp(name_buf, "bucket") == 0) item_id = 2873;
-            else if (strcmp(name_buf, "pot") == 0) item_id = 3465;
-            else if (strcmp(name_buf, "jug") == 0) item_id = 2882;
-            else if (strcmp(name_buf, "mug") == 0) item_id = 2880;
-            else if (strcmp(name_buf, "waterskin") == 0) item_id = 2901;
-            else if (strcmp(name_buf, "bow") == 0) item_id = 3350;
-            else if (strcmp(name_buf, "arrow") == 0 || strcmp(name_buf, "arrows") == 0) item_id = 3447;
-            else if (strcmp(name_buf, "crossbow") == 0) item_id = 3349;
-            else if (strcmp(name_buf, "bolt") == 0 || strcmp(name_buf, "bolts") == 0) item_id = 3446;
-            else if (strcmp(name_buf, "spear") == 0 || strcmp(name_buf, "spears") == 0) item_id = 3277;
-            else if (strcmp(name_buf, "uh") == 0) item_id = 3160;
-            else if (strcmp(name_buf, "hmm") == 0) item_id = 3198;
-            else if (strcmp(name_buf, "sd") == 0) item_id = 3155;
-            else if (strcmp(name_buf, "gfb") == 0) item_id = 3191;
-            else if (strcmp(name_buf, "explo") == 0 || strcmp(name_buf, "explosion") == 0) item_id = 3200;
-            else if (strcmp(name_buf, "destroyfield") == 0 || strcmp(name_buf, "df") == 0) item_id = 3148;
-            else if (strcmp(name_buf, "lmm") == 0) item_id = 3174;
-            else if (strcmp(name_buf, "fireball") == 0) item_id = 3189;
-            else if (strcmp(name_buf, "mwall") == 0 || strcmp(name_buf, "magicwall") == 0) item_id = 3180;
-            else if (strcmp(name_buf, "wild") == 0 || strcmp(name_buf, "wildgrowth") == 0) item_id = 3156;
-            else if (strcmp(name_buf, "firebomb") == 0) item_id = 3192;
-            else if (strcmp(name_buf, "poisonbomb") == 0) item_id = 3173;
-            else if (strcmp(name_buf, "energybomb") == 0) item_id = 3149;
-            else if (strcmp(name_buf, "firefield") == 0) item_id = 3188;
-            else if (strcmp(name_buf, "poisonfield") == 0) item_id = 3172;
-            else if (strcmp(name_buf, "energyfield") == 0) item_id = 3164;
-            else if (strcmp(name_buf, "parcel") == 0) item_id = ITEM_PARCEL_STAMPED;
-            else if (strcmp(name_buf, "label") == 0) item_id = ITEM_LABEL;
-            else if (strcmp(name_buf, "letter") == 0) item_id = ITEM_LETTER_STAMPED;
-            else if (strcmp(name_buf, "mailbox") == 0) item_id = ITEM_MAILBOX_BLUE;
-            else if (strcmp(name_buf, "stealth") == 0) item_id = ITEM_STEALTH_RING;
-            else if (strcmp(name_buf, "power") == 0) item_id = ITEM_POWER_RING;
-            else if (strcmp(name_buf, "energy") == 0) item_id = ITEM_ENERGY_RING;
-            else if (strcmp(name_buf, "life") == 0) item_id = ITEM_LIFE_RING;
-            else if (strcmp(name_buf, "time") == 0) item_id = ITEM_TIME_RING;
-            else if (strcmp(name_buf, "swordring") == 0) item_id = ITEM_SWORD_RING;
-            else if (strcmp(name_buf, "axering") == 0) item_id = ITEM_AXE_RING;
-            else if (strcmp(name_buf, "clubring") == 0) item_id = ITEM_CLUB_RING;
-            else if (strcmp(name_buf, "dwarven") == 0) item_id = ITEM_DWARVEN_RING;
-            else if (strcmp(name_buf, "roh") == 0) item_id = ITEM_RING_OF_HEALING;
-            else if (strcmp(name_buf, "aol") == 0) item_id = ITEM_AMULET_OF_LOSS;
-            else if (strcmp(name_buf, "paralyze") == 0 || strcmp(name_buf, "para") == 0) item_id = ITEM_PARALYZE_RUNE;
-            else if (strcmp(name_buf, "ih") == 0) item_id = ITEM_INTENSE_HEALING_RUNE;
-            else if (strcmp(name_buf, "antidoterune") == 0) item_id = ITEM_ANTIDOTE_RUNE;
-            else if (strcmp(name_buf, "chameleon") == 0) item_id = 3178;
-            else if (strcmp(name_buf, "convince") == 0) item_id = 3177;
-            else if (strcmp(name_buf, "scroll") == 0) item_id = 2821;
-            else if (strcmp(name_buf, "book") == 0) item_id = 2815;
-            else if (strcmp(name_buf, "spellbook") == 0) item_id = 3059;
-            else if (strcmp(name_buf, "lute") == 0) item_id = 2950;
-            else if (strcmp(name_buf, "lyre") == 0) item_id = 2953;
-            else if (strcmp(name_buf, "bed") == 0) item_id = 2489;
-            else if (strcmp(name_buf, "beer") == 0) { item_id = ITEM_MUG; if (action_id == 0) action_id = LIQUID_BEER; }
-            else if (strcmp(name_buf, "wine") == 0) { item_id = ITEM_MUG; if (action_id == 0) action_id = LIQUID_WINE; }
+            item_id = resolve_give_item_alias(name_buf, &action_id);
         }
         if (count == 0) count = 1;
         if (count > 100) count = 100;
@@ -5250,8 +5215,6 @@ static int handle_debug_command(GameSession* s, const char* text)
         return 1;
     }
     if (strcmp(text, "!cure") == 0) {
-        s->paralyze_until_ms = 0;
-        s->drunk_until_ms = 0;
         s->invisible_until_ms = 0;
         s->magic_shield_until_ms = 0;
         s->haste_until_ms = 0;
@@ -5259,12 +5222,7 @@ static int handle_debug_command(GameSession* s, const char* text)
         s->illusion_until_ms = 0;
         s->illusion_looktype = 0;
         s->illusion_lookitem = 0;
-        s->poison_ticks = 0;
-        s->poison_damage = 0;
-        s->burn_ticks = 0;
-        s->energy_ticks = 0;
-        s->speed = calculate_player_speed(s);
-        broadcast_speed(s);
+        clear_negative_conditions(s);
         broadcast_outfit(s);
         send_icons(s);
         printf("[%s] %s cured of all conditions\n", s->peer_ip, s->name);
@@ -5472,15 +5430,11 @@ static int handle_debug_command(GameSession* s, const char* text)
         }
         /* 4. !mystats / /stats / !stats */
         if (strcasecmp(cmd, "mystats") == 0 || strcasecmp(cmd, "stats") == 0) {
-            static const char* voc_names[9] = {
-                "None", "Knight", "Paladin", "Sorcerer", "Druid",
-                "Elite Knight", "Royal Paladin", "Master Sorcerer", "Elder Druid"
-            };
             char msg[240];
             snprintf(msg, sizeof(msg),
                      "Stats for %s: Level %u (%s) | Exp %u | HP %u/%u | Mana %u/%u | Speed %u | Bank %u gp",
                      s->name, (unsigned)s->level,
-                     s->vocation <= 8 ? voc_names[s->vocation] : "None",
+                     vocation_name(s->vocation),
                      (unsigned)s->experience,
                      (unsigned)s->health, (unsigned)s->max_health,
                      (unsigned)s->mana, (unsigned)s->max_mana,
@@ -5631,16 +5585,14 @@ static int handle_debug_command(GameSession* s, const char* text)
                         return 1;
                     }
                 }
-                for (int i = 0; i < s->world->npc_count; ++i) {
-                    const Npc* npc = &s->world->npcs[i];
-                    if (npc->active && npc->definition && strcasecmp(npc->definition->name, tname) == 0) {
-                        char msg[160];
-                        snprintf(msg, sizeof(msg), "Inspect NPC %s: Pos (%u,%u,%u) | ID 0x%08X",
-                                 npc->definition->name, (unsigned)npc->x, (unsigned)npc->y, (unsigned)npc->z,
-                                 (unsigned)npc->id);
-                        send_text(s, MESSAGE_EVENT_DEFAULT, msg);
-                        return 1;
-                    }
+                const Npc* npc = find_matching_npc(s->world, tname, 0, 0);
+                if (npc) {
+                    char msg[160];
+                    snprintf(msg, sizeof(msg), "Inspect NPC %s: Pos (%u,%u,%u) | ID 0x%08X",
+                             npc->definition->name, (unsigned)npc->x, (unsigned)npc->y, (unsigned)npc->z,
+                             (unsigned)npc->id);
+                    send_text(s, MESSAGE_EVENT_DEFAULT, msg);
+                    return 1;
                 }
             }
             int dx = 0, dy = 0;
@@ -5694,15 +5646,9 @@ static int handle_debug_command(GameSession* s, const char* text)
             s->health = s->max_health;
             s->mana = s->max_mana;
             s->food_seconds = 1200;
-            s->paralyze_until_ms = 0;
-            s->drunk_until_ms = 0;
-            s->poison_ticks = 0;
-            s->burn_ticks = 0;
-            s->energy_ticks = 0;
             s->next_spell_ms = 0;
-            s->speed = calculate_player_speed(s);
+            clear_negative_conditions(s);
             broadcast_health(s);
-            broadcast_speed(s);
             broadcast_magic_effect(s, s->x, s->y, s->z, EFFECT_MAGIC_ENERGY);
             send_stats(s);
             send_icons(s);
@@ -5721,10 +5667,8 @@ static int handle_debug_command(GameSession* s, const char* text)
             for (int i = 0; i < MAX_MONSTERS; ++i) {
                 Monster* m = &s->world->monsters[i];
                 if (m->active && m->z == s->z) {
-                    int dx = (int)m->x - (int)s->x;
-                    int dy = (int)m->y - (int)s->y;
-                    if (dx < 0) dx = -dx;
-                    if (dy < 0) dy = -dy;
+                    int dx = abs((int)m->x - (int)s->x);
+                    int dy = abs((int)m->y - (int)s->y);
                     if (dx <= radius && dy <= radius) {
                         remove_dead_monster(s->world, i, s, now);
                         ++killed;
@@ -5765,25 +5709,13 @@ static int handle_debug_command(GameSession* s, const char* text)
             (cmd[7] == ' ' || cmd[7] == '\t')) {
             char q[64];
             if (extract_spell_or_cmd_arg(cmd, 7, q, sizeof(q))) {
-                for (int i = 0; i < s->world->npc_count; ++i) {
-                    const Npc* npc = &s->world->npcs[i];
-                    if (npc->active && npc->definition && strcasecmp(npc->definition->name, q) == 0) {
-                        char msg[128];
-                        snprintf(msg, sizeof(msg), "NPC %s is at (%u, %u, %u).",
-                                 npc->definition->name, (unsigned)npc->x, (unsigned)npc->y, (unsigned)npc->z);
-                        send_text(s, MESSAGE_EVENT_DEFAULT, msg);
-                        return 1;
-                    }
-                }
-                for (int i = 0; i < s->world->npc_count; ++i) {
-                    const Npc* npc = &s->world->npcs[i];
-                    if (npc->active && npc->definition && strncasecmp(npc->definition->name, q, strlen(q)) == 0) {
-                        char msg[128];
-                        snprintf(msg, sizeof(msg), "NPC %s is at (%u, %u, %u).",
-                                 npc->definition->name, (unsigned)npc->x, (unsigned)npc->y, (unsigned)npc->z);
-                        send_text(s, MESSAGE_EVENT_DEFAULT, msg);
-                        return 1;
-                    }
+                const Npc* npc = find_matching_npc(s->world, q, 1, 0);
+                if (npc) {
+                    char msg[128];
+                    snprintf(msg, sizeof(msg), "NPC %s is at (%u, %u, %u).",
+                             npc->definition->name, (unsigned)npc->x, (unsigned)npc->y, (unsigned)npc->z);
+                    send_text(s, MESSAGE_EVENT_DEFAULT, msg);
+                    return 1;
                 }
                 send_text(s, MESSAGE_EVENT_DEFAULT, "NPC not found.");
                 return 1;
@@ -5795,15 +5727,7 @@ static int handle_debug_command(GameSession* s, const char* text)
             char q[64];
             if (extract_spell_or_cmd_arg(cmd, 7, q, sizeof(q))) {
                 const MonsterDefinition* mdef = monster_catalog_find_name(q);
-                int best_slot = -1;
-                int best_dist = 999999;
-                for (int i = 0; i < MAX_MONSTERS; ++i) {
-                    const Monster* m = &s->world->monsters[i];
-                    if (m->active && m->definition && strcasecmp(m->definition->name, q) == 0) {
-                        int d = abs((int)m->x - (int)s->x) + abs((int)m->y - (int)s->y);
-                        if (d < best_dist) { best_dist = d; best_slot = i; }
-                    }
-                }
+                int best_slot = find_nearest_matching_monster(s->world, s->x, s->y, s->z, q, 0);
                 char msg[192];
                 if (best_slot >= 0) {
                     const Monster* bm = &s->world->monsters[best_slot];
