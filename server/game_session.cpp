@@ -1108,11 +1108,32 @@ static void add_stats(NetMsgWriter* w, const GameSession* s)
     nmw_u8(w, PLAYER_SOUL);
 }
 
+static uint8_t get_player_effective_skill(const GameSession* s, uint8_t skill_idx)
+{
+    if (!s || skill_idx >= SKILL_COUNT) return 10;
+    uint32_t skill = s->skills[skill_idx];
+    if (s->inventory.slots[9].type != 0) {
+        const RingDefinition* def = ring_definition_by_active(s->inventory.slots[9].type);
+        if (def) {
+            if (def->effect_kind == RING_EFFECT_SKILL_FIST && skill_idx == 0) {
+                skill += (uint32_t)def->skill_bonus;
+            } else if (def->effect_kind == RING_EFFECT_SKILL_CLUB && skill_idx == 1) {
+                skill += (uint32_t)def->skill_bonus;
+            } else if (def->effect_kind == RING_EFFECT_SKILL_SWORD && skill_idx == 2) {
+                skill += (uint32_t)def->skill_bonus;
+            } else if (def->effect_kind == RING_EFFECT_SKILL_AXE && skill_idx == 3) {
+                skill += (uint32_t)def->skill_bonus;
+            }
+        }
+    }
+    return (uint8_t)(skill > 255u ? 255u : skill);
+}
+
 static void add_skills(NetMsgWriter* w, const GameSession* s)
 {
     nmw_u8(w, SERVER_SKILLS);
     for (int i = 0; i < SKILL_COUNT; ++i) {
-        nmw_u8(w, s->skills[i]);
+        nmw_u8(w, get_player_effective_skill(s, (uint8_t)i));
         nmw_u8(w, s->skill_percents[i]);
     }
 }
@@ -1226,31 +1247,11 @@ static uint16_t calculate_player_speed(const GameSession* s)
     return (uint16_t)(speed > 0xFFFFu ? 0xFFFFu : speed);
 }
 
-static uint8_t get_player_effective_skill(const GameSession* s, uint8_t skill_idx)
-{
-    if (!s || skill_idx >= SKILL_COUNT) return 10;
-    uint32_t skill = s->skills[skill_idx];
-    if (s->inventory.slots[9].type != 0) {
-        const RingDefinition* def = ring_definition_by_active(s->inventory.slots[9].type);
-        if (def) {
-            if (def->effect_kind == RING_EFFECT_SKILL_FIST && skill_idx == 0) {
-                skill += (uint32_t)def->skill_bonus;
-            } else if (def->effect_kind == RING_EFFECT_SKILL_CLUB && skill_idx == 1) {
-                skill += (uint32_t)def->skill_bonus;
-            } else if (def->effect_kind == RING_EFFECT_SKILL_SWORD && skill_idx == 2) {
-                skill += (uint32_t)def->skill_bonus;
-            } else if (def->effect_kind == RING_EFFECT_SKILL_AXE && skill_idx == 3) {
-                skill += (uint32_t)def->skill_bonus;
-            }
-        }
-    }
-    return (uint8_t)(skill > 255u ? 255u : skill);
-}
-
 static void refresh_player_equipment_modifiers(GameSession* s)
 {
     if (!s || !s->inventory_ready) return;
     uint32_t now = net_now_ms();
+    int ring_mutated = 0;
 
     /* 1. Ring slot (Slot 9) */
     InventoryItem* ring = &s->inventory.slots[9];
@@ -1263,6 +1264,7 @@ static void refresh_player_equipment_modifiers(GameSession* s)
             } else {
                 ring->expires_at_ms = now + ring->expires_at_ms;
             }
+            ring_mutated = 1;
         }
     }
 
@@ -1276,6 +1278,7 @@ static void refresh_player_equipment_modifiers(GameSession* s)
                 it->type = act->inactive_id;
                 int32_t rem = (int32_t)(it->expires_at_ms - now);
                 it->expires_at_ms = rem > 0 ? (uint32_t)rem : 0;
+                ring_mutated = 1;
             }
         }
     }
@@ -1291,6 +1294,7 @@ static void refresh_player_equipment_modifiers(GameSession* s)
                     cnt->items[i].type = act->inactive_id;
                     int32_t rem = (int32_t)(cnt->items[i].expires_at_ms - now);
                     cnt->items[i].expires_at_ms = rem > 0 ? (uint32_t)rem : 0;
+                    ring_mutated = 1;
                 }
             }
         }
@@ -1315,6 +1319,9 @@ static void refresh_player_equipment_modifiers(GameSession* s)
         s->drunk_until_ms = 0;
     }
     if (s->active && s->logged_in) {
+        if (ring_mutated) {
+            send_skills(s);
+        }
         send_icons(s);
     }
 }
@@ -4067,35 +4074,45 @@ static void send_house_text_window(GameSession* s, House* h, uint8_t list_type, 
     out_send(s, &w);
 }
 
-static void extract_command_param(const char* text, size_t prefix_len, char* out_buf, size_t out_cap)
+/* DRY helper to extract quoted ("arg") or unquoted argument after a prefix */
+static int extract_spell_or_cmd_arg(const char* text, size_t prefix_len,
+                                    char* out, size_t out_cap)
 {
-    if (!out_buf || out_cap == 0) return;
-    out_buf[0] = '\0';
-    if (!text || strlen(text) <= prefix_len) return;
+    if (!text || !out || out_cap == 0) return 0;
+    out[0] = '\0';
+    if (strlen(text) <= prefix_len) return 0;
     const char* p = text + prefix_len;
-    while (*p && (*p == ' ' || *p == '\t')) p++;
+    while (*p == ' ' || *p == '\t') ++p;
     if (*p == '"') {
-        p++;
-        size_t i = 0;
-        while (*p && *p != '"' && i + 1 < out_cap) {
-            out_buf[i++] = *p++;
+        ++p;
+        size_t len = 0;
+        while (*p && *p != '"' && len + 1 < out_cap) {
+            out[len++] = *p++;
         }
-        out_buf[i] = '\0';
+        out[len] = '\0';
     } else {
-        size_t i = 0;
-        while (*p && !isspace((unsigned char)*p) && i + 1 < out_cap) {
-            out_buf[i++] = *p++;
+        size_t len = 0;
+        while (*p && *p != '\r' && *p != '\n' && len + 1 < out_cap) {
+            out[len++] = *p++;
         }
-        out_buf[i] = '\0';
+        while (len > 0 && (out[len - 1] == ' ' || out[len - 1] == '\t')) {
+            --len;
+        }
+        out[len] = '\0';
     }
+    return out[0] != '\0';
 }
+
+static void force_move_player_to(GameSession* p, int nx, int ny, int nz);
 
 static int handle_house_command(GameSession* s, const char* text)
 {
     if (!s || !text || !text[0]) return 0;
 
-    /* 1. Buy House: alana res / /house buy */
-    if (strcasecmp(text, "alana res") == 0 || strcasecmp(text, "/house buy") == 0) {
+    /* 1. Buy House: alana res / /house buy / !buyhouse */
+    if (strcasecmp(text, "alana res") == 0 ||
+        strcasecmp(text, "/house buy") == 0 ||
+        strcasecmp(text, "!buyhouse") == 0) {
         House* h = house_find_facing(s->x, s->y, s->z, s->dir);
         if (!h) {
             send_text(s, MESSAGE_EVENT_DEFAULT, "You have to be looking at the door of an empty house.");
@@ -4112,21 +4129,13 @@ static int handle_house_command(GameSession* s, const char* text)
                 return 1;
             }
         }
-        if (inventory_count_money(&s->inventory) < h->price) {
-            send_text(s, MESSAGE_EVENT_DEFAULT, "You do not have enough money.");
-            return 1;
-        }
-        if (!inventory_delete_money(&s->inventory, h->price)) {
+        if (inventory_count_money(&s->inventory) < h->price ||
+            !inventory_delete_money(&s->inventory, h->price)) {
             send_text(s, MESSAGE_EVENT_DEFAULT, "You do not have enough money.");
             return 1;
         }
         house_buy(h, s->name);
-        NetMsgWriter inv_w;
-        out_begin(&inv_w);
-        append_container_window_sync(s, &inv_w, 1);
-        inventory_write_state(&s->inventory, &inv_w);
-        add_stats(&inv_w, s);
-        out_send(s, &inv_w);
+        send_inventory_and_stats(s, 1);
         broadcast_magic_effect(s, s->x, s->y, s->z, EFFECT_MAGIC_ENERGY);
         char msg[128];
         snprintf(msg, sizeof(msg), "You have successfully bought %s for %u gold.", h->name, (unsigned)h->price);
@@ -4134,8 +4143,10 @@ static int handle_house_command(GameSession* s, const char* text)
         return 1;
     }
 
-    /* 2. Transfer / Sell House: alana sio "target" / /house sell target */
-    if (strncasecmp(text, "alana sio", 9) == 0 || strncasecmp(text, "/house sell", 11) == 0) {
+    /* 2. Transfer / Sell House: alana sio "target" / /house sell target / !sellhouse target */
+    if (strncasecmp(text, "alana sio", 9) == 0 ||
+        strncasecmp(text, "/house sell", 11) == 0 ||
+        strncasecmp(text, "!sellhouse", 10) == 0) {
         House* h = house_find_facing(s->x, s->y, s->z, s->dir);
         if (!h) h = house_find_by_tile(s->x, s->y, s->z);
         if (!h || !house_is_owner(h, s->name)) {
@@ -4143,9 +4154,9 @@ static int handle_house_command(GameSession* s, const char* text)
             return 1;
         }
         char target_name[MAX_HOUSE_OWNER_LEN];
-        size_t prefix_len = (strncasecmp(text, "alana sio", 9) == 0) ? 9 : 11;
-        extract_command_param(text, prefix_len, target_name, sizeof(target_name));
-        if (!target_name[0]) {
+        size_t prefix_len = (strncasecmp(text, "alana sio", 9) == 0) ? 9
+                          : (strncasecmp(text, "!sellhouse", 10) == 0) ? 10 : 11;
+        if (!extract_spell_or_cmd_arg(text, prefix_len, target_name, sizeof(target_name))) {
             send_text(s, MESSAGE_EVENT_DEFAULT, "Invalid player name.");
             return 1;
         }
@@ -4167,15 +4178,10 @@ static int handle_house_command(GameSession* s, const char* text)
         }
         char target_name[MAX_HOUSE_OWNER_LEN];
         size_t prefix_len = (strncasecmp(text, "alana grav", 10) == 0) ? 10 : 11;
-        extract_command_param(text, prefix_len, target_name, sizeof(target_name));
+        extract_spell_or_cmd_arg(text, prefix_len, target_name, sizeof(target_name));
         if (!target_name[0] || strcasecmp(target_name, s->name) == 0) {
-            uint16_t old_x = s->x; uint16_t old_y = s->y; uint8_t old_z = s->z;
-            s->x = h->exit_x;
-            s->y = h->exit_y;
-            s->z = h->exit_z;
+            force_move_player_to(s, h->exit_x, h->exit_y, h->exit_z);
             broadcast_magic_effect(s, s->x, s->y, s->z, EFFECT_TELEPORT);
-            broadcast_tile_refresh(s->world, old_x, old_y, old_z, 0);
-            broadcast_tile_refresh(s->world, s->x, s->y, s->z, 0);
             send_text(s, MESSAGE_EVENT_DEFAULT, "You left the house.");
             return 1;
         }
@@ -4193,13 +4199,8 @@ static int handle_house_command(GameSession* s, const char* text)
             send_text(s, MESSAGE_EVENT_DEFAULT, "Player not found inside the house.");
             return 1;
         }
-        uint16_t old_x = target_sess->x; uint16_t old_y = target_sess->y; uint8_t old_z = target_sess->z;
-        target_sess->x = h->exit_x;
-        target_sess->y = h->exit_y;
-        target_sess->z = h->exit_z;
+        force_move_player_to(target_sess, h->exit_x, h->exit_y, h->exit_z);
         broadcast_magic_effect(target_sess, target_sess->x, target_sess->y, target_sess->z, EFFECT_TELEPORT);
-        broadcast_tile_refresh(s->world, old_x, old_y, old_z, 0);
-        broadcast_tile_refresh(s->world, target_sess->x, target_sess->y, target_sess->z, 0);
         send_text(target_sess, MESSAGE_EVENT_DEFAULT, "You have been kicked out of the house.");
         char msg[128];
         snprintf(msg, sizeof(msg), "%s has been kicked out of the house.", target_sess->name);
@@ -4231,13 +4232,12 @@ static int handle_house_command(GameSession* s, const char* text)
         return 1;
     }
 
-    /* 6. Door Permissions: aleta grav / /house door */
-    if (strcasecmp(text, "aleta grav") == 0 || strcasecmp(text, "/house door") == 0) {
+    /* 6. Door Permissions: aleta grav / aleta gom / /house door */
+    if (strcasecmp(text, "aleta grav") == 0 ||
+        strcasecmp(text, "aleta gom") == 0 ||
+        strcasecmp(text, "/house door") == 0) {
         int dx = 0, dy = 0;
-        if (s->dir == 0) dy = -1;
-        else if (s->dir == 1) dx = 1;
-        else if (s->dir == 2) dy = 1;
-        else if (s->dir == 3) dx = -1;
+        direction_delta(s->dir, &dx, &dy);
         int door_idx = -1;
         House* h = house_find_by_door(s->x + dx, s->y + dy, s->z, &door_idx);
         if (!h) {
@@ -4255,11 +4255,21 @@ static int handle_house_command(GameSession* s, const char* text)
         return 1;
     }
 
-    /* 7. Leave House: /house leave */
-    if (strcasecmp(text, "/house leave") == 0) {
+    /* 7. Leave House: /house leave / !leavehouse */
+    if (strcasecmp(text, "/house leave") == 0 || strcasecmp(text, "!leavehouse") == 0) {
         House* h = house_find_facing(s->x, s->y, s->z, s->dir);
         if (!h) h = house_find_by_tile(s->x, s->y, s->z);
         if (!h || !house_is_owner(h, s->name)) {
+            h = 0;
+            for (int i = 0; i < houses_count(); ++i) {
+                House* cand = house_get_by_index(i);
+                if (cand && house_is_owner(cand, s->name)) {
+                    h = cand;
+                    break;
+                }
+            }
+        }
+        if (!h) {
             send_text(s, MESSAGE_EVENT_DEFAULT, "You do not own this house.");
             return 1;
         }
@@ -4268,16 +4278,21 @@ static int handle_house_command(GameSession* s, const char* text)
         return 1;
     }
 
-    /* 8. House List: /house list */
+    /* 8. House List: /house list (bounded to 10 entries to avoid TCP flood) */
     if (strcasecmp(text, "/house list") == 0) {
         char buf[128];
-        for (int i = 0; i < houses_count(); ++i) {
+        int shown = 0;
+        int total = houses_count();
+        for (int i = 0; i < total && shown < 10; ++i) {
             House* cur = house_get_by_index(i);
-            if (cur) {
+            if (cur && (i < 3 || cur->owner[0] != '\0')) {
                 snprintf(buf, sizeof(buf), "#%u: '%s' (%s)", (unsigned)cur->id, cur->name, cur->owner[0] ? cur->owner : "Nobody");
                 send_text(s, MESSAGE_EVENT_DEFAULT, buf);
+                ++shown;
             }
         }
+        snprintf(buf, sizeof(buf), "Showing %d of %d houses.", shown, total);
+        send_text(s, MESSAGE_EVENT_DEFAULT, buf);
         return 1;
     }
 
@@ -4954,7 +4969,17 @@ static int handle_slash_command(GameSession* s, const char* text)
         unsigned action_id = 0;
         char name_buf[64];
         name_buf[0] = 0;
-        if (sscanf(args, "%u %u %u", &item_id, &count, &action_id) >= 1) {
+        if (*args == '"') {
+            const char* q = args + 1;
+            size_t len = 0;
+            while (*q && *q != '"' && len + 1 < sizeof(name_buf)) {
+                name_buf[len++] = *q++;
+            }
+            name_buf[len] = '\0';
+            if (*q == '"') ++q;
+            sscanf(q, "%u %u", &count, &action_id);
+            item_id = resolve_give_item_alias(name_buf, &action_id);
+        } else if (sscanf(args, "%u %u %u", &item_id, &count, &action_id) >= 1) {
             /* numeric id parsed */
         } else if (sscanf(args, "%63s %u %u", name_buf, &count, &action_id) >= 1) {
             item_id = resolve_give_item_alias(name_buf, &action_id);
@@ -4986,34 +5011,6 @@ static GameSession* find_player_at(GameWorld* world, int x, int y, int z);
 static Monster* find_monster_at(GameWorld* world, int x, int y, int z, int* slot_out);
 static void apply_combat_damage_at(GameSession* attacker, int x, int y, int z,
                                    uint32_t damage, uint32_t now);
-
-/* DRY helper to extract quoted ("arg") or unquoted argument after a prefix */
-static int extract_spell_or_cmd_arg(const char* text, size_t prefix_len,
-                                    char* out, size_t out_cap)
-{
-    if (!text || !out || out_cap == 0) return 0;
-    out[0] = '\0';
-    const char* p = text + prefix_len;
-    while (*p == ' ' || *p == '\t') ++p;
-    if (*p == '"') {
-        ++p;
-        size_t len = 0;
-        while (*p && *p != '"' && len + 1 < out_cap) {
-            out[len++] = *p++;
-        }
-        out[len] = '\0';
-    } else {
-        size_t len = 0;
-        while (*p && *p != '\r' && *p != '\n' && len + 1 < out_cap) {
-            out[len++] = *p++;
-        }
-        while (len > 0 && (out[len - 1] == ' ' || out[len - 1] == '\t')) {
-            --len;
-        }
-        out[len] = '\0';
-    }
-    return out[0] != '\0';
-}
 
 static int handle_bank_command(GameSession* s, const char* text)
 {
@@ -5360,6 +5357,17 @@ static int handle_debug_command(GameSession* s, const char* text)
         send_text(s, MESSAGE_EVENT_DEFAULT, msg);
         return 1;
     }
+    if (strcasecmp(text, "!guild") == 0 || strcasecmp(text, "/guild") == 0) {
+        if (!s->guild_name[0]) {
+            send_text(s, MESSAGE_EVENT_DEFAULT, "You are not in a guild.");
+        } else {
+            char msg[128];
+            snprintf(msg, sizeof(msg), "You are %s of the guild '%s'.",
+                     s->guild_rank[0] ? s->guild_rank : "Member", s->guild_name);
+            send_text(s, MESSAGE_EVENT_DEFAULT, msg);
+        }
+        return 1;
+    }
     if (strcmp(text, "!leaveguild") == 0) {
         if (!s->guild_name[0]) {
             send_text(s, MESSAGE_EVENT_DEFAULT, "You are not in a guild.");
@@ -5447,13 +5455,13 @@ static int handle_debug_command(GameSession* s, const char* text)
             char msg[240];
             snprintf(msg, sizeof(msg),
                      "Skills: Fist %u (%u%%) | Club %u (%u%%) | Sword %u (%u%%) | Axe %u (%u%%) | Dist %u (%u%%) | Shield %u (%u%%) | Fish %u (%u%%)",
-                     (unsigned)s->skills[0], (unsigned)s->skill_percents[0],
-                     (unsigned)s->skills[1], (unsigned)s->skill_percents[1],
-                     (unsigned)s->skills[2], (unsigned)s->skill_percents[2],
-                     (unsigned)s->skills[3], (unsigned)s->skill_percents[3],
-                     (unsigned)s->skills[4], (unsigned)s->skill_percents[4],
-                     (unsigned)s->skills[5], (unsigned)s->skill_percents[5],
-                     (unsigned)s->skills[6], (unsigned)s->skill_percents[6]);
+                     (unsigned)get_player_effective_skill(s, 0), (unsigned)s->skill_percents[0],
+                     (unsigned)get_player_effective_skill(s, 1), (unsigned)s->skill_percents[1],
+                     (unsigned)get_player_effective_skill(s, 2), (unsigned)s->skill_percents[2],
+                     (unsigned)get_player_effective_skill(s, 3), (unsigned)s->skill_percents[3],
+                     (unsigned)get_player_effective_skill(s, 4), (unsigned)s->skill_percents[4],
+                     (unsigned)get_player_effective_skill(s, 5), (unsigned)s->skill_percents[5],
+                     (unsigned)get_player_effective_skill(s, 6), (unsigned)s->skill_percents[6]);
             send_text(s, MESSAGE_EVENT_DEFAULT, msg);
             return 1;
         }
@@ -7180,9 +7188,10 @@ static void handle_move_thing(GameSession* s, NetMsgReader* r)
             reject_floor_move(s, to_x, to_y, to_z);
             return;
         }
+        int disarmed_trap = 0;
         if (taken.type == 3482) {
             taken.type = 3481;
-            broadcast_magic_effect(s, to_x, to_y, to_z, EFFECT_PUFF);
+            disarmed_trap = 1;
         }
         const RingDefinition* act_taken = ring_definition_by_active(taken.type);
         if (act_taken) {
@@ -7198,6 +7207,9 @@ static void handle_move_thing(GameSession* s, NetMsgReader* r)
                (unsigned)sprite_id, (unsigned)to_x, (unsigned)to_y,
                (unsigned)to_z);
         out_send(s, &w);
+        if (disarmed_trap) {
+            broadcast_magic_effect(s, to_x, to_y, to_z, EFFECT_PUFF);
+        }
         refresh_player_light(s);
         refresh_player_equipment_modifiers(s);
         /* The shared-world mutation is committed even if the actor's socket
@@ -9300,7 +9312,6 @@ static void handle_use_item(GameSession* s, NetMsgReader* r, uint32_t now)
         if (hp_gain > 0) {
             unsigned hp = (unsigned)s->health + hp_gain;
             s->health = (uint16_t)(hp < s->max_health ? hp : s->max_health);
-            broadcast_health(s);
         }
         if (fluid_type == LIQUID_BEER || fluid_type == LIQUID_WINE) {
             if (s->inventory.slots[9].type == ITEM_DWARVEN_RING_ACTIVE) {
@@ -9322,6 +9333,9 @@ static void handle_use_item(GameSession* s, NetMsgReader* r, uint32_t now)
                s->peer_ip, s->name, (unsigned)sprite_id, (unsigned)fluid_type,
                (unsigned)mana_gain, (unsigned)hp_gain);
         out_send(s, &w);
+        if (hp_gain > 0) {
+            broadcast_health(s);
+        }
         send_icons(s);
         broadcast_spatial_speech(s, TALKTYPE_MONSTER_SAY, drink_sound,
                                  statement_id, s);

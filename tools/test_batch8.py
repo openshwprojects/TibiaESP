@@ -531,6 +531,8 @@ def run_batch8(host: str):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
+    parser.add_argument("host_pos", nargs="?", default=None)
     parser.add_argument("--host", default="127.0.0.1")
     args = parser.parse_args()
-    sys.exit(run_batch8(args.host))
+    sys.exit(run_batch8(args.host_pos or args.host))
+

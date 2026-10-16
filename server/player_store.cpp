@@ -117,90 +117,37 @@ int player_store_delete(uint32_t account_number)
     return remove(path) == 0;
 }
 
-/* Recursive item serializer */
-static int serialize_item(FILE* f, const InventoryStore* store, const InventoryItem* item)
+#if defined(ESP_PLATFORM)
+#include <esp_heap_caps.h>
+#endif
+
+#define PLAYER_IO_BUF_SIZE 16384
+
+static uint8_t* get_io_buf(void)
 {
-    if (!item || item->type == 0) {
-        uint16_t zero_type = 0;
-        return fwrite(&zero_type, sizeof(uint16_t), 1, f) == 1;
+#if defined(ESP_PLATFORM)
+    static uint8_t* s_io_buf = 0;
+    if (!s_io_buf) {
+        s_io_buf = (uint8_t*)heap_caps_malloc(PLAYER_IO_BUF_SIZE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!s_io_buf) s_io_buf = (uint8_t*)malloc(PLAYER_IO_BUF_SIZE);
     }
-
-    if (fwrite(&item->type, sizeof(uint16_t), 1, f) != 1) return 0;
-    if (fwrite(&item->subtype, sizeof(uint8_t), 1, f) != 1) return 0;
-    if (fwrite(&item->action_id, sizeof(uint16_t), 1, f) != 1) return 0;
-
-    uint8_t is_container = (item->container < INVENTORY_CONTAINER_COUNT &&
-                           store && store->containers[item->container].used) ? 1 : 0;
-    if (fwrite(&is_container, sizeof(uint8_t), 1, f) != 1) return 0;
-
-    if (is_container) {
-        const InventoryContainer* c = &store->containers[item->container];
-        uint8_t count = c->size;
-        if (fwrite(&count, sizeof(uint8_t), 1, f) != 1) return 0;
-        for (uint8_t i = 0; i < count; ++i) {
-            if (!serialize_item(f, store, &c->items[i])) {
-                return 0;
-            }
-        }
-    }
-    return 1;
-}
-
-/* Recursive item deserializer */
-static int deserialize_item(FILE* f, InventoryStore* store, InventoryItem* out_item)
-{
-    if (!out_item) {
-        return 0;
-    }
-    memset(out_item, 0, sizeof(*out_item));
-    out_item->container = INVENTORY_NO_CONTAINER;
-
-    uint16_t type = 0;
-    if (fread(&type, sizeof(uint16_t), 1, f) != 1) return 0;
-    if (type == 0) {
-        return 1;
-    }
-
-    uint8_t subtype = 0;
-    uint16_t action_id = 0;
-    uint8_t is_container = 0;
-    if (fread(&subtype, sizeof(uint8_t), 1, f) != 1) return 0;
-    if (fread(&action_id, sizeof(uint16_t), 1, f) != 1) return 0;
-    if (fread(&is_container, sizeof(uint8_t), 1, f) != 1) return 0;
-
-    out_item->type = type;
-    out_item->subtype = subtype;
-    out_item->action_id = action_id;
-
-    if (is_container) {
-        uint8_t count = 0;
-        if (fread(&count, sizeof(uint8_t), 1, f) != 1) return 0;
-        if (count > INVENTORY_CONTAINER_MAX) {
-            count = INVENTORY_CONTAINER_MAX;
-        }
-        InventoryItem contents[INVENTORY_CONTAINER_MAX];
-        memset(contents, 0, sizeof(contents));
-        for (uint8_t i = 0; i < count; ++i) {
-            if (!deserialize_item(f, store, &contents[i])) {
-                return 0;
-            }
-        }
-        if (!inventory_make_container(store, type, contents, count, out_item)) {
-            return 0;
-        }
-        out_item->subtype = subtype;
-        out_item->action_id = action_id;
-    } else {
-        inventory_make_item(type, subtype, out_item);
-        out_item->action_id = action_id;
-    }
-    return 1;
+    return s_io_buf;
+#else
+    static uint8_t s_io_buf[PLAYER_IO_BUF_SIZE];
+    return s_io_buf;
+#endif
 }
 
 struct MemWriter {
     uint8_t* buf;
     size_t   pos;
     size_t   cap;
+};
+
+struct MemReader {
+    const uint8_t* buf;
+    size_t         pos;
+    size_t         len;
 };
 
 static inline int mw_write(MemWriter* mw, const void* src, size_t len)
@@ -213,6 +160,17 @@ static inline int mw_write(MemWriter* mw, const void* src, size_t len)
     return 1;
 }
 
+static inline int mr_read(MemReader* mr, void* dst, size_t len)
+{
+    if (mr->pos + len > mr->len) {
+        return 0;
+    }
+    memcpy(dst, mr->buf + mr->pos, len);
+    mr->pos += len;
+    return 1;
+}
+
+/* Unified recursive in-memory item serializer */
 static int serialize_item_mem(MemWriter* mw, const InventoryStore* store, const InventoryItem* item)
 {
     if (!item || item->type == 0) {
@@ -225,7 +183,7 @@ static int serialize_item_mem(MemWriter* mw, const InventoryStore* store, const 
     if (!mw_write(mw, &item->action_id, sizeof(uint16_t))) return 0;
 
     uint8_t is_container = (item->container < INVENTORY_CONTAINER_COUNT &&
-                           store && store->containers[item->container].used) ? 1 : 0;
+                            store && store->containers[item->container].used) ? 1 : 0;
     if (!mw_write(mw, &is_container, sizeof(uint8_t))) return 0;
 
     if (is_container) {
@@ -241,9 +199,56 @@ static int serialize_item_mem(MemWriter* mw, const InventoryStore* store, const 
     return 1;
 }
 
-#if defined(ESP_PLATFORM)
-#include <esp_heap_caps.h>
-#endif
+/* Unified recursive in-memory item deserializer */
+static int deserialize_item_mem(MemReader* mr, InventoryStore* store, InventoryItem* out_item)
+{
+    if (!out_item) {
+        return 0;
+    }
+    memset(out_item, 0, sizeof(*out_item));
+    out_item->container = INVENTORY_NO_CONTAINER;
+
+    uint16_t type = 0;
+    if (!mr_read(mr, &type, sizeof(uint16_t))) return 0;
+    if (type == 0) {
+        return 1;
+    }
+
+    uint8_t subtype = 0;
+    uint16_t action_id = 0;
+    uint8_t is_container = 0;
+    if (!mr_read(mr, &subtype, sizeof(uint8_t))) return 0;
+    if (!mr_read(mr, &action_id, sizeof(uint16_t))) return 0;
+    if (!mr_read(mr, &is_container, sizeof(uint8_t))) return 0;
+
+    out_item->type = type;
+    out_item->subtype = subtype;
+    out_item->action_id = action_id;
+
+    if (is_container) {
+        uint8_t count = 0;
+        if (!mr_read(mr, &count, sizeof(uint8_t))) return 0;
+        if (count > INVENTORY_CONTAINER_MAX) {
+            count = INVENTORY_CONTAINER_MAX;
+        }
+        InventoryItem contents[INVENTORY_CONTAINER_MAX];
+        memset(contents, 0, sizeof(contents));
+        for (uint8_t i = 0; i < count; ++i) {
+            if (!deserialize_item_mem(mr, store, &contents[i])) {
+                return 0;
+            }
+        }
+        if (!inventory_make_container(store, type, contents, count, out_item)) {
+            return 0;
+        }
+        out_item->subtype = subtype;
+        out_item->action_id = action_id;
+    } else {
+        inventory_make_item(type, subtype, out_item);
+        out_item->action_id = action_id;
+    }
+    return 1;
+}
 
 int player_store_save(GameWorld* world, uint8_t player_index)
 {
@@ -264,20 +269,12 @@ int player_store_save(GameWorld* world, uint8_t player_index)
         return 0;
     }
 
-#if defined(ESP_PLATFORM)
-    static uint8_t* s_save_buf = 0;
-    if (!s_save_buf) {
-        s_save_buf = (uint8_t*)heap_caps_malloc(16384, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-        if (!s_save_buf) s_save_buf = (uint8_t*)malloc(16384);
-        if (!s_save_buf) return 0;
-    }
-#else
-    static uint8_t s_save_buf[16384];
-#endif
+    uint8_t* io_buf = get_io_buf();
+    if (!io_buf) return 0;
     MemWriter mw;
-    mw.buf = s_save_buf;
+    mw.buf = io_buf;
     mw.pos = 0;
-    mw.cap = 16384;
+    mw.cap = PLAYER_IO_BUF_SIZE;
 
     /* 1. Header (64 bytes) */
     uint32_t version = PLAYER_STORE_VERSION;
@@ -396,73 +393,86 @@ int player_store_load(GameWorld* world, uint8_t player_index)
         return 0;
     }
 
+    uint8_t* io_buf = get_io_buf();
+    if (!io_buf) return 0;
+
     FILE* f = fopen(path, "rb");
     if (!f) {
         return 0;
     }
+    size_t nread = fread(io_buf, 1, PLAYER_IO_BUF_SIZE, f);
+    fclose(f);
+    if (nread < 48) {
+        return 0;
+    }
+
+    MemReader mr;
+    mr.buf = io_buf;
+    mr.pos = 0;
+    mr.len = nread;
 
     /* 1. Header Validation */
     char magic[8];
     uint32_t version = 0, acc_num = 0;
     char char_name[32];
 
-    if (fread(magic, 1, 8, f) != 8 || memcmp(magic, PLAYER_STORE_MAGIC, 8) != 0) goto fail;
-    if (fread(&version, 4, 1, f) != 1 || (version < 1 || version > PLAYER_STORE_VERSION)) goto fail;
-    if (fread(&acc_num, 4, 1, f) != 1 || acc_num != acc->number) goto fail;
-    if (fread(char_name, 1, 32, f) != 32) goto fail;
+    if (!mr_read(&mr, magic, 8) || memcmp(magic, PLAYER_STORE_MAGIC, 8) != 0) return 0;
+    if (!mr_read(&mr, &version, 4) || (version < 1 || version > PLAYER_STORE_VERSION)) return 0;
+    if (!mr_read(&mr, &acc_num, 4) || acc_num != acc->number) return 0;
+    if (!mr_read(&mr, char_name, 32)) return 0;
 
     memset(ch, 0, sizeof(*ch));
 
     /* 2. Position & Core Attributes */
-    if (fread(&ch->x, sizeof(uint16_t), 1, f) != 1) goto fail;
-    if (fread(&ch->y, sizeof(uint16_t), 1, f) != 1) goto fail;
-    if (fread(&ch->z, sizeof(uint8_t), 1, f) != 1) goto fail;
-    if (fread(&ch->dir, sizeof(uint8_t), 1, f) != 1) goto fail;
-    if (fread(&ch->health, sizeof(uint16_t), 1, f) != 1) goto fail;
-    if (fread(&ch->max_health, sizeof(uint16_t), 1, f) != 1) goto fail;
-    if (fread(&ch->mana, sizeof(uint16_t), 1, f) != 1) goto fail;
-    if (fread(&ch->max_mana, sizeof(uint16_t), 1, f) != 1) goto fail;
-    if (fread(&ch->experience, sizeof(uint32_t), 1, f) != 1) goto fail;
-    if (fread(&ch->level, sizeof(uint16_t), 1, f) != 1) goto fail;
-    if (fread(&ch->level_percent, sizeof(uint8_t), 1, f) != 1) goto fail;
-    if (fread(&ch->vocation, sizeof(uint8_t), 1, f) != 1) goto fail;
-    if (fread(&ch->looktype, sizeof(uint16_t), 1, f) != 1) goto fail;
-    if (fread(&ch->temple_x, sizeof(uint16_t), 1, f) != 1) goto fail;
-    if (fread(&ch->temple_y, sizeof(uint16_t), 1, f) != 1) goto fail;
-    if (fread(&ch->temple_z, sizeof(uint8_t), 1, f) != 1) goto fail;
-    if (fread(&ch->food_seconds, sizeof(uint16_t), 1, f) != 1) goto fail;
-    if (fread(&ch->food_regen_progress, sizeof(uint8_t), 1, f) != 1) goto fail;
-    if (fread(&ch->respawn_pending, sizeof(uint8_t), 1, f) != 1) goto fail;
+    if (!mr_read(&mr, &ch->x, sizeof(uint16_t))) return 0;
+    if (!mr_read(&mr, &ch->y, sizeof(uint16_t))) return 0;
+    if (!mr_read(&mr, &ch->z, sizeof(uint8_t))) return 0;
+    if (!mr_read(&mr, &ch->dir, sizeof(uint8_t))) return 0;
+    if (!mr_read(&mr, &ch->health, sizeof(uint16_t))) return 0;
+    if (!mr_read(&mr, &ch->max_health, sizeof(uint16_t))) return 0;
+    if (!mr_read(&mr, &ch->mana, sizeof(uint16_t))) return 0;
+    if (!mr_read(&mr, &ch->max_mana, sizeof(uint16_t))) return 0;
+    if (!mr_read(&mr, &ch->experience, sizeof(uint32_t))) return 0;
+    if (!mr_read(&mr, &ch->level, sizeof(uint16_t))) return 0;
+    if (!mr_read(&mr, &ch->level_percent, sizeof(uint8_t))) return 0;
+    if (!mr_read(&mr, &ch->vocation, sizeof(uint8_t))) return 0;
+    if (!mr_read(&mr, &ch->looktype, sizeof(uint16_t))) return 0;
+    if (!mr_read(&mr, &ch->temple_x, sizeof(uint16_t))) return 0;
+    if (!mr_read(&mr, &ch->temple_y, sizeof(uint16_t))) return 0;
+    if (!mr_read(&mr, &ch->temple_z, sizeof(uint8_t))) return 0;
+    if (!mr_read(&mr, &ch->food_seconds, sizeof(uint16_t))) return 0;
+    if (!mr_read(&mr, &ch->food_regen_progress, sizeof(uint8_t))) return 0;
+    if (!mr_read(&mr, &ch->respawn_pending, sizeof(uint8_t))) return 0;
 
     /* 3. Skills */
-    if (fread(ch->skills, sizeof(uint8_t), 7, f) != 7) goto fail;
-    if (fread(ch->skill_tries, sizeof(uint32_t), 7, f) != 7) goto fail;
-    if (fread(ch->skill_percents, sizeof(uint8_t), 7, f) != 7) goto fail;
+    if (!mr_read(&mr, ch->skills, 7 * sizeof(uint8_t))) return 0;
+    if (!mr_read(&mr, ch->skill_tries, 7 * sizeof(uint32_t))) return 0;
+    if (!mr_read(&mr, ch->skill_percents, 7 * sizeof(uint8_t))) return 0;
 
     /* 4. Quests */
-    if (fread(ch->quests_completed, sizeof(uint8_t), 32, f) != 32) goto fail;
+    if (!mr_read(&mr, ch->quests_completed, 32 * sizeof(uint8_t))) return 0;
 
     /* 5. Inventory Initialization & Slots */
     inventory_state_init(&ch->inventory, &world->inventory_store);
     for (int slot = INVENTORY_FIRST_SLOT; slot <= INVENTORY_LAST_SLOT; ++slot) {
-        if (!deserialize_item(f, &world->inventory_store, &ch->inventory.slots[slot])) {
-            goto fail;
+        if (!deserialize_item_mem(&mr, &world->inventory_store, &ch->inventory.slots[slot])) {
+            return 0;
         }
     }
 
     /* 6. Depot Chest & Locker */
     {
         uint8_t has_depot = 0;
-        if (fread(&has_depot, sizeof(uint8_t), 1, f) != 1) goto fail;
+        if (!mr_read(&mr, &has_depot, sizeof(uint8_t))) return 0;
         uint8_t dsize = 0;
         InventoryItem dcontents[INVENTORY_CONTAINER_MAX];
         memset(dcontents, 0, sizeof(dcontents));
         if (has_depot) {
-            if (fread(&dsize, sizeof(uint8_t), 1, f) != 1) goto fail;
+            if (!mr_read(&mr, &dsize, sizeof(uint8_t))) return 0;
             if (dsize > INVENTORY_CONTAINER_MAX) dsize = INVENTORY_CONTAINER_MAX;
             for (uint8_t i = 0; i < dsize; ++i) {
-                if (!deserialize_item(f, &world->inventory_store, &dcontents[i])) {
-                    goto fail;
+                if (!deserialize_item_mem(&mr, &world->inventory_store, &dcontents[i])) {
+                    return 0;
                 }
             }
         }
@@ -485,22 +495,22 @@ int player_store_load(GameWorld* world, uint8_t player_index)
     ch->bank_balance = 0;
     memset(ch->vip_entries, 0, sizeof(ch->vip_entries));
 
-    if (fread(&ch->skull, sizeof(uint8_t), 1, f) == 1) {
-        if (fread(&ch->skull_deadline_ms, sizeof(uint32_t), 1, f) == 1 &&
-            fread(&ch->unjustified_kills, sizeof(uint8_t), 1, f) == 1) {
+    if (mr_read(&mr, &ch->skull, sizeof(uint8_t))) {
+        if (mr_read(&mr, &ch->skull_deadline_ms, sizeof(uint32_t)) &&
+            mr_read(&mr, &ch->unjustified_kills, sizeof(uint8_t))) {
             if (version >= 2) {
                 uint8_t bl = 0;
-                if (fread(&bl, sizeof(uint8_t), 1, f) == 1) {
+                if (mr_read(&mr, &bl, sizeof(uint8_t))) {
                     ch->blessings = bl;
                 }
             }
             uint8_t vcount = 0;
-            if (fread(&vcount, sizeof(uint8_t), 1, f) == 1) {
+            if (mr_read(&mr, &vcount, sizeof(uint8_t))) {
                 if (vcount > MAX_VIP_ENTRIES) vcount = MAX_VIP_ENTRIES;
                 ch->vip_count = vcount;
                 for (uint8_t i = 0; i < vcount; ++i) {
-                    if (fread(&ch->vip_entries[i].creature_id, sizeof(uint32_t), 1, f) != 1 ||
-                        fread(ch->vip_entries[i].name, 1, 32, f) != 32) {
+                    if (!mr_read(&mr, &ch->vip_entries[i].creature_id, sizeof(uint32_t)) ||
+                        !mr_read(&mr, ch->vip_entries[i].name, 32)) {
                         ch->vip_count = i;
                         break;
                     }
@@ -508,16 +518,16 @@ int player_store_load(GameWorld* world, uint8_t player_index)
             }
             if (version >= 3) {
                 uint32_t bal = 0;
-                if (fread(&bal, sizeof(uint32_t), 1, f) == 1) {
+                if (mr_read(&mr, &bal, sizeof(uint32_t))) {
                     ch->bank_balance = bal;
                 }
             }
             if (version >= 4) {
-                fread(ch->quests_completed + 32, sizeof(uint8_t), 32, f);
-                fread(ch->spells_known, sizeof(uint8_t), 16, f);
-                fread(ch->guild_name, 1, 32, f);
-                fread(ch->guild_rank, 1, 32, f);
-                fread(ch->guild_nick, 1, 32, f);
+                mr_read(&mr, ch->quests_completed + 32, 32 * sizeof(uint8_t));
+                mr_read(&mr, ch->spells_known, 16 * sizeof(uint8_t));
+                mr_read(&mr, ch->guild_name, 32);
+                mr_read(&mr, ch->guild_rank, 32);
+                mr_read(&mr, ch->guild_nick, 32);
                 ch->guild_name[31] = '\0';
                 ch->guild_rank[31] = '\0';
                 ch->guild_nick[31] = '\0';
@@ -527,12 +537,7 @@ int player_store_load(GameWorld* world, uint8_t player_index)
 
     ch->initialized = 1;
     ch->inventory_ready = 1;
-    fclose(f);
     return 1;
-
-fail:
-    fclose(f);
-    return 0;
 }
 
 static inline uint64_t fnv1a_init(void)
@@ -586,43 +591,42 @@ int player_store_save_house_items(GameWorld* world)
         return 1;
     }
 
-    char tmp_path[PATH_CAPACITY];
     char final_path[PATH_CAPACITY];
-    int n1 = snprintf(tmp_path, sizeof(tmp_path), "%s/house_items.tmp", g_players_dir);
-    int n2 = snprintf(final_path, sizeof(final_path), "%s/house_items.dat", g_players_dir);
-    if (n1 <= 0 || (size_t)n1 >= sizeof(tmp_path) || n2 <= 0 || (size_t)n2 >= sizeof(final_path)) {
+    int n = snprintf(final_path, sizeof(final_path), "%s/house_items.dat", g_players_dir);
+    if (n <= 0 || (size_t)n >= sizeof(final_path)) {
         return 0;
     }
 
-    FILE* f = fopen(tmp_path, "wb");
-    if (!f) {
-        return 0;
-    }
+    uint8_t* io_buf = get_io_buf();
+    if (!io_buf) return 0;
+    MemWriter mw;
+    mw.buf = io_buf;
+    mw.pos = 0;
+    mw.cap = PLAYER_IO_BUF_SIZE;
 
-    if (fwrite(HOUSE_ITEMS_MAGIC, 1, 8, f) != 8) goto fail;
-    if (fwrite(&house_item_count, sizeof(uint16_t), 1, f) != 1) goto fail;
+    if (!mw_write(&mw, HOUSE_ITEMS_MAGIC, 8)) return 0;
+    if (!mw_write(&mw, &house_item_count, sizeof(uint16_t))) return 0;
 
     for (uint16_t m = 0; m < house_item_count; ++m) {
         const FloorItem* fi = &world->floor_items[match_indices[m]];
-        if (fwrite(&fi->x, sizeof(uint16_t), 1, f) != 1) goto fail;
-        if (fwrite(&fi->y, sizeof(uint16_t), 1, f) != 1) goto fail;
-        if (fwrite(&fi->z, sizeof(uint8_t), 1, f) != 1) goto fail;
-        if (!serialize_item(f, &world->inventory_store, &fi->item)) goto fail;
+        if (!mw_write(&mw, &fi->x, sizeof(uint16_t))) return 0;
+        if (!mw_write(&mw, &fi->y, sizeof(uint16_t))) return 0;
+        if (!mw_write(&mw, &fi->z, sizeof(uint8_t))) return 0;
+        if (!serialize_item_mem(&mw, &world->inventory_store, &fi->item)) return 0;
     }
 
+    FILE* f = fopen(final_path, "wb");
+    if (!f) {
+        return 0;
+    }
+    int ok = (fwrite(mw.buf, 1, mw.pos, f) == mw.pos);
     fclose(f);
-    remove(final_path);
-    if (rename(tmp_path, final_path) != 0) {
+    if (!ok) {
         return 0;
     }
     g_last_house_items_hash = cur_hash;
     g_house_items_saved_once = 1;
     return 1;
-
-fail:
-    fclose(f);
-    remove(tmp_path);
-    return 0;
 }
 
 int player_store_load_house_items(GameWorld* world)
@@ -636,31 +640,41 @@ int player_store_load_house_items(GameWorld* world)
         return 0;
     }
 
+    uint8_t* io_buf = get_io_buf();
+    if (!io_buf) return 0;
+
     FILE* f = fopen(path, "rb");
     if (!f) {
         return 0;
     }
+    size_t nread = fread(io_buf, 1, PLAYER_IO_BUF_SIZE, f);
+    fclose(f);
+    if (nread < 10) {
+        return 0;
+    }
+
+    MemReader mr;
+    mr.buf = io_buf;
+    mr.pos = 0;
+    mr.len = nread;
 
     char magic[8];
     uint16_t count = 0;
-    if (fread(magic, 1, 8, f) != 8 || memcmp(magic, HOUSE_ITEMS_MAGIC, 8) != 0) {
-        fclose(f);
-        return 0;
-    }
-    if (fread(&count, sizeof(uint16_t), 1, f) != 1) {
-        fclose(f);
+    if (!mr_read(&mr, magic, 8) || memcmp(magic, HOUSE_ITEMS_MAGIC, 8) != 0 ||
+        !mr_read(&mr, &count, sizeof(uint16_t))) {
         return 0;
     }
 
+    uint64_t cur_hash = fnv1a_init();
     int loaded = 0;
     for (uint16_t i = 0; i < count; ++i) {
         uint16_t x = 0, y = 0;
         uint8_t z = 0;
         InventoryItem item;
-        if (fread(&x, sizeof(uint16_t), 1, f) != 1 ||
-            fread(&y, sizeof(uint16_t), 1, f) != 1 ||
-            fread(&z, sizeof(uint8_t), 1, f) != 1 ||
-            !deserialize_item(f, &world->inventory_store, &item)) {
+        if (!mr_read(&mr, &x, sizeof(uint16_t)) ||
+            !mr_read(&mr, &y, sizeof(uint16_t)) ||
+            !mr_read(&mr, &z, sizeof(uint8_t)) ||
+            !deserialize_item_mem(&mr, &world->inventory_store, &item)) {
             break;
         }
         if (item.type != 0 && world->floor_count < FLOOR_ITEM_CAPACITY) {
@@ -669,11 +683,16 @@ int player_store_load_house_items(GameWorld* world)
             fi->y = y;
             fi->z = z;
             fi->item = item;
+            cur_hash = fnv1a_step(cur_hash, x);
+            cur_hash = fnv1a_step(cur_hash, y);
+            cur_hash = fnv1a_step(cur_hash, z);
+            cur_hash = hash_house_item(cur_hash, &world->inventory_store, &item);
             ++loaded;
         }
     }
 
-    fclose(f);
+    g_last_house_items_hash = cur_hash;
+    g_house_items_saved_once = 1;
     return loaded;
 }
 
