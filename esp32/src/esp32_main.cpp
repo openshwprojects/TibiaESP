@@ -45,6 +45,13 @@ static GameWorld* g_world = NULL;
 static HttpServer g_http_server;
 static PendingLogin g_pending_logins[MAX_PENDING_LOGINS];
 static volatile int g_pending_serial_cmd = 0;
+static uint32_t g_boot_map_ms = 0;
+static uint32_t g_boot_mon_ms = 0;
+static uint32_t g_boot_homes_ms = 0;
+static uint32_t g_boot_npc_ms = 0;
+static uint32_t g_boot_houses_ms = 0;
+static uint32_t g_boot_world_ms = 0;
+static uint32_t g_boot_total_ms = 0;
 
 static void print_esp32_status();
 static void run_esp32_benchmark();
@@ -137,10 +144,14 @@ static void server_task(void* param)
     }
 
     const char* map_root = "/littlefs";
+    uint32_t boot_t0 = millis();
+    uint32_t step_t0 = boot_t0;
     printf("[MAP] Loading Rookgaard world from %s...\n", map_root);
     int map_loaded = world_map_init(map_root, START_X, START_Y, GROUND_FLOOR);
+    g_boot_map_ms = millis() - step_t0;
     if (map_loaded) {
-        printf("[MAP] Original map loaded successfully from %s\n", map_root);
+        printf("[MAP] Original map loaded successfully from %s (%u ms)\n",
+               map_root, (unsigned)g_boot_map_ms);
     } else {
         printf("[MAP] Warning: Original map unavailable; using endless grass fallback\n");
     }
@@ -153,40 +164,54 @@ static void server_task(void* param)
         return;
     }
 
+    step_t0 = millis();
     if (!monster_catalog_init(map_root)) {
         fprintf(stderr, "[ERROR] Required monster catalogue unavailable: %s\n", monster_catalog_last_error());
         vTaskDelete(NULL);
         return;
     }
-    printf("[MON] Monster catalogue indexed %u definitions from %s/mon\n",
-           monster_catalog_count(), map_root);
+    g_boot_mon_ms = millis() - step_t0;
+    printf("[MON] Monster catalogue indexed %u definitions from %s/mon (%u ms)\n",
+           monster_catalog_count(), map_root, (unsigned)g_boot_mon_ms);
 
+    step_t0 = millis();
     if (!monster_home_catalog_init(map_root)) {
         fprintf(stderr, "[ERROR] Required monster homes unavailable: %s\n", monster_catalog_last_error());
         vTaskDelete(NULL);
         return;
     }
-    printf("[MON] Monster-home catalogue indexed %u homes from %s/dat/monster.db\n",
-           monster_home_catalog_count(), map_root);
+    g_boot_homes_ms = millis() - step_t0;
+    printf("[MON] Monster-home catalogue indexed %u homes from %s/dat/monster.db (%u ms)\n",
+           monster_home_catalog_count(), map_root, (unsigned)g_boot_homes_ms);
 
+    step_t0 = millis();
     if (!npc_catalog_init(map_root)) {
         fprintf(stderr, "[ERROR] Required NPC catalogue unavailable: %s\n", npc_catalog_last_error());
         vTaskDelete(NULL);
         return;
     }
-    printf("[NPC] NPC catalogue indexed %u definitions from %s/npc\n",
-           npc_catalog_count(), map_root);
+    g_boot_npc_ms = millis() - step_t0;
+    printf("[NPC] NPC catalogue indexed %u definitions from %s/npc (%u ms)\n",
+           npc_catalog_count(), map_root, (unsigned)g_boot_npc_ms);
 
+    step_t0 = millis();
     houses_init(map_root);
-    printf("[HOUSE] House system indexed %d houses\n", houses_count());
+    g_boot_houses_ms = millis() - step_t0;
+    printf("[HOUSE] House system indexed %d houses (%u ms)\n",
+           houses_count(), (unsigned)g_boot_houses_ms);
     printf("[MOVEUSE] Indexed %d portals and %d coord rules\n",
            world_map_portal_count(), world_map_coord_rule_count());
+    step_t0 = millis();
     if (!game_world_init(g_world, g_sessions, MAX_GAME_SESSIONS)) {
         fprintf(stderr, "[ERROR] Game world metadata init failed below %s\n", map_root);
         vTaskDelete(NULL);
         return;
     }
-    printf("[WORLD] Game world initialized for Rookgaard.\n");
+    g_boot_world_ms = millis() - step_t0;
+    g_boot_total_ms = millis() - boot_t0;
+    printf("[WORLD] Game world initialized (%u ms). Total boot load: %u ms | Free Heap: %u | Free PSRAM: %u\n",
+           (unsigned)g_boot_world_ms, (unsigned)g_boot_total_ms,
+           (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getFreePsram());
 
     if (!net_init()) {
         fprintf(stderr, "[ERROR] net_init() failed\n");
@@ -418,7 +443,7 @@ static void server_task(void* param)
 void setup()
 {
     Serial.begin(115200);
-    delay(1500);
+    delay(200);
 
     Serial.println("\n\n==============================================");
     Serial.println("  TibiaESP 7.7 ESP32-S3 Server Starting Up   ");
@@ -466,6 +491,10 @@ static void print_esp32_status()
     Serial.printf("MoveUse Rules : Portals=%d, CoordRules=%d, PAK=%d\n",
                   world_map_portal_count(), world_map_coord_rule_count(),
                   world_map_pak_enabled());
+    Serial.printf("Boot Timings  : Total=%u ms (Map=%u, Mon=%u, Homes=%u, NPC=%u, Houses=%u, World=%u)\n",
+                  (unsigned)g_boot_total_ms, (unsigned)g_boot_map_ms, (unsigned)g_boot_mon_ms,
+                  (unsigned)g_boot_homes_ms, (unsigned)g_boot_npc_ms, (unsigned)g_boot_houses_ms,
+                  (unsigned)g_boot_world_ms);
     if (g_world) {
         int active_players = 0;
         int active_mons = 0;

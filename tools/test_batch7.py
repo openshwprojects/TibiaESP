@@ -87,6 +87,17 @@ def has_item_in_inv(client, item_id):
     return False
 
 
+def teleport_and_wait(client, x, y, z, timeout=2.5):
+    old_pos = client.pos
+    send_words(client, f"/tp {x} {y} {z}")
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        drain_session(client, 0.05)
+        if client.pos != old_pos and abs(client.pos[0] - x) <= 8 and abs(client.pos[1] - y) <= 8 and client.pos[2] == z:
+            return client.pos
+    return client.pos
+
+
 def test_exiva_cases(host):
     print("\n[1/3] Testing 'exiva' (Find Person) across 11 distance, floor & compass cases...")
     name1 = ACCOUNTS[0][2]
@@ -105,61 +116,55 @@ def test_exiva_cases(host):
     drain_session(c1, 0.25)
 
     # Case 1: Standing next to you (dist <= 4, dz == 0)
-    send_words(c1, "/tp 32097 32219 7")
-    send_words(c2, "/tp 32098 32219 7")
+    teleport_and_wait(c1, 32097, 32219, 7)
+    teleport_and_wait(c2, 32098, 32219, 7)
     send_words(c1, "!fullheal")
     drain_session(c1, 0.2)
-    drain_session(c2, 0.2)
     c1.text_messages.clear()
     send_words(c1, f'exiva "{name2}"')
     msg = wait_for_message(c1, f"{name2} is standing next to you.")
     print(f"  [Case 01] Adjacent exiva -> {msg!r}")
 
     # Case 2: 10 tiles East (dist=10, dx=+10, dy=0, dz=0)
-    send_words(c2, "/tp 32107 32219 7")
+    teleport_and_wait(c2, 32107, 32219, 7)
     send_words(c1, "!fullheal")
     drain_session(c1, 0.15)
-    drain_session(c2, 0.15)
     c1.text_messages.clear()
     send_words(c1, f'exiva "{name2}"')
     msg = wait_for_message(c1, f"{name2} is to the east.")
     print(f"  [Case 02] Short east exiva -> {msg!r}")
 
     # Case 3: 15 tiles North-West (dx=-15, dy=-15, dz=0)
-    send_words(c2, "/tp 32082 32204 7")
+    teleport_and_wait(c2, 32082, 32204, 7)
     send_words(c1, "!fullheal")
     drain_session(c1, 0.15)
-    drain_session(c2, 0.15)
     c1.text_messages.clear()
     send_words(c1, f'exiva "{name2}"')
     msg = wait_for_message(c1, f"{name2} is to the north-west.")
     print(f"  [Case 03] Diagonal north-west exiva -> {msg!r}")
 
     # Case 4: 176 tiles East-North-East (100 < dist <= 274, adx=176 > 2*ady=156 -> east)
-    send_words(c2, "/tp 32273 32141 7")
+    teleport_and_wait(c2, 32273, 32141, 7)
     send_words(c1, "!fullheal")
     drain_session(c1, 0.15)
-    drain_session(c2, 0.15)
     c1.text_messages.clear()
     send_words(c1, f'exiva "{name2}"')
     msg = wait_for_message(c1, f"{name2} is far to the east.")
     print(f"  [Case 04] Far east exiva -> {msg!r}")
 
-    # Case 5: Venore (dist = 860 > 274 -> very far to the east)
-    send_words(c2, "/tp 32957 32076 7")
+    # Case 5: Carlin Temple from Thais Temple (dy = -459, dist = 459 > 274 -> very far to the north)
+    teleport_and_wait(c1, 32369, 32241, 7)
+    teleport_and_wait(c2, 32360, 31782, 7)
     send_words(c1, "!fullheal")
     drain_session(c1, 0.15)
-    drain_session(c2, 0.15)
     c1.text_messages.clear()
     send_words(c1, f'exiva "{name2}"')
-    msg = wait_for_message(c1, f"{name2} is very far to the east.")
-    print(f"  [Case 05] Very far east exiva -> {msg!r}")
+    msg = wait_for_message(c1, f"{name2} is very far to the north.")
+    print(f"  [Case 05] Very far north exiva -> {msg!r}")
 
     # Case 6: Directly above you (dz = -1, dist <= 4)
-    send_words(c2, "/tp 32097 32215 6")
-    drain_session(c2, 0.2)
-    tx6, ty6, _ = c2.pos
-    send_words(c1, f"/tp {tx6} {ty6} 7")
+    tx6, ty6, _ = teleport_and_wait(c2, 32097, 32215, 6)
+    teleport_and_wait(c1, tx6, ty6, 7)
     send_words(c1, "!fullheal")
     drain_session(c1, 0.2)
     c1.text_messages.clear()
@@ -168,10 +173,8 @@ def test_exiva_cases(host):
     print(f"  [Case 06] Above you exiva -> {msg!r}")
 
     # Case 7: Directly below you (dz = +1, dist <= 4)
-    send_words(c2, "/tp 32097 32214 8")
-    drain_session(c2, 0.2)
-    tx8, ty8, _ = c2.pos
-    send_words(c1, f"/tp {tx8} {ty8} 7")
+    tx8, ty8, _ = teleport_and_wait(c2, 32097, 32214, 8)
+    teleport_and_wait(c1, tx8, ty8, 7)
     send_words(c1, "!fullheal")
     drain_session(c1, 0.2)
     c1.text_messages.clear()
@@ -180,10 +183,8 @@ def test_exiva_cases(host):
     print(f"  [Case 07] Below you exiva -> {msg!r}")
 
     # Case 8: Higher level to the north (c2 at z=6, c1 20 tiles south at z=7)
-    send_words(c2, "/tp 32097 32215 6")
-    drain_session(c2, 0.2)
-    tx6, ty6, _ = c2.pos
-    send_words(c1, f"/tp {tx6} {ty6 + 20} 7")
+    tx6, ty6, _ = teleport_and_wait(c2, 32097, 32215, 6)
+    teleport_and_wait(c1, tx6, ty6 + 20, 7)
     send_words(c1, "!fullheal")
     drain_session(c1, 0.2)
     c1.text_messages.clear()
@@ -192,10 +193,8 @@ def test_exiva_cases(host):
     print(f"  [Case 08] Higher level north exiva -> {msg!r}")
 
     # Case 9: Lower level to the south (c2 at z=8, c1 20 tiles north at z=7)
-    send_words(c2, "/tp 32097 32214 8")
-    drain_session(c2, 0.2)
-    tx8, ty8, _ = c2.pos
-    send_words(c1, f"/tp {tx8} {ty8 - 20} 7")
+    tx8, ty8, _ = teleport_and_wait(c2, 32097, 32214, 8)
+    teleport_and_wait(c1, tx8, ty8 - 20, 7)
     send_words(c1, "!fullheal")
     drain_session(c1, 0.2)
     c1.text_messages.clear()
@@ -204,11 +203,10 @@ def test_exiva_cases(host):
     print(f"  [Case 09] Lower level south exiva -> {msg!r}")
 
     # Case 10: Unquoted exiva syntax
-    send_words(c1, "/tp 32097 32219 7")
-    send_words(c2, "/tp 32098 32219 7")
+    teleport_and_wait(c1, 32097, 32219, 7)
+    teleport_and_wait(c2, 32098, 32219, 7)
     send_words(c1, "!fullheal")
     drain_session(c1, 0.15)
-    drain_session(c2, 0.15)
     c1.text_messages.clear()
     send_words(c1, f"exiva {name2}")
     msg = wait_for_message(c1, f"{name2} is standing next to you.")
@@ -517,51 +515,60 @@ def test_20_console_commands(host):
 
 
 def main():
+    target_host = HOST
+    external_server = False
+    if len(sys.argv) >= 3 and sys.argv[1] == "--host":
+        target_host = sys.argv[2]
+        external_server = True
+
     print("==================================================")
     print("   TIBIAESP BATCH 7 AUTOMATED VERIFICATION SUITE  ")
-    print("   (44 Test Cases: Exiva, 7.7 Spells, 20 Cmds)    ")
+    print(f"   (44 Test Cases @ {target_host})                ")
     print("==================================================")
 
-    for pattern in [
-        os.path.join(REPO_ROOT, "data", "*", "players", "*.dat"),
-        os.path.join(REPO_ROOT, "data", "*", "players", "*.tmp"),
-        os.path.join(REPO_ROOT, "data", "realots-map", "players", "*.dat"),
-    ]:
-        for p in glob.glob(pattern):
-            try:
-                os.remove(p)
-            except OSError:
-                pass
-
+    proc = None
+    t_reader = None
     server_logs = []
 
-    def log_reader(pipe):
-        for line in iter(pipe.readline, b""):
-            server_logs.append(line.decode("latin1", errors="replace"))
-        pipe.close()
+    if not external_server:
+        for pattern in [
+            os.path.join(REPO_ROOT, "data", "*", "players", "*.dat"),
+            os.path.join(REPO_ROOT, "data", "*", "players", "*.tmp"),
+            os.path.join(REPO_ROOT, "data", "realots-map", "players", "*.dat"),
+        ]:
+            for p in glob.glob(pattern):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
 
-    proc = subprocess.Popen(
-        [SERVER_EXE],
-        cwd=os.path.dirname(SERVER_EXE),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-    )
-    t_reader = threading.Thread(target=log_reader, args=(proc.stdout,), daemon=True)
-    t_reader.start()
+        def log_reader(pipe):
+            for line in iter(pipe.readline, b""):
+                server_logs.append(line.decode("latin1", errors="replace"))
+            pipe.close()
 
-    start_wait = time.time()
-    while time.time() - start_wait < 20.0:
-        if any("Press Ctrl+C" in line for line in server_logs):
-            break
-        time.sleep(0.05)
-    time.sleep(0.1)
+        proc = subprocess.Popen(
+            [SERVER_EXE],
+            cwd=os.path.dirname(SERVER_EXE),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
+        t_reader = threading.Thread(target=log_reader, args=(proc.stdout,), daemon=True)
+        t_reader.start()
+
+        start_wait = time.time()
+        while time.time() - start_wait < 20.0:
+            if any("Press Ctrl+C" in line for line in server_logs):
+                break
+            time.sleep(0.05)
+        time.sleep(0.1)
 
     try:
-        test_exiva_cases(HOST)
+        test_exiva_cases(target_host)
         time.sleep(0.3)
-        test_classic_77_spells(HOST)
+        test_classic_77_spells(target_host)
         time.sleep(0.3)
-        test_20_console_commands(HOST)
+        test_20_console_commands(target_host)
         print("\n==================================================")
         print("   ALL 44 BATCH 7 AUTOMATED TESTS PASSED!         ")
         print("==================================================")
@@ -575,16 +582,18 @@ def main():
             print("".join(server_logs[-40:]))
         return 1
     finally:
-        try:
-            proc.terminate()
-            proc.wait(timeout=1.0)
-        except Exception:
+        if proc is not None:
             try:
-                proc.kill()
+                proc.terminate()
                 proc.wait(timeout=1.0)
             except Exception:
-                pass
-        t_reader.join(timeout=1.0)
+                try:
+                    proc.kill()
+                    proc.wait(timeout=1.0)
+                except Exception:
+                    pass
+        if t_reader is not None:
+            t_reader.join(timeout=1.0)
 
 
 if __name__ == "__main__":

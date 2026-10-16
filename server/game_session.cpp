@@ -490,6 +490,11 @@ static void send_icons(GameSession* s)
     out_send(s, &w);
 }
 
+static inline uint64_t slot_bit(uint8_t idx)
+{
+    return static_cast<uint64_t>(1) << (idx & 63u);
+}
+
 static uint8_t get_player_skull_for(const GameSession* viewer, const GameSession* subject)
 {
     if (!subject) return SKULL_NONE;
@@ -497,7 +502,7 @@ static uint8_t get_player_skull_for(const GameSession* viewer, const GameSession
     if (subject->skull == SKULL_WHITE) return SKULL_WHITE;
 
     if (viewer && viewer != subject) {
-        if (viewer->attacked_by_players_mask & (1ULL << subject->slot)) {
+        if (viewer->attacked_by_players_mask & slot_bit(subject->slot)) {
             return SKULL_YELLOW;
         }
     }
@@ -541,10 +546,10 @@ static uint8_t get_player_shield_for(const GameSession* viewer, const GameSessio
         }
     }
 
-    if (viewer->party_invites_mask & (1ULL << subject->slot)) {
+    if (viewer->party_invites_mask & slot_bit(subject->slot)) {
         return SHIELD_WHITEYELLOW;
     }
-    if (subject->party_invites_mask & (1ULL << viewer->slot)) {
+    if (subject->party_invites_mask & slot_bit(viewer->slot)) {
         return SHIELD_WHITEBLUE;
     }
 
@@ -569,39 +574,44 @@ static uint8_t monster_health_percent(const Monster* monster)
     return (uint8_t)(percent < 100u ? percent : 100u);
 }
 
+static void write_outfit_bytes(NetMsgWriter* w, uint16_t look_type,
+                               uint8_t head, uint8_t body, uint8_t legs,
+                               uint8_t feet, uint16_t look_item)
+{
+    nmw_u16(w, look_type);
+    if (look_type != 0) {
+        nmw_u8(w, head);
+        nmw_u8(w, body);
+        nmw_u8(w, legs);
+        nmw_u8(w, feet);
+    } else {
+        nmw_u16(w, look_item);
+    }
+}
+
 static void write_player_outfit(NetMsgWriter* w, const GameSession* subject)
 {
     if (player_is_invisible(subject)) {
-        nmw_u16(w, 0);
-        nmw_u8(w, 0);
-        nmw_u8(w, 0);
-        nmw_u8(w, 0);
-        nmw_u8(w, 0);
+        write_outfit_bytes(w, 0, 0, 0, 0, 0, 0);
     } else if (subject->illusion_until_ms != 0 &&
                (int32_t)(subject->illusion_until_ms - net_now_ms()) > 0) {
-        if (subject->illusion_looktype != 0) {
-            nmw_u16(w, subject->illusion_looktype);
-            nmw_u8(w, subject->illusion_colors[0]);
-            nmw_u8(w, subject->illusion_colors[1]);
-            nmw_u8(w, subject->illusion_colors[2]);
-            nmw_u8(w, subject->illusion_colors[3]);
-        } else {
-            nmw_u16(w, 0);
-            nmw_u16(w, subject->illusion_lookitem);
-        }
+        write_outfit_bytes(w, subject->illusion_looktype,
+                           subject->illusion_colors[0],
+                           subject->illusion_colors[1],
+                           subject->illusion_colors[2],
+                           subject->illusion_colors[3],
+                           subject->illusion_lookitem);
     } else {
-        nmw_u16(w, subject->looktype ? subject->looktype : PLAYER_LOOKTYPE);
-        nmw_u8(w, subject->look_head);
-        nmw_u8(w, subject->look_body);
-        nmw_u8(w, subject->look_legs);
-        nmw_u8(w, subject->look_feet);
+        write_outfit_bytes(w, subject->looktype ? subject->looktype : PLAYER_LOOKTYPE,
+                           subject->look_head, subject->look_body,
+                           subject->look_legs, subject->look_feet, 0);
     }
 }
 
 static void add_creature(NetMsgWriter* w, GameSession* viewer,
                          const GameSession* subject)
 {
-    uint64_t mask = (1ULL << subject->player_index);
+    uint64_t mask = slot_bit(subject->player_index);
     if (viewer->known_players & mask) {
         nmw_u16(w, CREATURE_KNOWN);
         nmw_u32(w, subject->creature_id);
@@ -639,15 +649,10 @@ static void add_monster(NetMsgWriter* w, GameSession* viewer,
     }
     nmw_u8(w, monster_health_percent(monster));
     nmw_u8(w, monster->dir);
-    nmw_u16(w, type->outfit.look_type);
-    if (type->outfit.look_type != 0) {
-        nmw_u8(w, type->outfit.colors[0]);
-        nmw_u8(w, type->outfit.colors[1]);
-        nmw_u8(w, type->outfit.colors[2]);
-        nmw_u8(w, type->outfit.colors[3]);
-    } else {
-        nmw_u16(w, type->outfit.look_item);
-    }
+    write_outfit_bytes(w, type->outfit.look_type,
+                       type->outfit.colors[0], type->outfit.colors[1],
+                       type->outfit.colors[2], type->outfit.colors[3],
+                       type->outfit.look_item);
     nmw_u8(w, 0);                           /* light level */
     nmw_u8(w, 0);                           /* light color */
     uint32_t speed = type->speed > 0 ? (uint32_t)type->speed : 1u;
@@ -673,15 +678,10 @@ static void add_npc(NetMsgWriter* w, GameSession* viewer,
     }
     nmw_u8(w, 100);                         /* NPCs are not combat targets */
     nmw_u8(w, npc->dir);
-    nmw_u16(w, type->outfit.look_type);
-    if (type->outfit.look_type != 0) {
-        nmw_u8(w, type->outfit.colors[0]);
-        nmw_u8(w, type->outfit.colors[1]);
-        nmw_u8(w, type->outfit.colors[2]);
-        nmw_u8(w, type->outfit.colors[3]);
-    } else {
-        nmw_u16(w, type->outfit.look_item);
-    }
+    write_outfit_bytes(w, type->outfit.look_type,
+                       type->outfit.colors[0], type->outfit.colors[1],
+                       type->outfit.colors[2], type->outfit.colors[3],
+                       type->outfit.look_item);
     nmw_u8(w, 0);                           /* light level */
     nmw_u8(w, 0);                           /* light color */
     nmw_u16(w, type->speed ? type->speed : 1);
@@ -11358,7 +11358,7 @@ static int is_attack_justified(const GameSession* attacker, const GameSession* v
 {
     if (!attacker || !victim) return 0;
     if (victim->skull == SKULL_WHITE || victim->skull == SKULL_RED) return 1;
-    if (attacker->attacked_by_players_mask & (1ULL << victim->slot)) return 1;
+    if (attacker->attacked_by_players_mask & slot_bit(victim->slot)) return 1;
     return 0;
 }
 
@@ -11424,8 +11424,8 @@ static void leave_party_internal(GameSession* s)
 
     for (int i = 0; i < world->session_count; ++i) {
         GameSession* other = &world->sessions[i];
-        other->party_invites_mask &= ~(1ULL << s->slot);
-        other->party_invited_by_mask &= ~(1ULL << s->slot);
+        other->party_invites_mask &= ~slot_bit(s->slot);
+        other->party_invited_by_mask &= ~slot_bit(s->slot);
     }
     s->party_invites_mask = 0;
     s->party_invited_by_mask = 0;
@@ -11517,8 +11517,8 @@ static void handle_party_invite(GameSession* s, NetMsgReader* r)
         s->party_shared_exp = 0;
     }
 
-    s->party_invites_mask |= (1ULL << target->slot);
-    target->party_invited_by_mask |= (1ULL << s->slot);
+    s->party_invites_mask |= slot_bit(target->slot);
+    target->party_invited_by_mask |= slot_bit(s->slot);
 
     char msg[96];
     snprintf(msg, sizeof(msg), "%s has invited you to their party.", s->name);
@@ -11541,14 +11541,14 @@ static void handle_party_join(GameSession* s, NetMsgReader* r)
         return;
     }
 
-    if (!(s->party_invited_by_mask & (1ULL << leader->slot))) {
+    if (!(s->party_invited_by_mask & slot_bit(leader->slot))) {
         send_text(s, MESSAGE_FAILURE, "You are not invited to this party.");
         return;
     }
 
     s->party_leader_slot = leader->slot;
-    s->party_invited_by_mask &= ~(1ULL << leader->slot);
-    leader->party_invites_mask &= ~(1ULL << s->slot);
+    s->party_invited_by_mask &= ~slot_bit(leader->slot);
+    leader->party_invites_mask &= ~slot_bit(s->slot);
 
     char msg[96];
     snprintf(msg, sizeof(msg), "%s has joined the party.", s->name);
@@ -11564,8 +11564,8 @@ static void handle_party_revoke(GameSession* s, NetMsgReader* r)
     GameSession* target = player_by_creature_id(s->world, target_id);
     if (!target) return;
 
-    s->party_invites_mask &= ~(1ULL << target->slot);
-    target->party_invited_by_mask &= ~(1ULL << s->slot);
+    s->party_invites_mask &= ~slot_bit(target->slot);
+    target->party_invited_by_mask &= ~slot_bit(s->slot);
 
     int member_count = 0;
     for (int i = 0; i < s->world->session_count; ++i) {
@@ -12294,18 +12294,18 @@ static void register_pvp_combat(GameSession* attacker, GameSession* victim, uint
 
     /* If victim is already red or white skulled, attacker defends against / hunts criminal */
     if (victim->skull == SKULL_WHITE || victim->skull == SKULL_RED) {
-        victim->attacked_by_players_mask |= (1ULL << attacker->slot);
+        victim->attacked_by_players_mask |= slot_bit(attacker->slot);
         send_creature_skull(victim, attacker->creature_id, SKULL_YELLOW);
         return;
     }
 
     /* If victim previously attacked attacker, attacker is defending */
-    if (attacker->attacked_by_players_mask & (1ULL << victim->slot)) {
+    if (attacker->attacked_by_players_mask & slot_bit(victim->slot)) {
         return;
     }
 
     /* Unprovoked attack on innocent player */
-    victim->attacked_by_players_mask |= (1ULL << attacker->slot);
+    victim->attacked_by_players_mask |= slot_bit(attacker->slot);
     if (attacker->skull == SKULL_NONE) {
         attacker->skull = SKULL_WHITE;
         attacker->skull_deadline_ms = now + 15 * 60 * 1000;

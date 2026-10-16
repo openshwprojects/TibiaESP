@@ -108,6 +108,7 @@ static char g_sector_path[WORLD_PATH_CAPACITY];
 static char g_snapshot_path[WORLD_PATH_CAPACITY];
 static int g_snapshot_enabled;
 static int g_snapshot_full;
+static int g_origmap_enabled;
 static char g_objects_path[WORLD_PATH_CAPACITY];
 static char g_moveuse_path[WORLD_PATH_CAPACITY];
 
@@ -701,6 +702,8 @@ static int load_collision_moves(void)
     return !read_failed;
 }
 
+static const PakSectorEntry* find_pak_entry(int sx, int sy, int sz);
+
 int world_map_init(const char* root, int start_x, int start_y, int start_z)
 {
 #if defined(ESP_PLATFORM)
@@ -733,16 +736,76 @@ int world_map_init(const char* root, int start_x, int start_y, int start_z)
     g_enabled = 0;
     g_snapshot_enabled = 0;
     g_snapshot_full = 0;
+    g_origmap_enabled = 0;
     g_pak_entry_count = 0;
     memset(g_pak_path, 0, sizeof(g_pak_path));
     if (!root || !root[0] ||
         !path_join(g_sector_path, sizeof(g_sector_path), root, "origmap") ||
         !path_join(g_objects_path, sizeof(g_objects_path), root, "dat/objects.srv") ||
         !path_join(g_moveuse_path, sizeof(g_moveuse_path), root,
-                   "dat/moveuse.dat") ||
-        !load_object_types() || !load_collision_moves()) {
+                   "dat/moveuse.dat")) {
         return 0;
     }
+
+#if defined(ESP_PLATFORM)
+    int meta_cached = 0;
+    char meta_cache_path[WORLD_PATH_CAPACITY];
+    meta_cache_path[0] = '\0';
+    const size_t item_meta_bytes =
+        (size_t)((const char*)&g_map_data->caches[0] - (const char*)&g_map_data->type_flags[0]);
+    if (path_join(meta_cache_path, sizeof(meta_cache_path), root, "map_meta.bin")) {
+        FILE* mf = fopen(meta_cache_path, "rb");
+        if (mf) {
+            char magic[8];
+            uint32_t meta_sz = 0, pool_used = 0;
+            uint16_t p_cnt = 0, cr_cnt = 0;
+            if (fread(magic, 1, 8, mf) == 8 && memcmp(magic, "MAPMET01", 8) == 0 &&
+                fread(&meta_sz, sizeof(uint32_t), 1, mf) == 1 && meta_sz == (uint32_t)item_meta_bytes &&
+                fread(&p_cnt, sizeof(uint16_t), 1, mf) == 1 && p_cnt <= MAX_MOVEUSE_PORTALS &&
+                fread(&cr_cnt, sizeof(uint16_t), 1, mf) == 1 && cr_cnt <= MAX_MOVEUSE_COORD_RULES &&
+                fread(&pool_used, sizeof(uint32_t), 1, mf) == 1 && pool_used <= sizeof(g_coord_rule_pool) &&
+                fread(&g_map_data->type_flags[0], 1, item_meta_bytes, mf) == item_meta_bytes &&
+                fread(g_portals, sizeof(MoveUsePortal), p_cnt, mf) == p_cnt &&
+                fread(g_coord_rules, sizeof(MoveUseCoordRule), cr_cnt, mf) == cr_cnt &&
+                fread(g_coord_rule_pool, 1, pool_used, mf) == pool_used) {
+                g_portal_count = p_cnt;
+                g_coord_rule_count = cr_cnt;
+                g_coord_rule_pool_used = pool_used;
+                g_metadata_loaded = 1;
+                meta_cached = 1;
+            }
+            fclose(mf);
+        }
+    }
+    if (!meta_cached) {
+        if (!load_object_types() || !load_collision_moves()) {
+            return 0;
+        }
+        if (meta_cache_path[0]) {
+            FILE* mf = fopen(meta_cache_path, "wb");
+            if (mf) {
+                uint32_t meta_sz = (uint32_t)item_meta_bytes;
+                uint16_t p_cnt = g_portal_count;
+                uint16_t cr_cnt = g_coord_rule_count;
+                uint32_t pool_used = g_coord_rule_pool_used;
+                fwrite("MAPMET01", 1, 8, mf);
+                fwrite(&meta_sz, sizeof(uint32_t), 1, mf);
+                fwrite(&p_cnt, sizeof(uint16_t), 1, mf);
+                fwrite(&cr_cnt, sizeof(uint16_t), 1, mf);
+                fwrite(&pool_used, sizeof(uint32_t), 1, mf);
+                fwrite(&g_map_data->type_flags[0], 1, item_meta_bytes, mf);
+                fwrite(g_portals, sizeof(MoveUsePortal), p_cnt, mf);
+                fwrite(g_coord_rules, sizeof(MoveUseCoordRule), cr_cnt, mf);
+                fwrite(g_coord_rule_pool, 1, pool_used, mf);
+                fclose(mf);
+            }
+        }
+    }
+#else
+    if (!load_object_types() || !load_collision_moves()) {
+        return 0;
+    }
+#endif
 
     if (path_join(g_snapshot_path, sizeof(g_snapshot_path), root, "map")) {
         char probe_snap[WORLD_PATH_CAPACITY];
@@ -813,27 +876,25 @@ int world_map_init(const char* root, int start_x, int start_y, int start_z)
 
     int probe_ok = 0;
     if (g_pak_entry_count > 0) {
-        for (uint32_t i = 0; i < g_pak_entry_count; ++i) {
-            if (g_pak_entries[i].sx == (uint16_t)(start_x / SECTOR_SIZE) &&
-                g_pak_entries[i].sy == (uint16_t)(start_y / SECTOR_SIZE) &&
-                g_pak_entries[i].sz == (uint8_t)start_z) {
-                probe_ok = 1;
-                break;
-            }
+        if (find_pak_entry(start_x / SECTOR_SIZE, start_y / SECTOR_SIZE, start_z) != 0) {
+            probe_ok = 1;
         }
     }
 
-    char probe[WORLD_PATH_CAPACITY];
-    int n = snprintf(probe, sizeof(probe), "%s/%04d-%04d-%02d.sec",
-                     g_sector_path, start_x / SECTOR_SIZE,
-                     start_y / SECTOR_SIZE, start_z);
-    FILE* file = 0;
-    if (n > 0 && n < (int)sizeof(probe)) {
-        file = fopen(probe, "rb");
-    }
-    if (file) {
-        fclose(file);
-        probe_ok = 1;
+    if (!g_pak_entry_count) {
+        char probe[WORLD_PATH_CAPACITY];
+        int n = snprintf(probe, sizeof(probe), "%s/%04d-%04d-%02d.sec",
+                         g_sector_path, start_x / SECTOR_SIZE,
+                         start_y / SECTOR_SIZE, start_z);
+        FILE* file = 0;
+        if (n > 0 && n < (int)sizeof(probe)) {
+            file = fopen(probe, "rb");
+        }
+        if (file) {
+            fclose(file);
+            g_origmap_enabled = 1;
+            probe_ok = 1;
+        }
     }
     if (g_snapshot_enabled) {
         probe_ok = 1;
@@ -1128,7 +1189,45 @@ static inline int sector_bitmap_index(int sx, int sy, int sz,
     }
     uint32_t bit = (uint32_t)((sz << 12) | (rx << 6) | ry);
     *word_idx = bit >> 6;
-    *bit_mask = 1ULL << (bit & 63u);
+    *bit_mask = static_cast<uint64_t>(1) << (bit & 63u);
+    return 1;
+}
+
+static int parse_tile_coord_prefix(const char* line_start, const char* line_end,
+                                   int* out_lx, int* out_ly,
+                                   const char** out_after_colon)
+{
+    const char* lp = line_start;
+    while (lp < line_end && (*lp == ' ' || *lp == '\t')) ++lp;
+    if (lp >= line_end || *lp < '0' || *lp > '9') {
+        return 0;
+    }
+    int local_x = 0;
+    while (lp < line_end && *lp >= '0' && *lp <= '9') {
+        local_x = local_x * 10 + (*lp - '0');
+        ++lp;
+    }
+    if (lp >= line_end || *lp != '-') {
+        return 0;
+    }
+    ++lp;
+    if (lp >= line_end || *lp < '0' || *lp > '9') {
+        return 0;
+    }
+    int local_y = 0;
+    while (lp < line_end && *lp >= '0' && *lp <= '9') {
+        local_y = local_y * 10 + (*lp - '0');
+        ++lp;
+    }
+    if (lp >= line_end || *lp != ':' ||
+        local_x < 0 || local_x >= SECTOR_SIZE ||
+        local_y < 0 || local_y >= SECTOR_SIZE) {
+        return 0;
+    }
+    ++lp;
+    if (out_lx) *out_lx = local_x;
+    if (out_ly) *out_ly = local_y;
+    if (out_after_colon) *out_after_colon = lp;
     return 1;
 }
 
@@ -1145,34 +1244,11 @@ static void parse_sector_buffer(SectorCache* cache, const char* buffer, size_t l
         if (p < end && *p == '\r') ++p;
         if (p < end && *p == '\n') ++p;
 
-        const char* lp = line_start;
-        while (lp < line_end && (*lp == ' ' || *lp == '\t')) ++lp;
-        if (lp >= line_end || *lp < '0' || *lp > '9') {
+        int local_x = 0, local_y = 0;
+        const char* lp = 0;
+        if (!parse_tile_coord_prefix(line_start, line_end, &local_x, &local_y, &lp)) {
             continue;
         }
-        int local_x = 0;
-        while (lp < line_end && *lp >= '0' && *lp <= '9') {
-            local_x = local_x * 10 + (*lp - '0');
-            ++lp;
-        }
-        if (lp >= line_end || *lp != '-') {
-            continue;
-        }
-        ++lp;
-        if (lp >= line_end || *lp < '0' || *lp > '9') {
-            continue;
-        }
-        int local_y = 0;
-        while (lp < line_end && *lp >= '0' && *lp <= '9') {
-            local_y = local_y * 10 + (*lp - '0');
-            ++lp;
-        }
-        if (lp >= line_end || *lp != ':' ||
-            local_x < 0 || local_x >= SECTOR_SIZE ||
-            local_y < 0 || local_y >= SECTOR_SIZE) {
-            continue;
-        }
-        ++lp;
 
         const char* content = 0;
         while (lp + 9 <= line_end) {
@@ -1446,15 +1522,17 @@ static SectorCache* get_sector(int sector_x, int sector_y, int sector_z)
                 sec_file = fopen(filename, "rb");
             }
         }
-        if (!sec_file && !g_snapshot_full) {
+        if (!sec_file && g_origmap_enabled && !g_snapshot_full) {
             int n = snprintf(filename, sizeof(filename), "%s/%04d-%04d-%02d.sec",
                              g_sector_path, sector_x, sector_y, sector_z);
             if (n > 0 && n < (int)sizeof(filename)) {
                 sec_file = fopen(filename, "rb");
             }
         }
-        if (!sec_file && in_bmap) {
-            g_map_data->sector_missing_bits[m_word] |= m_bit;
+        if (!sec_file) {
+            if (in_bmap) {
+                g_map_data->sector_missing_bits[m_word] |= m_bit;
+            }
             SectorCache* empty = &g_map_data->empty_sector;
             empty->valid = 1;
             empty->exists = 0;
@@ -2216,6 +2294,8 @@ static int read_sector_tile_line(int x, int y, int z)
     if (!g_enabled || x < 0 || y < 0 || z < 0 || z > 15) {
         return 0;
     }
+    int target_lx = x % SECTOR_SIZE;
+    int target_ly = y % SECTOR_SIZE;
     const PakSectorEntry* pak_entry = find_pak_entry(x / SECTOR_SIZE, y / SECTOR_SIZE, z);
     if (pak_entry) {
         size_t uncomp_len = 0;
@@ -2225,19 +2305,23 @@ static int read_sector_tile_line(int x, int y, int z)
             while (p < end) {
                 const char* line_start = p;
                 while (p < end && *p != '\n' && *p != '\r') ++p;
-                size_t line_len = (size_t)(p - line_start);
+                const char* line_end = p;
                 if (p < end && *p == '\r') ++p;
                 if (p < end && *p == '\n') ++p;
-                if (line_len >= sizeof(g_sector_line)) line_len = sizeof(g_sector_line) - 1;
-                memcpy(g_sector_line, line_start, line_len);
-                g_sector_line[line_len] = '\0';
-                int local_x, local_y;
-                if (sscanf(g_sector_line, "%d-%d:", &local_x, &local_y) == 2 &&
-                    local_x == x % SECTOR_SIZE && local_y == y % SECTOR_SIZE) {
+                int local_x = 0, local_y = 0;
+                if (parse_tile_coord_prefix(line_start, line_end, &local_x, &local_y, 0) &&
+                    local_x == target_lx && local_y == target_ly) {
+                    size_t line_len = (size_t)(line_end - line_start);
+                    if (line_len >= sizeof(g_sector_line)) line_len = sizeof(g_sector_line) - 1;
+                    memcpy(g_sector_line, line_start, line_len);
+                    g_sector_line[line_len] = '\0';
                     return 1;
                 }
             }
         }
+    }
+    if (!g_origmap_enabled) {
+        return 0;
     }
     char filename[WORLD_PATH_CAPACITY];
     int n = snprintf(filename, sizeof(filename), "%s/%04d-%04d-%02d.sec",
@@ -2251,9 +2335,10 @@ static int read_sector_tile_line(int x, int y, int z)
     }
     int matched = 0;
     while (fgets(g_sector_line, sizeof(g_sector_line), file)) {
-        int local_x, local_y;
-        if (sscanf(g_sector_line, "%d-%d:", &local_x, &local_y) == 2 &&
-            local_x == x % SECTOR_SIZE && local_y == y % SECTOR_SIZE) {
+        int local_x = 0, local_y = 0;
+        if (parse_tile_coord_prefix(g_sector_line, g_sector_line + strlen(g_sector_line),
+                                    &local_x, &local_y, 0) &&
+            local_x == target_lx && local_y == target_ly) {
             matched = 1;
             break;
         }

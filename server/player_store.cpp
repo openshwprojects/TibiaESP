@@ -535,17 +535,28 @@ fail:
     return 0;
 }
 
+static inline uint64_t fnv1a_init(void)
+{
+    return (static_cast<uint64_t>(0xCBF29CE4u) << 32) | 0x84222325u;
+}
+
+static inline uint64_t fnv1a_step(uint64_t h, uint32_t v)
+{
+    const uint64_t prime = (static_cast<uint64_t>(0x00000100u) << 32) | 0x000001B3u;
+    return (h ^ v) * prime;
+}
+
 static uint64_t hash_house_item(uint64_t h, const InventoryStore* store, const InventoryItem* item)
 {
     if (!item || item->type == 0) {
-        return (h ^ 0u) * 1099511628211ULL;
+        return fnv1a_step(h, 0u);
     }
-    h = (h ^ item->type) * 1099511628211ULL;
-    h = (h ^ item->subtype) * 1099511628211ULL;
-    h = (h ^ item->action_id) * 1099511628211ULL;
+    h = fnv1a_step(h, item->type);
+    h = fnv1a_step(h, item->subtype);
+    h = fnv1a_step(h, item->action_id);
     if (item->container < INVENTORY_CONTAINER_COUNT && store && store->containers[item->container].used) {
         const InventoryContainer* c = &store->containers[item->container];
-        h = (h ^ c->size) * 1099511628211ULL;
+        h = fnv1a_step(h, c->size);
         for (uint8_t i = 0; i < c->size; ++i) {
             h = hash_house_item(h, store, &c->items[i]);
         }
@@ -560,14 +571,14 @@ int player_store_save_house_items(GameWorld* world)
     }
     static uint16_t match_indices[FLOOR_ITEM_CAPACITY];
     uint16_t house_item_count = 0;
-    uint64_t cur_hash = 14695981039346656037ULL;
+    uint64_t cur_hash = fnv1a_init();
     for (uint16_t i = 0; i < world->floor_count; ++i) {
         const FloorItem* fi = &world->floor_items[i];
         if (fi->item.type != 0 && house_find_by_tile(fi->x, fi->y, fi->z) != 0) {
             match_indices[house_item_count++] = i;
-            cur_hash = (cur_hash ^ fi->x) * 1099511628211ULL;
-            cur_hash = (cur_hash ^ fi->y) * 1099511628211ULL;
-            cur_hash = (cur_hash ^ fi->z) * 1099511628211ULL;
+            cur_hash = fnv1a_step(cur_hash, fi->x);
+            cur_hash = fnv1a_step(cur_hash, fi->y);
+            cur_hash = fnv1a_step(cur_hash, fi->z);
             cur_hash = hash_house_item(cur_hash, &world->inventory_store, &fi->item);
         }
     }

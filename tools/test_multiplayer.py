@@ -531,7 +531,7 @@ class ProtocolClient(object):
             elif opcode == 0x8E:
                 creature_id, looktype = struct.unpack_from("<IH", body, pos)
                 pos += 6
-                if looktype == 0 and len(body) - pos == 2:
+                if looktype == 0:
                     (look_item,) = struct.unpack_from("<H", body, pos)
                     pos += 2
                     head, b_color, legs, feet = look_item, 0, 0, 0

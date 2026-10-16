@@ -344,6 +344,36 @@ static void load_realots_houses(const char* data_dir)
     fclose(hf);
 }
 
+#if defined(ESP_PLATFORM)
+struct HouseStaticDoorRecord {
+    uint16_t x;
+    uint16_t y;
+    uint8_t  z;
+    uint8_t  pad;
+    uint16_t closed_id;
+    uint16_t open_id;
+};
+
+struct HouseStaticRecord {
+    uint32_t id;
+    char     name[MAX_HOUSE_NAME_LEN];
+    uint32_t price;
+    uint32_t rent;
+    uint16_t exit_x;
+    uint16_t exit_y;
+    uint8_t  exit_z;
+    uint8_t  door_count;
+    HouseStaticDoorRecord doors[MAX_HOUSE_DOORS];
+    uint16_t tile_count;
+    uint16_t min_x;
+    uint16_t max_x;
+    uint16_t min_y;
+    uint16_t max_y;
+    uint8_t  min_z;
+    uint8_t  max_z;
+};
+#endif
+
 void houses_init(const char* data_dir)
 {
 #if defined(ESP_PLATFORM)
@@ -371,10 +401,116 @@ void houses_init(const char* data_dir)
         }
     }
     if (!g_houses || !g_house_fields || !g_house_line_buf) return;
-#endif
+
+    int loaded_from_cache = 0;
+    char cache_path[256];
+    cache_path[0] = '\0';
+    if (data_dir && data_dir[0]) {
+        snprintf(cache_path, sizeof(cache_path), "%s/houses_idx.bin", data_dir);
+        FILE* cf = fopen(cache_path, "rb");
+        if (cf) {
+            setvbuf(cf, g_house_line_buf, _IOFBF, 12288);
+            char magic[8];
+            uint32_t h_count = 0, f_count = 0;
+            if (fread(magic, 1, 8, cf) == 8 && memcmp(magic, "HSEIDX02", 8) == 0 &&
+                fread(&h_count, sizeof(uint32_t), 1, cf) == 1 && h_count > 0 && h_count <= MAX_HOUSES &&
+                fread(&f_count, sizeof(uint32_t), 1, cf) == 1 && f_count <= MAX_HOUSE_FIELDS &&
+                fread(g_house_field_z_start, sizeof(uint32_t), 16, cf) == 16 &&
+                fread(g_house_field_z_end, sizeof(uint32_t), 16, cf) == 16) {
+                memset(g_houses, 0, sizeof(House) * h_count);
+                int ok = 1;
+                for (uint32_t i = 0; i < h_count; ++i) {
+                    HouseStaticRecord rec;
+                    if (fread(&rec, sizeof(rec), 1, cf) != 1) {
+                        ok = 0;
+                        break;
+                    }
+                    House* h = &g_houses[i];
+                    h->id = rec.id;
+                    memcpy(h->name, rec.name, MAX_HOUSE_NAME_LEN);
+                    h->price = rec.price;
+                    h->rent = rec.rent;
+                    h->exit_x = rec.exit_x;
+                    h->exit_y = rec.exit_y;
+                    h->exit_z = rec.exit_z;
+                    h->door_count = rec.door_count;
+                    for (int d = 0; d < MAX_HOUSE_DOORS; ++d) {
+                        h->doors[d].x = rec.doors[d].x;
+                        h->doors[d].y = rec.doors[d].y;
+                        h->doors[d].z = rec.doors[d].z;
+                        h->doors[d].closed_id = rec.doors[d].closed_id;
+                        h->doors[d].open_id = rec.doors[d].open_id;
+                    }
+                    h->tile_count = rec.tile_count;
+                    h->min_x = rec.min_x;
+                    h->max_x = rec.max_x;
+                    h->min_y = rec.min_y;
+                    h->max_y = rec.max_y;
+                    h->min_z = rec.min_z;
+                    h->max_z = rec.max_z;
+                }
+                if (ok && fread(g_house_fields, sizeof(HouseFieldEntry), f_count, cf) == f_count) {
+                    g_house_count = (int)h_count;
+                    g_house_field_count = f_count;
+                    loaded_from_cache = 1;
+                }
+            }
+            fclose(cf);
+        }
+    }
+    if (!loaded_from_cache) {
+        setup_default_houses();
+        load_realots_houses(data_dir);
+        build_house_spatial_index();
+        if (cache_path[0] && g_house_count > 0) {
+            FILE* cf = fopen(cache_path, "wb");
+            if (cf) {
+                setvbuf(cf, g_house_line_buf, _IOFBF, 12288);
+                uint32_t h_count = (uint32_t)g_house_count;
+                uint32_t f_count = g_house_field_count;
+                fwrite("HSEIDX02", 1, 8, cf);
+                fwrite(&h_count, sizeof(uint32_t), 1, cf);
+                fwrite(&f_count, sizeof(uint32_t), 1, cf);
+                fwrite(g_house_field_z_start, sizeof(uint32_t), 16, cf);
+                fwrite(g_house_field_z_end, sizeof(uint32_t), 16, cf);
+                for (uint32_t i = 0; i < h_count; ++i) {
+                    const House* h = &g_houses[i];
+                    HouseStaticRecord rec;
+                    memset(&rec, 0, sizeof(rec));
+                    rec.id = h->id;
+                    memcpy(rec.name, h->name, MAX_HOUSE_NAME_LEN);
+                    rec.price = h->price;
+                    rec.rent = h->rent;
+                    rec.exit_x = h->exit_x;
+                    rec.exit_y = h->exit_y;
+                    rec.exit_z = h->exit_z;
+                    rec.door_count = h->door_count;
+                    for (int d = 0; d < MAX_HOUSE_DOORS; ++d) {
+                        rec.doors[d].x = h->doors[d].x;
+                        rec.doors[d].y = h->doors[d].y;
+                        rec.doors[d].z = h->doors[d].z;
+                        rec.doors[d].closed_id = h->doors[d].closed_id;
+                        rec.doors[d].open_id = h->doors[d].open_id;
+                    }
+                    rec.tile_count = h->tile_count;
+                    rec.min_x = h->min_x;
+                    rec.max_x = h->max_x;
+                    rec.min_y = h->min_y;
+                    rec.max_y = h->max_y;
+                    rec.min_z = h->min_z;
+                    rec.max_z = h->max_z;
+                    fwrite(&rec, sizeof(rec), 1, cf);
+                }
+                fwrite(g_house_fields, sizeof(HouseFieldEntry), f_count, cf);
+                fclose(cf);
+            }
+        }
+    }
+#else
     setup_default_houses();
     load_realots_houses(data_dir);
     build_house_spatial_index();
+#endif
     if (data_dir && data_dir[0]) {
         snprintf(g_owners_file, sizeof(g_owners_file), "%s/owners.dat", data_dir);
     } else {

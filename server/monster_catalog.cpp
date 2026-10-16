@@ -358,6 +358,24 @@ static void sort_index(void)
     }
 }
 
+static int find_index_by_race(uint16_t race_number)
+{
+    int lo = 0;
+    int hi = (int)g_index_count;
+    while (lo < hi) {
+        int mid = (lo + hi) >> 1;
+        uint16_t r = g_index[mid].race_number;
+        if (r < race_number) {
+            lo = mid + 1;
+        } else if (r > race_number) {
+            hi = mid;
+        } else {
+            return mid;
+        }
+    }
+    return -1;
+}
+
 static void invalidate_catalog(void)
 {
 #if defined(ESP_PLATFORM)
@@ -438,6 +456,31 @@ int monster_catalog_init(const char* map_root)
         return 0;
     }
 
+#if defined(ESP_PLATFORM)
+    char cache_path[MONSTER_PATH_CAPACITY];
+    if (join_path(cache_path, sizeof(cache_path), map_root, "mon_idx.bin")) {
+        FILE* cf = fopen(cache_path, "rb");
+        if (cf) {
+            char magic[8];
+            uint32_t count = 0;
+            if (fread(magic, 1, 8, cf) == 8 && memcmp(magic, "MONIDX01", 8) == 0 &&
+                fread(&count, sizeof(uint32_t), 1, cf) == 1 &&
+                count > 0 && count <= MONSTER_CATALOG_MAX_MONSTERS &&
+                fread(g_index, sizeof(MonsterIndexEntry), count, cf) == count) {
+                fclose(cf);
+                for (uint32_t i = 0; i < count; ++i) {
+                    g_index[i].loaded = 0;
+                }
+                g_index_count = count;
+                g_ready = 1;
+                clear_error();
+                return 1;
+            }
+            fclose(cf);
+        }
+    }
+#endif
+
 #ifdef _WIN32
     {
         char pattern[MONSTER_PATH_CAPACITY];
@@ -492,6 +535,18 @@ int monster_catalog_init(const char* map_root)
         return 0;
     }
     sort_index();
+#if defined(ESP_PLATFORM)
+    if (cache_path[0]) {
+        FILE* cf = fopen(cache_path, "wb");
+        if (cf) {
+            uint32_t count = g_index_count;
+            fwrite("MONIDX01", 1, 8, cf);
+            fwrite(&count, sizeof(uint32_t), 1, cf);
+            fwrite(g_index, sizeof(MonsterIndexEntry), count, cf);
+            fclose(cf);
+        }
+    }
+#endif
     g_ready = 1;
     clear_error();
     return 1;
@@ -536,6 +591,12 @@ int monster_home_catalog_init(const char* map_root)
         set_error("cannot open monster-home catalogue: %s", path);
         return 0;
     }
+#if defined(ESP_PLATFORM)
+    if (g_file_buffer)
+#endif
+    {
+        setvbuf(file, g_file_buffer, _IOFBF, MONSTER_FILE_CAPACITY);
+    }
     while (fgets(line, sizeof(line), file)) {
         unsigned race, x, y, z, radius, maximum, regeneration;
         char extra;
@@ -576,14 +637,7 @@ int monster_home_catalog_init(const char* map_root)
         if (g_home_count >= MONSTER_HOME_CATALOG_MAX_HOMES) {
             break;
         }
-        int race_known = 0;
-        for (unsigned i = 0; i < g_index_count; ++i) {
-            if (g_index[i].race_number == race) {
-                race_known = 1;
-                break;
-            }
-        }
-        if (!race_known) {
+        if (find_index_by_race((uint16_t)race) < 0) {
             continue;
         }
         MonsterHomeDefinition* home = &g_homes[g_home_count++];
@@ -1580,10 +1634,9 @@ const MonsterDefinition* monster_catalog_find_race(uint16_t race_number)
         set_error("monster catalogue is not initialized");
         return 0;
     }
-    for (unsigned i = 0; i < g_index_count; ++i) {
-        if (g_index[i].race_number == race_number) {
-            return load_entry(i);
-        }
+    int idx = find_index_by_race(race_number);
+    if (idx >= 0) {
+        return load_entry((unsigned)idx);
     }
     set_error("unknown monster RaceNumber: %u", race_number);
     return 0;

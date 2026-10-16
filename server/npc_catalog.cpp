@@ -630,6 +630,33 @@ int npc_catalog_init(const char* map_root)
         return 0;
     }
 
+#if defined(ESP_PLATFORM)
+    char cache_path[NPC_PATH_CAPACITY];
+    cache_path[0] = '\0';
+    if (join_path(cache_path, sizeof(cache_path), map_root, "npc_idx.bin")) {
+        FILE* cf = fopen(cache_path, "rb");
+        if (cf) {
+            char magic[8];
+            uint32_t count = 0, pool_used = 0;
+            if (fread(magic, 1, 8, cf) == 8 && memcmp(magic, "NPCIDX01", 8) == 0 &&
+                fread(&count, sizeof(uint32_t), 1, cf) == 1 &&
+                count > 0 && count <= NPC_CATALOG_MAX_NPCS &&
+                fread(&pool_used, sizeof(uint32_t), 1, cf) == 1 &&
+                pool_used <= NPC_SCRIPT_POOL_CAPACITY &&
+                fread(g_definitions, sizeof(NpcDefinition), count, cf) == count &&
+                fread(g_script_pool, 1, pool_used, cf) == pool_used) {
+                fclose(cf);
+                g_count = count;
+                g_script_pool_used = pool_used;
+                g_ready = 1;
+                clear_error();
+                return 1;
+            }
+            fclose(cf);
+        }
+    }
+#endif
+
 #ifdef _WIN32
     {
         char pattern[NPC_PATH_CAPACITY];
@@ -684,6 +711,21 @@ int npc_catalog_init(const char* map_root)
         return 0;
     }
     sort_definitions();
+#if defined(ESP_PLATFORM)
+    if (cache_path[0]) {
+        FILE* cf = fopen(cache_path, "wb");
+        if (cf) {
+            uint32_t count = g_count;
+            uint32_t pool_used = g_script_pool_used;
+            fwrite("NPCIDX01", 1, 8, cf);
+            fwrite(&count, sizeof(uint32_t), 1, cf);
+            fwrite(&pool_used, sizeof(uint32_t), 1, cf);
+            fwrite(g_definitions, sizeof(NpcDefinition), count, cf);
+            fwrite(g_script_pool, 1, pool_used, cf);
+            fclose(cf);
+        }
+    }
+#endif
     g_ready = 1;
     clear_error();
     return 1;
