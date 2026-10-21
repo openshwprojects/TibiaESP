@@ -43,6 +43,8 @@ X_MIN, X_MAX, Y_MIN, Y_MAX = gw.X_MIN, gw.X_MAX, gw.Y_MIN, gw.Y_MAX
 CX, CY = 32010, 32186            # island centre
 RX, RY = 178, 196                # island radii
 TOWN = (32097, 32210)            # Espgard plaza
+# boat destinations off the east coast: (centre, radius, kind)
+ISLETS = [((32262, 32262), 30, "jungle"), ((32258, 32090), 26, "crag")]
 TEMPLE_SPAWN = (32097, 32219)    # NewbieStart / temple courtyard
 
 DIRS8 = ((0, -1), (1, 0), (0, 1), (-1, 0), (-1, -1), (1, -1), (1, 1), (-1, 1))
@@ -118,7 +120,7 @@ class TerrainRules:
             # only grounds that really are common inside the terrain count as
             # plain variants; rare ones (a lone cave-wall ground inside rock)
             # must not wash out the learned edge grounds
-            pairs = [(g, n) for g, n in pairs if n / total >= 0.004]
+            pairs = [(g, n) for g, n in pairs if n / total >= 0.012]
             ids = [g for g, _ in pairs]
             weights = [n for _, n in pairs]
             self.variants[cls] = (ids, weights, set(ids))
@@ -298,7 +300,17 @@ class World:
         dt = dist((x, y), TOWN)
         if dt < 75:
             e += ((75 - dt) / 75.0) ** 1.5 * 0.30
+        for (ix, iy), r, _ in ISLETS:
+            di = dist((x, y), (ix, iy)) / r
+            if di < 1.6:
+                e = max(e, 0.62 - di * di * 0.42 + (self.noise.fbm(x / 9.0 + ix, y / 9.0, 3) - 0.5) * 0.25)
         return e
+
+    def islet_at(self, x, y):
+        for (ix, iy), r, kind in ISLETS:
+            if dist((x, y), (ix, iy)) < r * 1.5:
+                return kind
+        return None
 
     def build_terrain(self):
         n = self.noise
@@ -311,16 +323,34 @@ class World:
                     continue
                 t = (y - (CY - RY)) / (2.0 * RY) + (n.fbm(x / 90.0 + 50, y / 90.0 + 50, 3) - 0.5) * 0.35
                 m = n.fbm(x / 80.0 + 100, y / 80.0 + 100, 4) + (x - CX) / RX * 0.22
-                if t < 0.20:
+                if t < 0.27:
                     biome = SNOW
-                elif t > 0.80 and m < 0.62:
+                elif t > 0.75 and m < 0.66:
                     biome = SAND
                 elif m > 0.66 and t > 0.30:
                     biome = SWAMP
                 else:
                     biome = GRASS
+                islet = self.islet_at(x, y)
+                if islet == "jungle":
+                    biome = "jungle"
+                elif islet == "crag":
+                    biome = "crag"
                 self.biome[(x, y)] = biome
-                cls = biome if biome != SWAMP else GRASS
+                cls = biome if biome not in (SWAMP, "jungle", "crag") else GRASS
+                if biome == "crag":
+                    # a volcanic cone: mountain ring around a lava lake
+                    (ix, iy), r, _ = ISLETS[1]
+                    d = dist((x, y), (ix, iy))
+                    if d < r * 0.22:
+                        cls = LAVA
+                    elif d < r * 0.55 and self.noise.value(x / 3.0, y / 3.0) > 0.25:
+                        cls = MOUNTAIN
+                    else:
+                        cls = "rock soil" if self.noise.value(x / 5.0, y / 5.0) > 0.45 else GRASS
+                    self.surface.set(x, y, cls)
+                    self.forest[(x, y)] = 0.3
+                    continue
                 if e < sea + 0.025 and biome != SNOW:
                     cls = SAND                                   # beaches
                 if biome == SWAMP and n.fbm(x / 9.0 + 700, y / 9.0 + 700, 3) > 0.58 and e > sea + 0.03:
@@ -973,7 +1003,9 @@ class World:
         wb, rules = self.wb, self.rules
         g = self.surface
         for (x, y), cls in g.cells.items():
-            if (x, y) in wb.protected[7] or (x, y) in wb.indoor[7]:
+            # structures that laid their own floor keep it; fences, lamps and
+            # other protected scenery still need the terrain underneath
+            if (x, y) in wb.indoor[7] or ((x, y) in wb.protected[7] and wb.get_ground(x, y, 7)):
                 continue
             neigh = g.neigh(x, y)
             ground, items = rules.render(cls, neigh, x, y)
@@ -983,6 +1015,8 @@ class World:
                 wb.insert_border_item(x, y, 7, i)
             if cls == MOUNTAIN:
                 cap = rules.cap(cls, neigh)
+                if not cap and not items:
+                    cap = [1127]        # a peak with no learned edge: cap it
                 if cap and not wb.get_ground(x, y, 6) and not wb.items[6].get((x, y)):
                     if cap[0] == 1127:
                         wb.set_ground(x, y, 6, 1127)
@@ -1133,39 +1167,240 @@ class World:
         self.finish_walls()
         self.write()
 
+    def free_area(self, x1, y1, x2, y2, want=(GRASS, SAND, SNOW, DIRT, "rock soil")):
+        return all(self.surface.get(x, y) in want and (x, y) not in self.reserved
+                   for y in range(y1, y2 + 1) for x in range(x1, x2 + 1))
+
+    def hut(self, near, w, h, wall, floor, roof, door_side="S", search=14):
+        """A small building near a point; returns its lot or None."""
+        for r in range(0, search):
+            for dy in range(-r, r + 1):
+                for dx in range(-r, r + 1):
+                    if max(abs(dx), abs(dy)) != r:
+                        continue
+                    x1, y1 = near[0] + dx, near[1] + dy
+                    if self.free_area(x1 - 1, y1 - 1, x1 + w, y1 + h):
+                        lot = (x1, y1, x1 + w - 1, y1 + h - 1, door_side)
+                        door = self.door_pos(lot)
+                        self.wb.build_room(lot[0], lot[1], lot[2], lot[3], 7, wall_base=wall,
+                                           floor_id=floor, windows=True, roof=roof,
+                                           doors=[(door[0], door[1], 1633 if door_side in "NS" else 1630)])
+                        for yy in range(y1 - 1, y1 + h + 1):
+                            for xx in range(x1 - 1, x1 + w + 1):
+                                self.reserved.add((xx, yy))
+                        out = self.outside_of(lot, door)
+                        if self.surface.get(*out) in (GRASS, SNOW, SAND):
+                            self.surface.set(out[0], out[1], DIRT)
+                        return lot
+        return None
+
+    def inside(self, lot):
+        x1, y1, x2, y2, side = lot
+        return ((x1 + x2) // 2, y1 + 1 if side == "S" else y2 - 1)
+
     def build_landmarks(self):
-        wb, p = self.wb, self.places
-        # harbour pier with the captain, ferry dock, frontier and oasis traders
+        wb, p, rng = self.wb, self.places, self.rng
+        # -- harbour: a plank pier into deep water, the captain at its end
         hx, hy = p["harbour"]
-        for x in range(hx, hx + 7):
-            if self.surface.get(x, hy) in (WATER,):
-                self.bridges.add((x, hy))
-        self.layout["npcs"]["blackwake"] = [hx, hy, 7]
-        self.layout["npcs"]["finnick"] = list(self.land_point((tx_ := TOWN[0] - 16, TOWN[1] + 30))) + [7]
-        self.layout["npcs"]["borin"] = list(self.land_point(p["west"])) + [7]
-        self.layout["npcs"]["zahra"] = list(self.land_point(p["oasis"])) + [7]
-        for name, key in (("frostpeak", "frostpeak"), ("oasis", "oasis"), ("jungle", "mire"),
-                          ("dragon crag", "west"), ("rookhaven", "rookhaven"), ("cove", "corsair"),
-                          ("forest", "forest"), ("desert", "oasis"), ("citadel", "elves")):
-            pt = self.land_point(p[key])
-            self.layout["places"][name] = [pt[0], pt[1], 7]
-        # palisade around the orc camp
-        ox, oy = p["orcs"]
-        for x in range(ox - 7, ox + 8):
-            for y in (oy - 6, oy + 6):
-                if x != ox and self.surface.get(x, y) in (GRASS, SNOW, SAND, DIRT):
-                    wb.set_fence(x, y, 7)
-        # a graveyard with tombstones
-        gx, gy = p["graveyard"]
-        for y in range(gy - 4, gy + 5, 2):
-            for x in range(gx - 6, gx + 7, 3):
-                if self.surface.get(x, y) == GRASS and (x, y) not in self.roads:
-                    self.later_items.append((x, y, 7, 1407 if (x + y) % 2 else 1408))
+        pier = []
+        x = hx
+        while len(pier) < 9 and x < hx + 30:
+            x += 1
+            if self.surface.get(x, hy) == WATER:
+                pier.append((x, hy))
+        for t in pier:
+            self.bridges.add(t)
+            self.bridges.add((t[0], t[1] + 1))
+        end = pier[-1] if pier else (hx, hy)
+        self.layout["npcs"]["blackwake"] = [end[0], end[1], 7]
+        self.later_items.append((end[0] - 1, end[1] + 1, 7, 2561))
+        hut = self.hut((hx - 9, hy - 7), 6, 5, gw.W_FRAME, gw.G_WOOD, "tiled")
+        # -- ferry dock south-west of town
+        fx, fy = self.land_point((TOWN[0] - 16, TOWN[1] + 30))
+        self.layout["npcs"]["finnick"] = [fx, fy, 7]
+        # -- western frontier outpost: a stone lodge behind a fence
+        lot = self.hut(p["west"], 7, 6, gw.W_STONE, gw.G_STONE_FLOOR, "flat")
+        if lot:
+            self.layout["npcs"]["borin"] = list(self.inside(lot)) + [7]
+            self.later_items.append((lot[0] + 1, lot[1] + 1, 7, 2519))
+        else:
+            self.layout["npcs"]["borin"] = list(self.land_point(p["west"])) + [7]
+        # -- oasis: a pond with palms and the nomad's bamboo hut
+        ox, oy = p["oasis"]
+        for y in range(oy - 4, oy + 5):
+            for x in range(ox - 5, ox + 6):
+                if dist((x, y), (ox + 7, oy)) < 3.2 + self.noise.value(x / 2.0, y / 2.0):
+                    self.surface.set(x, y, WATER)
                     self.reserved.add((x, y))
+        for k in range(10):
+            ang = k * 0.63
+            px, py = int(ox + 7 + math.cos(ang) * 5), int(oy + math.sin(ang) * 4)
+            if self.surface.get(px, py) == SAND and (px, py) not in self.reserved:
+                self.later_items.append((px, py, 7, rng.choice([3639, 3640, 2547])))
+                self.reserved.add((px, py))
+        lot = self.hut((ox - 6, oy - 2), 5, 5, gw.W_BAMBOO, gw.G_WOOD, None, door_side="E")
+        self.layout["npcs"]["zahra"] = list(self.inside(lot) if lot else self.land_point(p["oasis"])) + [7]
+        # -- Frostpeak: three huts on the snow around a campfire
+        fpx, fpy = p["frostpeak"]
+        for k, off in enumerate(((-8, -3), (5, -4), (-2, 5))):
+            self.hut((fpx + off[0], fpy + off[1]), 5, 4, gw.W_FRAME, gw.G_WOOD, "tiled", search=6)
+        self.later_items.append((fpx, fpy, 7, 1998))
+        self.reserved.add((fpx, fpy))
+        # -- Rookhaven: a farming hamlet with fields and rentable cottages
+        rx, ry = p["rookhaven"]
+        house_id = 2001
+        for k, off in enumerate(((-10, -6), (2, -8), (-12, 4), (4, 3))):
+            lot = self.hut((rx + off[0], ry + off[1]), rng.randint(6, 7), 5,
+                           rng.choice([gw.W_FRAME, gw.W_BRICK]), gw.G_WOOD, "tiled", search=8)
+            if lot:
+                self.furnish(lot, "home")
+                door = self.door_pos(lot)
+                ex = self.outside_of(lot, door)
+                self.layout["houses"].append({
+                    "id": house_id, "name": "Rookhaven Cottage %d" % (k + 1),
+                    "door": [door[0], door[1], 7], "exit": [ex[0], ex[1], 7],
+                    "rect": [lot[0], lot[1], lot[2], lot[3], 7], "rent": 250})
+                house_id += 1
+        for k in range(3):
+            fx1, fy1 = rx - 18 + k * 9, ry + 10
+            if self.free_area(fx1, fy1, fx1 + 6, fy1 + 5, want=(GRASS,)):
+                wb.build_fence_rect(fx1, fy1, fx1 + 6, fy1 + 5, 7, openings=[(fx1 + 3, fy1)])
+                for y in range(fy1 + 1, fy1 + 5):
+                    for x in range(fx1 + 1, fx1 + 6):
+                        self.surface.set(x, y, SOIL)
+                        self.later_items.append((x, y, 7, 3653))
+                for y in range(fy1, fy1 + 6):
+                    for x in range(fx1, fx1 + 7):
+                        self.reserved.add((x, y))
+        # -- orc war camp: palisade, fire and totems
+        ox, oy = p["orcs"]
+        for x in range(ox - 8, ox + 9):
+            for y in range(oy - 7, oy + 8):
+                ring = abs(x - ox) == 8 or abs(y - oy) == 7
+                gap = (y == oy + 7 and abs(x - ox) <= 1)
+                if ring and not gap and self.surface.get(x, y) in (GRASS, SNOW, SAND, DIRT):
+                    wb.set_fence(x, y, 7)
+        self.later_items.append((ox, oy, 7, 1998))
+        for tx_, ty_ in ((ox - 4, oy - 4), (ox + 4, oy - 3)):
+            if self.surface.get(tx_, ty_) in (GRASS, SNOW, DIRT):
+                self.later_items.append((tx_, ty_, 7, 2300))
+                self.reserved.add((tx_, ty_))
+        # -- graveyard: rows of graves among dead trees
+        gx, gy = p["graveyard"]
+        for y in range(gy - 5, gy + 6, 2):
+            for x in range(gx - 7, gx + 8, 2):
+                if self.surface.get(x, y) == GRASS and (x, y) not in self.roads and (x, y) not in self.reserved:
+                    self.later_items.append((x, y, 7, 1988 if (x + y) % 4 else 1989))
+                    self.reserved.add((x, y))
+        for k in range(5):
+            dx, dy = rng.randint(-10, 10), rng.randint(-8, 8)
+            t = (gx + dx, gy + dy)
+            if self.surface.get(*t) == GRASS and t not in self.reserved:
+                self.later_items.append((t[0], t[1], 7, 3612))
+                self.reserved.add(t)
+        # -- elven glade: a stone circle around a holy tree
+        ex_, ey_ = p["elves"]
+        self.later_items.append((ex_, ey_, 7, 3613))
+        self.reserved.add((ex_, ey_))
+        for k in range(8):
+            ang = k * math.pi / 4
+            t = (int(round(ex_ + math.cos(ang) * 4)), int(round(ey_ + math.sin(ang) * 4)))
+            if self.surface.get(*t) in (GRASS, DIRT) and t not in self.reserved:
+                self.later_items.append((t[0], t[1], 7, 1996))
+                self.reserved.add(t)
+        # -- ruins scattered in the wilds
+        for k in range(6):
+            for _ in range(60):
+                c = (rng.randint(CX - RX + 30, CX + RX - 30), rng.randint(CY - RY + 30, CY + RY - 30))
+                if dist(c, TOWN) > 60 and self.free_area(c[0] - 4, c[1] - 4, c[0] + 4, c[1] + 4, want=(GRASS, SAND, SNOW)):
+                    self.ruin(c)
+                    break
+        # -- named places for the travel NPCs
+        isl = {kind: centre for centre, r, kind in ISLETS}
+        dest = {"frostpeak": p["frostpeak"], "oasis": p["oasis"], "jungle": isl["jungle"],
+                "dragon crag": isl["crag"], "rookhaven": p["rookhaven"], "cove": p["corsair"],
+                "forest": p["forest"], "desert": p["oasis"], "citadel": p["elves"]}
+        for name, pt in dest.items():
+            pt = self.land_point(pt, want=(GRASS, SAND, SNOW, DIRT, "rock soil"))
+            self.layout["places"][name] = [pt[0], pt[1], 7]
+        self.build_islet_life()
+
+    def ruin(self, c):
+        """Broken walls and cracked tiles of a forgotten building."""
+        wb, rng = self.wb, self.rng
+        w, h = rng.randint(5, 8), rng.randint(4, 6)
+        x1, y1 = c[0] - w // 2, c[1] - h // 2
+        for x in range(x1, x1 + w):
+            for y in range(y1, y1 + h):
+                edge = x in (x1, x1 + w - 1) or y in (y1, y1 + h - 1)
+                if edge and rng.random() < 0.55:
+                    wb.set_wall(x, y, 7, gw.W_STONE)
+                elif not edge and rng.random() < 0.5:
+                    self.later_items.append((x, y, 7, rng.choice([1796, 2200, 1772])))
+                self.reserved.add((x, y))
+        for x in range(x1 + 1, x1 + w - 1):
+            for y in range(y1 + 1, y1 + h - 1):
+                if rng.random() < 0.6:
+                    wb.set_ground(x, y, 7, rng.choice([573, 574, 575, 576]))
+                    wb.protected[7].add((x, y))
+
+    def build_islet_life(self):
+        rng = self.rng
+        (jx, jy), jr, _ = ISLETS[0]
+        # dense jungle: jungle grass, palms and banana trees
+        for y in range(jy - jr, jy + jr + 1):
+            for x in range(jx - jr, jx + jr + 1):
+                if self.surface.get(x, y) == GRASS and (x, y) not in self.reserved and rng.random() < 0.22:
+                    self.later_items.append((x, y, 7, rng.choice([3696, 3696, 3639, 2547, 3640])))
+                    self.reserved.add((x, y))
+
+    def wildlife(self):
+        """Animals and wanderers on a loose grid over every biome."""
+        rng = self.rng
+        fauna = {
+            GRASS: [("rabbit", 3), ("deer", 2), ("wolf", 3), ("bear", 1), ("snake", 2), ("wasp", 2),
+                    ("pig", 2), ("sheep", 2), ("dog", 1)],
+            "forest": [("wolf", 3), ("bear", 2), ("spider", 3), ("war wolf", 1), ("poison spider", 2)],
+            SNOW: [("winter wolf", 3), ("polar bear", 2), ("frost troll", 3)],
+            SAND: [("scorpion", 3), ("cobra", 2), ("hyena", 3), ("lion", 1), ("larva", 2)],
+            SWAMP: [("slime", 2), ("swamp troll", 3), ("crocodile", 2), ("bug", 3)],
+            "jungle": [("terror bird", 3), ("carniphila", 2), ("centipede", 3), ("spit nettle", 2),
+                       ("lizard templar", 2), ("lizard sentinel", 2), ("lizard snakecharmer", 1)],
+            "crag": [("dragon", 2), ("fire elemental", 2), ("stone golem", 2), ("cyclops", 2)],
+        }
+        placed = 0
+        for gy in range(Y_MIN + 8, Y_MAX - 8, 15):
+            for gx in range(X_MIN + 8, X_MAX - 8, 15):
+                x, y = gx + rng.randint(-6, 6), gy + rng.randint(-6, 6)
+                if self.surface.get(x, y) not in (GRASS, SAND, SNOW, DIRT, "rock soil") or \
+                        (x, y) in self.reserved or (x, y) in self.roads or dist((x, y), TOWN) < 52:
+                    continue
+                biome = self.biome.get((x, y), GRASS)
+                if biome == GRASS and self.forest.get((x, y), 0) > 0.55:
+                    biome = "forest"
+                choices = fauna.get(biome)
+                if not choices:
+                    continue
+                name, count = rng.choice(choices)
+                self.wb.add_spawn(self.race(name), x, y, 7, radius=5, count=count,
+                                  regen=rng.randint(60, 150))
+                placed += 1
+        print("    wildlife: %d spawn points" % placed)
 
     def build_areas(self):
         p = self.places
         tx, ty = TOWN
+        self.wildlife()
+        # deeper adventures on the islets
+        (jx, jy), _, _ = ISLETS[0]
+        self.area("Tiquanda temple vaults", (jx, jy), [8, 9],
+                  {8: [("lizard templar", 6), ("lizard sentinel", 6), ("centipede", 4)],
+                   9: [("lizard snakecharmer", 4), ("hydra", 2), ("giant spider", 2)]},
+                  chest=(127, "3388, 3043"), radius=18, chambers=7)
+        (cx_, cy_), _, _ = ISLETS[1]
+        self.area("Crag magma vents", (cx_ - 4, cy_ + 6), [8],
+                  {8: [("fire devil", 4), ("fire elemental", 4), ("dragon", 2)]},
+                  chest=(138, "3280, 3043 Amount=2"), radius=14, chambers=5)
         # (name, centre, floors, {floor: [(monster, count)]}, boss, chest, surface)
         self.area("Espgard catacombs", (tx - 8, ty - 30), [8, 9, 10, 11, 12],
                   {8: [("rat", 9), ("cave rat", 6)], 9: [("skeleton", 6), ("ghoul", 4)],
