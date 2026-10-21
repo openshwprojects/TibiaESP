@@ -2722,7 +2722,38 @@ class World:
                     fid = 2171
                 wb.add_item(x, y, z, fid, protect=True)
 
+    def walkable(self, x, y, z):
+        wb = self.wb
+        ground = wb.get_ground(x, y, z)
+        if not ground or (x, y) in wb.walls[z]:
+            return False
+        for i in [ground] + [int(str(t).split()[0]) for t in wb.items[z].get((x, y), [])]:
+            o = self.objects.get(i)
+            if o and ("Unpass" in o.flags or "CollisionEvent" in o.flags):
+                return False
+        return True
+
+    def settle_spawn_homes(self):
+        """A spawn home whose centre ended up under scenery or a wall moves
+        to the nearest walkable tile."""
+        moved = 0
+        for k, (race, x, y, z, radius, count, regen) in enumerate(self.wb.spawns):
+            if self.walkable(x, y, z):
+                continue
+            for r in range(1, 9):
+                ring = [(x + dx, y + dy) for dy in range(-r, r + 1) for dx in range(-r, r + 1)
+                        if max(abs(dx), abs(dy)) == r]
+                # on the surface only where people can walk to (no pocket in the rock)
+                spot = next((p for p in ring if self.walkable(p[0], p[1], z)
+                             and (z != 7 or p in self.reachable)), None)
+                if spot:
+                    self.wb.spawns[k] = (race, spot[0], spot[1], z, radius, count, regen)
+                    moved += 1
+                    break
+        print("    spawn homes moved off blocked tiles: %d" % moved)
+
     def write(self):
+        self.settle_spawn_homes()
         gw.write_sectors_and_monster_db(self.wb)
         self.layout["places"]["newbie_start"] = [TEMPLE_SPAWN[0], TEMPLE_SPAWN[1], 7]
         LAYOUT_PATH.write_text(json.dumps(self.layout, indent=1), encoding="utf-8")

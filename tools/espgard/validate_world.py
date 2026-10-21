@@ -155,6 +155,7 @@ def main():
 
     spawn_bad = 0
     spawn_unreached = 0
+    unreached = []
     total = 0
     for line in (ROOT / "data" / args.dataset / "dat" / "monster.db").read_text().splitlines():
         parts = line.split()
@@ -166,7 +167,10 @@ def main():
             spawn_bad += 1
         elif not near(p, 4):
             spawn_unreached += 1
+            unreached.append(p)
     print("spawn homes: %d, on blocked tiles: %d, out of reach: %d" % (total, spawn_bad, spawn_unreached))
+    if unreached:
+        print("  out of reach: %s" % " ".join("%d,%d,%d" % p for p in unreached[:8]))
     for f in failures:
         print("FAIL: " + f)
     if failures:
