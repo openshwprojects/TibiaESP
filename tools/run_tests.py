@@ -72,6 +72,7 @@ SUITES = [
     ("test_house_system", "SELF", []),
     ("test_player_persistence_live", "SELF", []),
     ("test_espgard", "SELF", []),
+    ("test_espgard_world", "OFFLINE", []),
 ]
 
 

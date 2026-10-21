@@ -399,7 +399,7 @@ class World:
     def road_cost(self, x, y):
         if not (X_MIN + 2 <= x <= X_MAX - 2 and Y_MIN + 2 <= y <= Y_MAX - 2):
             return None
-        if (x, y) in self.reserved:
+        if (x, y) in self.reserved or (x, y) in self.wb.fences[7]:
             return None
         c = self.surface.get(x, y)
         if (x, y) in self.roads:
@@ -749,7 +749,7 @@ class World:
         ox1, oy1, ox2, oy2 = cx - 4, y1, cx + 4, y1 + 6
         wb.build_room(ox1, oy1, ox2, oy2, 6, wall_base=gw.W_STONE, floor_id=gw.G_MARBLE_WHITE,
                       doors=None, windows=True, roof="flat")
-        wb.link_stairs(x2 - 2, y1 + 2, 6, top_floor=gw.G_MARBLE_WHITE, bot_floor=gw.G_MARBLE_WHITE)
+        wb.link_stairs(cx + 3, y1 + 2, 6, top_floor=gw.G_MARBLE_WHITE, bot_floor=gw.G_MARBLE_WHITE)
         self.temple = lot
         self.layout["npcs"]["seraphina"] = [cx, y1 + 4, 7]
         self.layout["npcs"]["aethelgard"] = [cx, oy1 + 3, 6]
@@ -892,10 +892,13 @@ class World:
         for (x, y), c in list(grid.cells.items()):
             if c == CAVE and self.noise.value(x / 4.0 + z * 7, y / 4.0) < mud:
                 grid.cells[(x, y)] = MUD
-        for p in rng.sample(pts[1:], min(pools, max(0, len(pts) - 1))):
+        # pools only in dead-end leaves (never on a through passage, and
+        # never the first one, which holds the area's chest)
+        for p in ends[1:1 + pools]:
+            self.carve_blob(grid, p[0], p[1], 2)
             for y in range(p[1] - 1, p[1] + 2):
                 for x in range(p[0] - 1, p[0] + 2):
-                    if dist((x, y), p) < 1.6:
+                    if dist((x, y), p) < 1.2:
                         grid.set(x, y, WATER)
         return pts, ends
 
@@ -937,8 +940,62 @@ class World:
 
     # ------------------------------------------------------------ themed areas
 
+    def flood_reachable(self):
+        """Surface tiles a player can walk to from the temple or from a
+        travel destination, judged on terrain classes (scenery is placed
+        later and kept off entrances)."""
+        passable = {GRASS, SAND, SNOW, DIRT, COBBLE, SOIL, "rock soil"}
+        starts = [TEMPLE_SPAWN] + [tuple(p[:2]) for k, p in self.layout["places"].items() if p[2] == 7]
+        seen = set()
+        queue = []
+        for s in starts:
+            if s not in seen:
+                seen.add(s)
+                queue.append(s)
+        while queue:
+            x, y = queue.pop()
+            for dx, dy in DIRS4:
+                p = (x + dx, y + dy)
+                if p in seen or p in self.reserved or p in self.wb.fences[7]:
+                    continue
+                if self.surface.get(*p) in passable or p in self.bridges:
+                    seen.add(p)
+                    queue.append(p)
+        self.reachable = seen
+        print("    reachable surface: %d tiles" % len(seen))
+
+    def reach_point(self, near, max_r=60):
+        for r in range(0, max_r):
+            for dy in range(-r, r + 1):
+                for dx in range(-r, r + 1):
+                    if max(abs(dx), abs(dy)) != r:
+                        continue
+                    p = (near[0] + dx, near[1] + dy)
+                    if p in self.reachable and p not in self.roads:
+                        return p
+        return self.land_point(near)
+
+    def connect_trail(self, top, goal=None):
+        """A dirt trail from top to the nearest road (or to goal)."""
+        if goal is None:
+            candidates = [r for r in self.roads if abs(r[0] - top[0]) + abs(r[1] - top[1]) < 90]
+            if not candidates:
+                return
+            goal = min(candidates, key=lambda r: abs(r[0] - top[0]) + abs(r[1] - top[1]))
+        path = astar(top, goal, self.road_cost, limit=40000)
+        if not path:
+            print("    trail from %s: no route" % (top,))
+            return
+        for (x, y) in path:
+            c = self.surface.get(x, y)
+            if c in (WATER, ICE, SWAMP):
+                self.bridges.add((x, y))
+            elif c in (GRASS, SAND, SNOW, "rock soil") and (x, y) not in self.reserved:
+                self.surface.set(x, y, DIRT)
+            self.roads.add((x, y))
+
     def area(self, name, center, z_levels, monsters, boss=None, chest=None, surface_monsters=None,
-             entrance="hole", chambers=9, radius=26, pools=1):
+             entrance="hole", chambers=9, radius=26, pools=1, link_to=None):
         """A hunting area: surface spawns plus a cave network on each floor
         of z_levels, linked downwards. monsters[z] -> [(name, count)]."""
         rng = self.rng
@@ -959,7 +1016,12 @@ class World:
             # link this floor with the one above
             entry = pts[0]
             if depth == 0:
-                self.cave_entrances.append((entry, z, entrance, name))
+                top = self.reach_point(entry)
+                self.connect_trail(top, link_to)
+                for dy in (-1, 0, 1, 2):
+                    for dx in (-1, 0, 1):
+                        self.reserved.add((top[0] + dx, top[1] + dy))
+                self.cave_entrances.append((entry, z, entrance, name, top))
             else:
                 self.cave_links.append((prev_link, entry, z))
             prev_link = pts[-1]
@@ -983,6 +1045,7 @@ class World:
                         and dist((x, y), TOWN) > 48:
                     self.wb.add_spawn(self.race(mname), x, y, z, radius=4,
                                       count=min(3, max(1, count // 2)), regen=rng.randint(60, 120))
+                    self.reserved.add((x, y))
                     break
 
     def land_point(self, near, want=(GRASS, SAND, SNOW, DIRT), max_r=40):
@@ -1155,6 +1218,7 @@ class World:
         self.build_town()
         self.build_landmarks()
         print("  [world2] underground ...")
+        self.flood_reachable()
         self.build_sewers()
         self.build_areas()
         print("  [world2] rendering ...")
@@ -1384,6 +1448,7 @@ class World:
                 name, count = rng.choice(choices)
                 self.wb.add_spawn(self.race(name), x, y, 7, radius=5, count=count,
                                   regen=rng.randint(60, 150))
+                self.reserved.add((x, y))           # no tree on the spawn point
                 placed += 1
         print("    wildlife: %d spawn points" % placed)
 
@@ -1396,11 +1461,13 @@ class World:
         self.area("Tiquanda temple vaults", (jx, jy), [8, 9],
                   {8: [("lizard templar", 6), ("lizard sentinel", 6), ("centipede", 4)],
                    9: [("lizard snakecharmer", 4), ("hydra", 2), ("giant spider", 2)]},
-                  chest=(127, "3388, 3043"), radius=18, chambers=7)
+                  chest=(127, "3388, 3043"), radius=18, chambers=7,
+                  link_to=tuple(self.layout["places"]["jungle"][:2]))
         (cx_, cy_), _, _ = ISLETS[1]
         self.area("Crag magma vents", (cx_ - 4, cy_ + 6), [8],
                   {8: [("fire devil", 4), ("fire elemental", 4), ("dragon", 2)]},
-                  chest=(138, "3280, 3043 Amount=2"), radius=14, chambers=5)
+                  chest=(138, "3280, 3043 Amount=2"), radius=14, chambers=5,
+                  link_to=tuple(self.layout["places"]["dragon crag"][:2]))
         # (name, centre, floors, {floor: [(monster, count)]}, boss, chest, surface)
         self.area("Espgard catacombs", (tx - 8, ty - 30), [8, 9, 10, 11, 12],
                   {8: [("rat", 9), ("cave rat", 6)], 9: [("skeleton", 6), ("ghoul", 4)],
@@ -1476,8 +1543,7 @@ class World:
             wb.link_sewer_grate(x, y, 7)
             self.layout["transitions"].append({"kind": "grate", "pos": [x, y, 7]})
         self.layout["places"]["sewer_grate"] = [self.sewer_grates[0][0], self.sewer_grates[0][1], 7]
-        for (x, y), z, kind, name in self.cave_entrances:
-            top = self.land_point((x, y), want=(GRASS, SAND, SNOW, DIRT), max_r=20)
+        for (x, y), z, kind, name, top in self.cave_entrances:
             # connect the surface spot with the first chamber by a short tunnel
             self.carve_tunnel_render(z, top, (x, y))
             if kind == "ladder" or kind == "grate":
@@ -1489,6 +1555,8 @@ class World:
             # rope spot under a hole one floor up
             self.carve_tunnel_render(z, upper, lower)
             wb.link_cave_hole(upper[0], upper[1], z - 1)
+            self.layout["transitions"].append({"kind": "hole", "pos": [upper[0], upper[1], z - 1],
+                                               "below": [lower[0], lower[1], z]})
         for (x, y), z, qid, contents in self.chests:
             wb.add_quest_chest(x, y, z, qid, contents)
             self.layout["quest_chests"].append({"id": qid, "pos": [x, y, z]})
@@ -1496,12 +1564,14 @@ class World:
     def carve_tunnel_render(self, z, a, b):
         """Tunnels added after rendering: carve and re-render the area."""
         grid = self.caves[z]
-        before = set(grid.cells)
+        before = dict(grid.cells)
         self.carve_tunnel(grid, a, b)
         grid.set(a[0], a[1], CAVE)
         touched = set()
         for (x, y), c in grid.cells.items():
-            if c != ROCK and ((x, y) not in before or abs(x - a[0]) + abs(y - a[1]) < 3):
+            # every cell whose class changed (rock halo turned into tunnel
+            # included) is redrawn together with its neighbourhood
+            if c != ROCK and before.get((x, y), ROCK) != c:
                 for dy in range(-3, 4):
                     for dx in range(-3, 4):
                         touched.add((x + dx, y + dy))
