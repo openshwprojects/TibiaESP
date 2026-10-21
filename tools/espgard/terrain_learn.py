@@ -85,11 +85,21 @@ def main():
             not any(w in item.name for w in ("wall", "door", "window", "counter", "table",
                                              "chair", "lamp", "sign", "fence", "railing"))
 
-    for z in FLOORS:
+    # the dungeons style_learn.py studies are learned too, so their floors
+    # (stone tiles, black marble, lava...) get proper edges against rock
+    from style_learn import STYLES
+    cave_regions = [(x1 >> 5, x2 >> 5, y1 >> 5, y2 >> 5, zs)
+                    for regions in STYLES.values() for x1, x2, y1, y2, zs in regions]
+
+    def in_cave_regions(sx, sy, z):
+        return any(a <= sx <= b and c <= sy <= d and z in zs for a, b, c, d, zs in cave_regions)
+
+    floors = sorted(set(FLOORS) | set(z for r in cave_regions for z in r[4]))
+    for z in floors:
         sectors = {}
         for path in MAP_DIR.glob("*-%02d.sec" % z):
             sx, sy, _ = (int(v) for v in path.stem.split("-"))
-            if in_regions(sx, sy):
+            if (z in FLOORS and in_regions(sx, sy)) or in_cave_regions(sx, sy, z):
                 sectors[(sx, sy)] = read_sector(path)
 
         def tile(x, y):

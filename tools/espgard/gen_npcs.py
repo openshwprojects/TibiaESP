@@ -1011,7 +1011,7 @@ NPCS = [
         "stem": "borin", "name": "Outpost Master Borin", "sex": "male", "race": 1,
         "outfit": (131, 95, 57, 57, 115), "home": (31960, 32195, 7), "radius": 1,
         "rules": [
-            'ADDRESS, "hello$", ! -> "Hail from the Western Frontier, %N! I buy heavy dungeon loot, sell field supplies (\'trade\'), or can send you back to \'espgard\' by supply wagon!"',
+            'ADDRESS, "hello$", ! -> "Hail from the Western Frontier, %N! I buy heavy dungeon loot, sell field supplies (\'trade\'), or can send you back to \'espgard\' by supply wagon or down to \'deepforge\' in the ore lift!"',
             'ADDRESS, "hi$", ! -> *',
             'ADDRESS, ! -> Idle',
             'BUSY, "hello$", ! -> "Wait a moment, %N, weighing a stack of dwarven shields!"',
@@ -1021,6 +1021,7 @@ NPCS = [
             '"bye" -> "Fight hard, %N!", Idle',
             '"farewell" -> *',
             '"espgard" -> "Climb onto the supply wagon! Back to Espgard City!", Teleport(32097,32219,7), EffectOpp(11), Idle',
+            '"deepforge" -> "Into the old ore lift with you! Next stop: Deepforge, four floors down!", Teleport(0,0,11), EffectOpp(11), Idle',
             '"trade" -> "I sell ham (8 gp), rope (50 gp), torch (2 gp), heavy magic missile rune (85 gp), and ultimate healing rune (175 gp). I buy halberd (400 gp), double axe (260 gp), battle axe (80 gp), plate armor (400 gp), brass armor (150 gp), steel helmet (293 gp), dwarven shield (100 gp), and battle shield (95 gp)."',
             '"offer" -> *',
         ] + build_trade_rules(
@@ -1081,6 +1082,90 @@ NPCS = [
             ],
         ),
     },
+
+    # 29-31. Deepforge, the dwarven city four floors under the western wilds
+    {
+        "stem": "durin", "name": "Forgemaster Durin", "sex": "male", "race": 1,
+        "outfit": (70, 0, 0, 0, 0), "home": (31963, 32167, 11), "radius": 1,
+        "rules": [
+            'ADDRESS, "hello$", ! -> "Welcome to the forges of Deepforge, %N! Hammers, axes and shields, forged in the heat of the deep. Ask me to \'trade\'."',
+            'ADDRESS, "hi$", ! -> *',
+            'ADDRESS, ! -> Idle',
+            'BUSY, "hello$", ! -> "The steel is hot, %N. Wait your turn!"',
+            'BUSY, "hi$", ! -> *',
+            'BUSY, ! -> NOP',
+            'VANISH -> "Mind the lava on your way out."',
+            '"bye" -> "May your blade never dull, %N.", Idle',
+            '"farewell" -> *',
+            '"deepforge" -> "The last free city of the dwarves in these lands. The lava channel keeps the forges hot."',
+            '"abyss" -> "Under the city the rock burns. Something old and angry lives down there. Do not go without friends."',
+            '"trade" -> "I sell battle hammer (350 gp), double axe (1300 gp), dwarven shield (500 gp), steel helmet (580 gp) and brass legs (195 gp). I buy battle hammer (120 gp), knight axe (500 gp), fire axe (8000 gp), crown armor (12000 gp) and plate shield (45 gp)."',
+            '"offer" -> *',
+        ] + build_trade_rules(
+            buy_items=[
+                (["battle", "hammer"], 3305, 350, "a battle hammer"),
+                (["double", "axe"], 3275, 1300, "a double axe"),
+                (["dwarven", "shield"], 3425, 500, "a dwarven shield"),
+                (["steel", "helmet"], 3351, 580, "a steel helmet"),
+                (["brass", "legs"], 3372, 195, "a pair of brass legs"),
+            ],
+            sell_items=[
+                (["battle", "hammer"], 3305, 120, "a battle hammer"),
+                (["knight", "axe"], 3318, 500, "a knight axe"),
+                (["fire", "axe"], 3320, 8000, "a fire axe"),
+                (["crown", "armor"], 3381, 12000, "a crown armor"),
+                (["plate", "shield"], 3410, 45, "a plate shield"),
+            ],
+        ),
+    },
+    {
+        "stem": "helga", "name": "Helga Stonebrew", "sex": "female", "race": 1,
+        "outfit": (69, 0, 0, 0, 0), "home": (31976, 32168, 11), "radius": 1,
+        "rules": [
+            'ADDRESS, "hello$", ! -> "Ho there, %N! Rope, picks, torches and a bite to eat - everything for the deep roads. Just say \'trade\'."',
+            'ADDRESS, "hi$", ! -> *',
+            'ADDRESS, ! -> Idle',
+            'BUSY, "hello$", ! -> "One customer at a time, %N!"',
+            'BUSY, "hi$", ! -> *',
+            'BUSY, ! -> NOP',
+            'VANISH -> "Come back when your pack is empty!"',
+            '"bye" -> "Keep your torch lit, %N.", Idle',
+            '"farewell" -> *',
+            '"roads" -> "The deep roads run from here to the dragon pits, the orc warrens and the old mines. Stone golems patrol them."',
+            '"trade" -> "I sell rope (50 gp), pick (50 gp), shovel (50 gp), torch (2 gp), ham (8 gp), brown mushroom (10 gp), ultimate healing rune (175 gp) and great fireball rune (180 gp)."',
+            '"offer" -> *',
+        ] + build_trade_rules(
+            buy_items=[
+                (["rope"], 3003, 50, "a rope"),
+                (["pick"], 3456, 50, "a pick"),
+                (["shovel"], 3457, 50, "a shovel"),
+                (["torch"], 2920, 2, "a torch"),
+                (["ham"], 3582, 8, "a ham"),
+                (["mushroom"], 3725, 10, "a brown mushroom"),
+                (["ultimate", "healing"], 3160, 175, "an ultimate healing rune"),
+                (["uh"], 3160, 175, "an ultimate healing rune"),
+                (["great", "fireball"], 3191, 180, "a great fireball rune"),
+            ],
+        ),
+    },
+    {
+        "stem": "magnus", "name": "Warden Magnus", "sex": "male", "race": 1,
+        "outfit": (70, 0, 0, 0, 0), "home": (31966, 32186, 11), "radius": 1,
+        "rules": [
+            'ADDRESS, "hello$", ! -> "Halt, %N. You stand in Deepforge. Ask me about the \'city\', the \'abyss\', or say \'espgard\' to take the ore lift up."',
+            'ADDRESS, "hi$", ! -> *',
+            'ADDRESS, ! -> Idle',
+            'BUSY, "hello$", ! -> "Wait, %N. I am speaking."',
+            'BUSY, "hi$", ! -> *',
+            'BUSY, ! -> NOP',
+            'VANISH -> "Stay out of trouble."',
+            '"bye" -> "Stone keep you, %N.", Idle',
+            '"farewell" -> *',
+            '"city" -> "Deepforge has its forge, Helga\'s stores, a shrine and two halls for rent. The Great Stair leads up to a gatehouse in the western wilds."',
+            '"abyss" -> "Behind the city a shaft drops to the Abyss - three floors of fire and demons, and Azgoroth below them all. Bring a rope to come back."',
+            '"espgard" -> "Up the ore lift you go! Back to Espgard City!", Teleport(32097,32219,7), EffectOpp(11), Idle',
+        ],
+    },
 ]
 
 
@@ -1090,7 +1175,7 @@ OLD_TELEPORT_PLACES = {
     "32119,32180,7": "citadel", "32097,32211,8": "sewers", "32097,32145,7": "forest",
     "32097,32285,7": "desert", "32096,32010,7": "frostpeak", "32135,32347,7": "oasis",
     "32250,32260,7": "jungle", "31960,32197,7": "dragon crag", "32020,32240,7": "rookhaven",
-    "32060,32355,7": "cove", "32097,32219,7": "espgard",
+    "32060,32355,7": "cove", "32097,32219,7": "espgard", "0,0,11": "deepforge",
 }
 
 

@@ -70,8 +70,9 @@ def main():
                 return p
         return None
 
-    # the temple, plus every place an NPC can ship or ferry a player to
-    starts = [tuple(p) for p in layout["places"].values() if walkable(tuple(p))]
+    # the temple, plus every surface place an NPC can ship or ferry a player
+    # to; underground places (Deepforge's lift) must be reachable on foot too
+    starts = [tuple(p) for p in layout["places"].values() if p[2] == 7 and walkable(tuple(p))]
     seen = set(starts)
     queue = deque(starts)
     while queue:

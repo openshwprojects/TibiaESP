@@ -66,7 +66,10 @@ def run_espgard_suite():
         if ln.strip() and not ln.strip().startswith("#") and not ln.strip().startswith("0")
     ]
     require(len(mon_files) >= 95, f"Expected >=95 .mon files, got {len(mon_files)}")
-    require(len(npc_files) == 28, f"Expected 28 .npc files, got {len(npc_files)}")
+    # every NPC home in the generator's layout manifest has its .npc file
+    npc_homes = json.loads((espgard_dir / "layout.json").read_text(encoding="utf-8"))["npcs"]
+    require(sorted(f.stem for f in npc_files) == sorted(npc_homes),
+            f"NPC files {sorted(f.stem for f in npc_files)} do not match layout {sorted(npc_homes)}")
     require(len(sec_files) >= 400, f"Expected >=400 .sec files, got {len(sec_files)}")
     require(pak_file.exists() and pak_file.stat().st_size > 500_000, "world.pak missing or too small")
     require(len(mdb_lines) >= 150, f"Expected >=150 monster spawn homes, got {len(mdb_lines)}")
@@ -192,7 +195,7 @@ def run_espgard_suite():
             ("10", ["barnabas", "mira", "garrett", "cassian", "isolde"]),
             ("11", ["valerius", "elowen", "solarius", "thalindra", "cornelius"]),
             ("12", ["roland", "freya", "darius", "gideon"]),
-            ("13", ["blackwake", "finnick", "borin", "zahra"]),
+            ("13", ["blackwake", "finnick", "borin", "zahra", "durin", "helga", "magnus"]),
         ]
         visited = {"seraphina", "aethelgard", "lyra", "thargrim"}
         for number, stems in groups:
@@ -213,6 +216,37 @@ def run_espgard_suite():
                 visited.add(stem)
             print(f"  [PASS {number}/16] NPCs answer at their layout homes: {', '.join(stems)}")
         require(visited >= set(npc_names), f"NPCs never visited: {set(npc_names) - visited}")
+
+        # Borin's ore lift takes you down to Deepforge, Warden Magnus back up
+        if "deepforge" in layout["places"]:
+            visit("borin")
+            talk("borin", "hi", "Western Frontier")
+            talk("borin", "deepforge", "Deepforge")
+            deadline = time.time() + 2.0
+            want = tuple(layout["places"]["deepforge"])
+            while time.time() < deadline and c.pos != want:
+                drain_session(c, 0.05)
+            require(c.pos == want, f"Borin's lift should land at {want}, got {c.pos}")
+            visit("magnus")
+            talk("magnus", "hi", "Deepforge")
+            talk("magnus", "espgard", "ore lift")
+            deadline = time.time() + 2.0
+            while time.time() < deadline and c.pos[2] != 7:
+                drain_session(c, 0.05)
+            require(c.pos[2] == 7, f"Magnus should send you up to Espgard, got {c.pos}")
+            print(f"  [PASS 13/16] Ore lift down to Deepforge {want} and back up verified")
+        # the Great Stair: step onto the gatehouse stairs and go down a floor
+        stairs = [t for t in layout["transitions"] if t.get("kind") == "stairs" and t.get("area") == "Deepforge"]
+        if stairs:
+            sx, sy, sz = stairs[0]["pos"]
+            send_words(c, f"/tp {sx} {sy + 1} {sz}")
+            drain_session(c, 0.35)
+            c.send(b"\x65")                  # one step north, onto the stairs
+            deadline = time.time() + 2.0
+            while time.time() < deadline and c.pos[2] == sz:
+                drain_session(c, 0.05)
+            require(c.pos[2] == sz + 1, f"Gatehouse stairs at {stairs[0]['pos']} should lead down, at {c.pos}")
+            print(f"  [PASS 13/16] Great Stair from the gatehouse leads down to {c.pos}")
 
         # 14. Sewer grate on the plaza leads down to the sewers
         gx, gy, gz = layout["places"]["sewer_grate"]

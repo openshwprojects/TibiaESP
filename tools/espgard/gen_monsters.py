@@ -1240,6 +1240,23 @@ MONSTERS = [
         "loot": [(3031, 100, 1000), (3281, 1, 250), (3366, 1, 150), (3364, 1, 220),
                  (3414, 1, 220), (3554, 1, 250), (3365, 1, 180), (3063, 2, 600)],
     },
+    {
+        # lord of the Abyss, seven floors under Espgard, below Deepforge
+        "stem": "azgoroth_the_abyssal", "race": 226, "name": "Azgoroth the Abyssal", "article": "",
+        "outfit": 55, "corpse": 4091, "blood": "Blood", "exp": 12000,
+        "hp": 14000, "spd": 98, "atk": 170, "def": 90, "arm": 70, "fist": 130,
+        "flags": ["KickBoxes", "KickCreatures", "SeeInvisible", "NoBurning", "NoEnergy", "NoPoison",
+                  "NoParalyze"],
+        "spells": [
+            "destination (7, 4, 7, 3) -> damage (4, 330, 180) : 32",
+            "angle (0, 8, 12) -> damage (8, 460, 260) : 24",
+            "origin (4, 16) -> damage (1, 300, 160) : 22",
+            "actor (13) -> healing (340, 200) : 26",
+        ],
+        "talk": ["#Y THE ABYSS DOES NOT GIVE BACK WHAT IT TAKES!", "#Y DEEPFORGE WILL BURN NEXT!"],
+        "loot": [(3031, 100, 1000), (3043, 3, 700), (3420, 1, 160), (3356, 1, 160),
+                 (3388, 1, 90), (3028, 4, 600), (3030, 4, 600), (3415, 1, 220)],
+    },
 ]
 
 
