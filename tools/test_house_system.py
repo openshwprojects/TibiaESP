@@ -19,8 +19,8 @@ Verifies:
    - Owner can walk through opened door.
 
 4. Guest Lists & Text Window Protocol:
-   - Owner casts aleta sio -> server sends 0x96 SERVER_TEXT_WINDOW.
-   - Client sends 0x89 CLIENT_EDIT_TEXT with guest name ("Test2").
+   - Owner casts aleta sio -> server sends 0x97 SERVER_EDIT_LIST (CipSoft SendEditList).
+   - Client sends 0x8A CLIENT_EDIT_LIST with guest name ("Test2").
    - Guest list update persists.
    - Permitted guest (Test2) can now open the door!
 
@@ -207,19 +207,18 @@ def test_house_system(host):
     pump_clients([c1, c2], 0.4)
     print("      OK: Owner successfully opened door and walked inside!")
 
-    print("\n--- [TEST 4] Guest Lists & Text Window Protocol (aleta sio / 0x96 & 0x89) ---")
+    print("\n--- [TEST 4] Guest Lists & Edit List Protocol (aleta sio / 0x97 & 0x8A) ---")
     # Owner casts aleta sio inside house
-    c1.text_windows = []
+    c1.edit_lists = []
     send_words(c1, "aleta sio")
     drain_client(c1, 0.5)
-    require(len(c1.text_windows) > 0, "No SERVER_TEXT_WINDOW (0x96) received for aleta sio")
-    wid, item_id, max_len, text, author = c1.text_windows[-1]
-    print(f"      Received text window: id={wid}, item={item_id}, max_len={max_len}, author='{author}'")
-    require("Seaside Cottage" in author or author == "Guests", f"Unexpected author: {author}")
+    require(len(c1.edit_lists) > 0, "No SERVER_EDIT_LIST (0x97) received for aleta sio")
+    list_type, wid, text = c1.edit_lists[-1]
+    print(f"      Received edit list: type={list_type}, id={wid}, text={text!r}")
 
-    # Owner edits guest list: adds "Test2" via CLIENT_EDIT_TEXT (0x89)
+    # Owner edits guest list: adds "Test2" via CLIENT_EDIT_LIST (0x8A)
     c1.text_messages = []
-    send_edit_text(c1, wid, "Test2\n")
+    c1.send(struct.pack("<BBI", 0x8A, list_type, wid) + pack_string("Test2\n"))
     drain_client(c1, 0.5)
     require(len(c1.text_messages) > 0, "No confirmation message for guest list update")
     update_msg = c1.text_messages[-1][1]

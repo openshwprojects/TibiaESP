@@ -315,7 +315,10 @@ struct GameSession {
     uint8_t  trade_from_stackpos;
     uint8_t  trade_count;
 
-    uint16_t joined_channels_mask;
+    uint8_t  joined_channels_mask;   /* public channels 0..7 (CHANNEL_*) */
+    uint8_t  owns_private_channel;   /* "<name>'s Channel" is open */
+    uint64_t private_invited_mask;   /* owner: session slots invited */
+    uint64_t private_joined_mask;    /* member: owner slots joined here */
 
     uint8_t  walk_queue[WALK_QUEUE_SIZE];
     int      walk_count;

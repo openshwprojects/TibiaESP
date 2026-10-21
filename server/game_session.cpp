@@ -51,15 +51,24 @@
 #define CLIENT_TRADE_CANCEL     0x80
 #define CLIENT_USE_ITEM         0x82
 #define CLIENT_USE_ITEM_EX      0x83
+#define CLIENT_USE_ON_CREATURE  0x84    /* CUseOnCreature (battle list) */
+#define CLIENT_ROTATE_ITEM      0x85    /* CTurnObject */
 #define CLIENT_CLOSE_CONTAINER  0x87
 #define CLIENT_UP_CONTAINER     0x88
 #define CLIENT_EDIT_TEXT        0x89
+#define CLIENT_EDIT_LIST        0x8A    /* CEditList: u8 type, u32 id, text */
 #define CLIENT_LOOK             0x8C
 #define CLIENT_SAY              0x96
-#define CLIENT_OPEN_CHANNEL     0x97
-#define CLIENT_CLOSE_CHANNEL    0x98
-#define CLIENT_OPEN_PRIVATELOG  0x99
-#define CLIENT_CHANNELS_REQUEST 0x9A
+#define CLIENT_CHANNELS_REQUEST 0x97    /* CipSoft CGetChannels */
+#define CLIENT_OPEN_CHANNEL     0x98    /* CJoinChannel: u16 id */
+#define CLIENT_CLOSE_CHANNEL    0x99    /* CLeaveChannel: u16 id */
+#define CLIENT_OPEN_PRIVATELOG  0x9A    /* CPrivateChannel: string name */
+#define CLIENT_CREATE_CHANNEL   0xAA    /* COpenChannel: own private channel */
+#define CLIENT_CHANNEL_INVITE   0xAB    /* CInviteToChannel: string name */
+#define CLIENT_CHANNEL_EXCLUDE  0xAC    /* CExcludeFromChannel: string name */
+#define CLIENT_PROCESS_REPORT   0x9B    /* GM: CProcessRequest */
+#define CLIENT_REMOVE_REPORT    0x9C    /* GM: CRemoveRequest */
+#define CLIENT_CANCEL_REPORT    0x9D    /* CCancelRequest */
 #define CLIENT_FIGHT_MODES      0xA0
 #define CLIENT_ATTACK           0xA1
 #define CLIENT_FOLLOW           0xA2
@@ -70,11 +79,15 @@
 #define CLIENT_LEAVE_PARTY      0xA7
 #define CLIENT_SHARED_EXP       0xA8
 #define CLIENT_CANCEL_TARGET    0xBE
+#define CLIENT_REFRESH_TILE     0xC9    /* CRefreshField: position */
 #define CLIENT_REFRESH_CONTAINER 0xCA
 #define CLIENT_REQUEST_OUTFIT   0xD2
 #define CLIENT_SET_OUTFIT       0xD3
 #define CLIENT_VIP_ADD          0xDC
 #define CLIENT_VIP_REMOVE       0xDD
+#define CLIENT_BUG_REPORT       0xE6    /* CBugReport: text */
+#define CLIENT_RULE_VIOLATION   0xE7    /* CRuleViolation (GM report dialog) */
+#define CLIENT_DEBUG_ASSERT     0xE8    /* CErrorFileEntry: 4 strings */
 
 /* server -> client */
 #define SERVER_INIT             0x0A
@@ -104,6 +117,7 @@
 #define SERVER_CREATURE_SKULL   0x90
 #define SERVER_CREATURE_SHIELD  0x91
 #define SERVER_TEXT_WINDOW      0x96
+#define SERVER_EDIT_LIST        0x97    /* CipSoft SendEditList: house lists */
 #define SERVER_STATS            0xA0
 #define SERVER_SKILLS           0xA1
 #define SERVER_ICONS            0xA2
@@ -123,6 +137,22 @@
 #define SERVER_CHANNELS_LIST    0xAB
 #define SERVER_OPEN_CHANNEL     0xAC
 #define SERVER_OPEN_PRIVATELOG  0xAD
+#define SERVER_OPEN_OWN_CHANNEL 0xB2
+#define SERVER_CLOSE_CHANNEL    0xB3
+
+/* Channel ids exactly as CipSoft's GetChannelName() numbers them. */
+#define CHANNEL_GUILD           0
+#define CHANNEL_GAMEMASTER      1
+#define CHANNEL_TUTOR           2
+#define CHANNEL_RULE_VIOLATIONS 3
+#define CHANNEL_GAME_CHAT       4
+#define CHANNEL_TRADE           5
+#define CHANNEL_RL_CHAT         6
+#define CHANNEL_HELP            7
+#define CHANNEL_FIRST_PRIVATE   8       /* 8 + owner session slot */
+#define CHANNEL_CREATE_PRIVATE  0xFFFF  /* "Private Chat Channel" dialog row */
+
+static int channel_joined(const GameSession* s, uint16_t id);
 #define SERVER_TEXT_MESSAGE     0xB4
 #define SERVER_CANCEL_WALK      0xB5
 #define SERVER_OPEN_OUTFIT_DIALOG 0xC8
@@ -458,10 +488,10 @@ int player_is_drunk(const GameSession* s)
     return (s->drunk_until_ms && (int32_t)(s->drunk_until_ms - net_now_ms()) > 0);
 }
 
-static uint16_t calculate_player_icons(const GameSession* s, uint32_t now)
+static uint8_t calculate_player_icons(const GameSession* s, uint32_t now)
 {
     if (!s) return 0;
-    uint16_t icons = 0;
+    uint8_t icons = 0;
     if (s->poison_ticks > 0) icons |= ICON_POISON;
     if (s->burn_ticks > 0)   icons |= ICON_BURN;
     if (s->energy_ticks > 0) icons |= ICON_ENERGY;
@@ -469,16 +499,17 @@ static uint16_t calculate_player_icons(const GameSession* s, uint32_t now)
     if (player_has_magic_shield(s)) icons |= ICON_MANASHIELD;
     if (player_is_paralyzed(s)) icons |= ICON_PARALYZE;
     if (s->haste_until_ms && (int32_t)(s->haste_until_ms - now) > 0) icons |= ICON_HASTE;
-    if (s->infight_deadline_ms && (int32_t)(s->infight_deadline_ms - now) > 0) icons |= ICON_SWORDS;
-    if (tile_is_protection_zone(s->world, s->x, s->y, s->z)) icons |= ICON_PZ;
-    if (is_player_pz_locked(s, now)) icons |= ICON_PZBLOCK;
+    if ((s->infight_deadline_ms && (int32_t)(s->infight_deadline_ms - now) > 0) ||
+        is_player_pz_locked(s, now)) {
+        icons |= ICON_SWORDS;
+    }
     return icons;
 }
 
 static void add_icons(NetMsgWriter* w, const GameSession* s)
 {
     nmw_u8(w, SERVER_ICONS);
-    nmw_u16(w, calculate_player_icons(s, net_now_ms()));
+    nmw_u8(w, calculate_player_icons(s, net_now_ms()));
 }
 
 static void send_icons(GameSession* s)
@@ -691,7 +722,7 @@ static void add_npc(NetMsgWriter* w, GameSession* viewer,
 
 static void add_world_item(NetMsgWriter* w, const WorldMapItem* item)
 {
-    nmw_u16(w, item->id);
+    nmw_u16(w, world_map_item_disguise_target(item->id));
     if (item->flags & WORLD_MAP_ITEM_SUBTYPE) {
         nmw_u8(w, (item->flags & WORLD_MAP_ITEM_FLUID)
                     ? fluid_wire_color(item->subtype) : item->subtype);
@@ -1798,6 +1829,9 @@ static int load_character_state(GameSession* s, uint8_t player_index)
     s->trade_state = 0;
     s->trade_count = 0;
     s->joined_channels_mask = 0;
+    s->owns_private_channel = 0;
+    s->private_invited_mask = 0;
+    s->private_joined_mask = 0;
     s->skull = character->skull;
     s->skull_deadline_ms = character->skull_deadline_ms;
     s->unjustified_kills = character->unjustified_kills;
@@ -4083,14 +4117,14 @@ static void send_house_text_window(GameSession* s, House* h, uint8_t list_type, 
     s->text_window_door_idx = (uint8_t)door_idx;
     s->text_window_item_action_id = 0;
 
+    /* CipSoft SendEditList(): u8 type, u32 id, text. The client echoes type
+     * and id back in 0x8A; the list kind itself is tracked server-side. */
     NetMsgWriter w;
     out_begin(&w);
-    nmw_u8(&w, SERVER_TEXT_WINDOW);
+    nmw_u8(&w, SERVER_EDIT_LIST);
+    nmw_u8(&w, 0);
     nmw_u32(&w, wid);
-    nmw_u16(&w, ITEM_HOUSE_DOOR_CLOSED);
-    nmw_u16(&w, MAX_DOOR_TEXT_LEN - 1);
     nmw_string(&w, buf);
-    nmw_string(&w, h->name);
     out_send(s, &w);
 }
 
@@ -6369,10 +6403,13 @@ static void handle_say(GameSession* s, NetMsgReader* r)
     }
 
     if (type == TALKTYPE_CHANNEL_Y || type == TALKTYPE_CHANNEL_R1 || type == TALKTYPE_CHANNEL_R2) {
+        if (!channel_joined(s, channel_id)) {
+            return;
+        }
         uint32_t statement_id = ++g_statement_id;
         for (int i = 0; i < s->world->session_count; ++i) {
             GameSession* viewer = &s->world->sessions[i];
-            if (viewer->active && viewer->logged_in && (viewer->joined_channels_mask & (1 << channel_id))) {
+            if (viewer->active && viewer->logged_in && channel_joined(viewer, channel_id)) {
                 NetMsgWriter w;
                 out_begin(&w);
                 nmw_u8(&w, SERVER_CREATURE_SPEAK);
@@ -6995,7 +7032,7 @@ static int tile_has_mailbox(GameWorld* world, uint16_t x, uint16_t y, uint8_t z)
     if (get_tile(world, x, y, z, &tile)) {
         for (int i = 0; i < tile.count; ++i) {
             uint16_t id = tile.items[i].id;
-            if (id == ITEM_MAILBOX_BLUE || id == ITEM_MAILBOX_WALL || id == 2594 || id == 3980) {
+            if (id == ITEM_MAILBOX_BLUE || id == ITEM_MAILBOX_WALL || id == 2594 || id == 3980 || id == 3501 || id == 3508) {
                 return 1;
             }
         }
@@ -7004,7 +7041,7 @@ static int tile_has_mailbox(GameWorld* world, uint16_t x, uint16_t y, uint8_t z)
         FloorItem* fi = &world->floor_items[i];
         if (fi->x == x && fi->y == y && fi->z == z) {
             uint16_t id = fi->item.type;
-            if (id == ITEM_MAILBOX_BLUE || id == ITEM_MAILBOX_WALL || id == 2594 || id == 3980) {
+            if (id == ITEM_MAILBOX_BLUE || id == ITEM_MAILBOX_WALL || id == 2594 || id == 3980 || id == 3501 || id == 3508) {
                 return 1;
             }
         }
@@ -7453,7 +7490,8 @@ static int world_item_resolve(const GameSession* s, int x, int y, int z,
         return 0;
     }
     uint8_t index = things[stackpos].index;
-    if (tile.items[index].id != sprite_id) {
+    if (tile.items[index].id != sprite_id &&
+        world_map_item_disguise_target(tile.items[index].id) != sprite_id) {
         return 0;
     }
     if (item_index) {
@@ -10808,13 +10846,30 @@ static void handle_look(GameSession* s, NetMsgReader* r)
     }
 }
 
+static void apply_edited_text(GameSession* s, uint32_t window_id, const char* text);
+
 static void handle_edit_text(GameSession* s, NetMsgReader* r)
 {
     uint32_t window_id = nmr_u32(r);
     char text[MAX_DOOR_TEXT_LEN * 2];
     nmr_string(r, text, sizeof(text));
     if (r->error || !s || !s->active || !s->logged_in) return;
+    apply_edited_text(s, window_id, text);
+}
 
+/* 0x8A answers a 0x97 house list window. */
+static void handle_edit_list(GameSession* s, NetMsgReader* r)
+{
+    nmr_u8(r);                              /* list type, echoed */
+    uint32_t window_id = nmr_u32(r);
+    char text[MAX_DOOR_TEXT_LEN * 2];
+    nmr_string(r, text, sizeof(text));
+    if (r->error || !s || !s->active || !s->logged_in) return;
+    apply_edited_text(s, window_id, text);
+}
+
+static void apply_edited_text(GameSession* s, uint32_t window_id, const char* text)
+{
     if (s->active_text_window_id == 0 || s->active_text_window_id != window_id) {
         return;
     }
@@ -11104,38 +11159,149 @@ static void handle_trade_cancel(GameSession* s)
 
 /* ---- chat channels & private messaging ------------------------------------ */
 
-static void handle_channels_request(GameSession* s)
+static const char* public_channel_name(const GameSession* s, uint16_t id)
+{
+    switch (id) {
+    case CHANNEL_GUILD:     return s->guild_name[0] ? s->guild_name : 0;
+    case CHANNEL_GAME_CHAT: return "Game-Chat";
+    case CHANNEL_TRADE:     return "Trade";
+    case CHANNEL_RL_CHAT:   return "RL-Chat";
+    case CHANNEL_HELP:      return "Help";
+    default:                return 0;   /* GM, tutor and report channels */
+    }
+}
+
+static GameSession* private_channel_owner(GameWorld* world, uint16_t id)
+{
+    if (id < CHANNEL_FIRST_PRIVATE ||
+        id - CHANNEL_FIRST_PRIVATE >= world->session_count) {
+        return 0;
+    }
+    GameSession* owner = &world->sessions[id - CHANNEL_FIRST_PRIVATE];
+    if (!owner->active || !owner->logged_in || !owner->owns_private_channel) {
+        return 0;
+    }
+    return owner;
+}
+
+static void private_channel_name(const GameSession* owner, char* out, size_t cap)
+{
+    snprintf(out, cap, "%s's Channel", owner->name);
+}
+
+/* CipSoft ChannelAvailable(): may this player see/join channel id? */
+static int channel_available(GameSession* s, uint16_t id, char* name, size_t cap)
+{
+    if (id < CHANNEL_FIRST_PRIVATE) {
+        const char* public_name = public_channel_name(s, id);
+        if (!public_name) {
+            return 0;
+        }
+        snprintf(name, cap, "%s", public_name);
+        return 1;
+    }
+    GameSession* owner = private_channel_owner(s->world, id);
+    if (!owner || (owner != s &&
+                   !(owner->private_invited_mask & ((uint64_t)1 << s->slot)))) {
+        return 0;
+    }
+    private_channel_name(owner, name, cap);
+    return 1;
+}
+
+static int channel_joined(const GameSession* s, uint16_t id)
+{
+    if (id < CHANNEL_FIRST_PRIVATE) {
+        return (s->joined_channels_mask >> id) & 1;
+    }
+    unsigned owner_slot = id - CHANNEL_FIRST_PRIVATE;
+    if (owner_slot == s->slot) {
+        return s->owns_private_channel;
+    }
+    return owner_slot < 64 && ((s->private_joined_mask >> owner_slot) & 1);
+}
+
+static void send_close_channel(GameSession* s, uint16_t id)
 {
     NetMsgWriter w;
     out_begin(&w);
+    nmw_u8(&w, SERVER_CLOSE_CHANNEL);
+    nmw_u16(&w, id);
+    out_send(s, &w);
+}
+
+static void close_private_channel(GameSession* owner)
+{
+    if (!owner->owns_private_channel) {
+        return;
+    }
+    uint16_t id = (uint16_t)(CHANNEL_FIRST_PRIVATE + owner->slot);
+    uint64_t bit = (uint64_t)1 << owner->slot;
+    for (int i = 0; i < owner->world->session_count; ++i) {
+        GameSession* member = &owner->world->sessions[i];
+        if (member != owner && (member->private_joined_mask & bit)) {
+            member->private_joined_mask &= ~bit;
+            if (member->active && member->logged_in) {
+                send_close_channel(member, id);
+            }
+        }
+    }
+    owner->owns_private_channel = 0;
+    owner->private_invited_mask = 0;
+}
+
+/* Drop every channel membership of a player leaving the world. */
+static void leave_all_channels(GameSession* s)
+{
+    close_private_channel(s);
+    uint64_t bit = (uint64_t)1 << s->slot;
+    for (int i = 0; i < s->world->session_count; ++i) {
+        GameSession* other = &s->world->sessions[i];
+        other->private_invited_mask &= ~bit;
+    }
+    s->joined_channels_mask = 0;
+    s->private_joined_mask = 0;
+}
+
+/* 0x97 -> 0xAB: CipSoft SendChannels() lists "Private Chat Channel" (0xFFFF)
+ * first when the player may open one, then every available channel. */
+static void handle_channels_request(GameSession* s)
+{
+    char names[CHANNEL_FIRST_PRIVATE + MAX_GAME_SESSIONS][48];
+    uint16_t ids[CHANNEL_FIRST_PRIVATE + MAX_GAME_SESSIONS];
+    int count = 0;
+    for (uint16_t id = 0; id < CHANNEL_FIRST_PRIVATE + s->world->session_count; ++id) {
+        if (channel_available(s, id, names[count], sizeof(names[count]))) {
+            ids[count++] = id;
+        }
+    }
+    NetMsgWriter w;
+    out_begin(&w);
     nmw_u8(&w, SERVER_CHANNELS_LIST);
-    nmw_u8(&w, 4);
-    nmw_u16(&w, 1);
-    nmw_string(&w, "Game-Chat");
-    nmw_u16(&w, 2);
-    nmw_string(&w, "Help");
-    nmw_u16(&w, 3);
-    nmw_string(&w, "Trade");
-    nmw_u16(&w, 4);
-    nmw_string(&w, "RealOTS");
+    nmw_u8(&w, (uint8_t)(count + (s->owns_private_channel ? 0 : 1)));
+    if (!s->owns_private_channel) {
+        nmw_u16(&w, CHANNEL_CREATE_PRIVATE);
+        nmw_string(&w, "Private Chat Channel");
+    }
+    for (int i = 0; i < count; ++i) {
+        nmw_u16(&w, ids[i]);
+        nmw_string(&w, names[i]);
+    }
     out_send(s, &w);
 }
 
 static void handle_open_channel(GameSession* s, NetMsgReader* r)
 {
     uint16_t channel_id = nmr_u16(r);
-    if (r->error) {
+    char name[48];
+    if (r->error || !channel_available(s, channel_id, name, sizeof(name))) {
         return;
     }
-    const char* name = NULL;
-    switch (channel_id) {
-    case 1: name = "Game-Chat"; break;
-    case 2: name = "Help"; break;
-    case 3: name = "Trade"; break;
-    case 4: name = "RealOTS"; break;
-    default: return;
+    if (channel_id < CHANNEL_FIRST_PRIVATE) {
+        s->joined_channels_mask |= (uint8_t)(1u << channel_id);
+    } else if (channel_id - CHANNEL_FIRST_PRIVATE != s->slot) {
+        s->private_joined_mask |= (uint64_t)1 << (channel_id - CHANNEL_FIRST_PRIVATE);
     }
-    s->joined_channels_mask |= (1 << channel_id);
     NetMsgWriter w;
     out_begin(&w);
     nmw_u8(&w, SERVER_OPEN_CHANNEL);
@@ -11147,9 +11313,85 @@ static void handle_open_channel(GameSession* s, NetMsgReader* r)
 static void handle_close_channel(GameSession* s, NetMsgReader* r)
 {
     uint16_t channel_id = nmr_u16(r);
-    if (!r->error) {
-        s->joined_channels_mask &= ~(1 << channel_id);
+    if (r->error) {
+        return;
     }
+    if (channel_id < CHANNEL_FIRST_PRIVATE) {
+        s->joined_channels_mask &= (uint8_t)~(1u << channel_id);
+    } else if (channel_id - CHANNEL_FIRST_PRIVATE == s->slot) {
+        close_private_channel(s);
+    } else if (channel_id - CHANNEL_FIRST_PRIVATE < 64) {
+        s->private_joined_mask &= ~((uint64_t)1 << (channel_id - CHANNEL_FIRST_PRIVATE));
+    }
+}
+
+/* 0xAA -> 0xB2: open "<name>'s Channel". */
+static void handle_create_channel(GameSession* s)
+{
+    if (s->owns_private_channel) {
+        send_text(s, MESSAGE_FAILURE, "You already have a private chat channel.");
+        return;
+    }
+    s->owns_private_channel = 1;
+    s->private_invited_mask = 0;
+    char name[48];
+    private_channel_name(s, name, sizeof(name));
+    NetMsgWriter w;
+    out_begin(&w);
+    nmw_u8(&w, SERVER_OPEN_OWN_CHANNEL);
+    nmw_u16(&w, (uint16_t)(CHANNEL_FIRST_PRIVATE + s->slot));
+    nmw_string(&w, name);
+    out_send(s, &w);
+}
+
+static void handle_channel_invite(GameSession* s, NetMsgReader* r, int invite)
+{
+    char target_name[32];
+    nmr_string(r, target_name, sizeof(target_name));
+    if (r->error || !target_name[0]) {
+        return;
+    }
+    if (!s->owns_private_channel) {
+        send_text(s, MESSAGE_FAILURE, "You have no private chat channel.");
+        return;
+    }
+    GameSession* target = find_online_player_by_name(s->world, target_name);
+    if (!target) {
+        send_text(s, MESSAGE_FAILURE, "A player with this name is not online.");
+        return;
+    }
+    if (target == s) {
+        return;
+    }
+    char msg[128];
+    uint64_t target_bit = (uint64_t)1 << target->slot;
+    if (invite) {
+        if (s->private_invited_mask & target_bit) {
+            snprintf(msg, sizeof(msg), "%s has already been invited.", target->name);
+            send_text(s, MESSAGE_INFO_DESCR, msg);
+            return;
+        }
+        s->private_invited_mask |= target_bit;
+        snprintf(msg, sizeof(msg), "%s invites you to %s private chat channel.",
+                 s->name, (s->looktype >= 136 && s->looktype <= 142) ? "her" : "his");
+        send_text(target, MESSAGE_INFO_DESCR, msg);
+        snprintf(msg, sizeof(msg), "%s has been invited.", target->name);
+        send_text(s, MESSAGE_INFO_DESCR, msg);
+        return;
+    }
+    if (!(s->private_invited_mask & target_bit)) {
+        snprintf(msg, sizeof(msg), "%s has not been invited.", target->name);
+        send_text(s, MESSAGE_INFO_DESCR, msg);
+        return;
+    }
+    s->private_invited_mask &= ~target_bit;
+    uint64_t owner_bit = (uint64_t)1 << s->slot;
+    if (target->private_joined_mask & owner_bit) {
+        target->private_joined_mask &= ~owner_bit;
+        send_close_channel(target, (uint16_t)(CHANNEL_FIRST_PRIVATE + s->slot));
+    }
+    snprintf(msg, sizeof(msg), "%s has been excluded.", target->name);
+    send_text(s, MESSAGE_INFO_DESCR, msg);
 }
 
 static void handle_open_privatelog(GameSession* s, NetMsgReader* r)
@@ -12590,6 +12832,193 @@ static void player_attack_target(GameSession* attacker, uint32_t now)
     }
 }
 
+/* ---- remaining 7.7 client commands ----------------------------------------- */
+
+/* Position of any creature the client may name by id (battle list). */
+static int creature_position_by_id(GameWorld* world, uint32_t id,
+                                   uint16_t* x, uint16_t* y, uint8_t* z)
+{
+    GameSession* player = player_by_creature_id(world, id);
+    if (player) {
+        *x = player->x; *y = player->y; *z = player->z;
+        return 1;
+    }
+    int slot = -1;
+    Monster* monster = monster_by_id(world, id, &slot);
+    if (monster && monster->health > 0) {
+        *x = monster->x; *y = monster->y; *z = monster->z;
+        return 1;
+    }
+    Npc* npc = npc_by_id(world, id);
+    if (npc) {
+        *x = npc->x; *y = npc->y; *z = npc->z;
+        return 1;
+    }
+    return 0;
+}
+
+/* 0x84: CipSoft CUseOnCreature -- an item (usually a rune) used on a creature
+ * picked from the battle list. It is the same action as a 0x83 use-with whose
+ * target is that creature's tile, so it is translated and reused. */
+static void handle_use_on_creature(GameSession* s, NetMsgReader* r, uint32_t now)
+{
+    uint16_t from_x = nmr_u16(r);
+    uint16_t from_y = nmr_u16(r);
+    uint8_t from_z = nmr_u8(r);
+    uint16_t sprite_id = nmr_u16(r);
+    uint8_t from_stack = nmr_u8(r);
+    uint32_t creature_id = nmr_u32(r);
+    if (r->error) {
+        return;
+    }
+    uint16_t to_x, to_y;
+    uint8_t to_z;
+    if (!creature_position_by_id(s->world, creature_id, &to_x, &to_y, &to_z)) {
+        send_text(s, MESSAGE_EVENT_DEFAULT, "Sorry, not possible.");
+        return;
+    }
+    uint8_t buf[19];
+    NetMsgWriter w;
+    nmw_init(&w, buf, sizeof(buf));
+    nmw_u16(&w, from_x);
+    nmw_u16(&w, from_y);
+    nmw_u8(&w, from_z);
+    nmw_u16(&w, sprite_id);
+    nmw_u8(&w, from_stack);
+    nmw_u16(&w, to_x);
+    nmw_u16(&w, to_y);
+    nmw_u8(&w, to_z);
+    nmw_u16(&w, 99);                        /* creature pseudo item id */
+    nmw_u8(&w, 1);
+    NetMsgReader translated;
+    nmr_init(&translated, buf, w.len);
+    handle_use_item_ex(s, &translated, now);
+}
+
+/* 0x85: CipSoft CTurnObject -- the "Rotate" context-menu action. */
+static void handle_rotate_item(GameSession* s, NetMsgReader* r, uint32_t now)
+{
+    uint16_t x = nmr_u16(r);
+    uint16_t y = nmr_u16(r);
+    uint8_t z = nmr_u8(r);
+    uint16_t sprite_id = nmr_u16(r);
+    uint8_t stackpos = nmr_u8(r);
+    if (r->error) {
+        return;
+    }
+    if (x == 0xFFFF) {
+        InventoryItem* item = inventory_find_mut(&s->inventory, x, y, z);
+        if (!item || inventory_client_id(item) != sprite_id ||
+            !world_map_item_is_rotatable(item->type) ||
+            !world_map_rotate_target(item->type)) {
+            send_text(s, MESSAGE_EVENT_DEFAULT, "Sorry, not possible.");
+            return;
+        }
+        item->type = world_map_rotate_target(item->type);
+        NetMsgWriter w;
+        out_begin(&w);
+        append_container_window_sync(s, &w, 1);
+        inventory_write_state(&s->inventory, &w);
+        out_send(s, &w);
+        return;
+    }
+    if (!floor_position_in_reach(s, x, y, z)) {
+        send_text(s, MESSAGE_EVENT_DEFAULT, "You are too far away.");
+        return;
+    }
+    uint8_t item_index = 0;
+    WorldMapItem map_item;
+    if (world_item_resolve(s, x, y, z, stackpos, sprite_id, &item_index, &map_item)) {
+        uint16_t target = world_map_item_is_rotatable(map_item.id)
+            ? world_map_rotate_target(map_item.id) : 0;
+        if (target && transform_world_item(s->world, x, y, z, item_index,
+                                           map_item.id, target, now)) {
+            broadcast_tile_refresh(s->world, x, y, z, 0);
+            return;
+        }
+    } else {
+        int index = floor_resolve(s, x, y, z, stackpos, sprite_id);
+        if (index >= 0) {
+            InventoryItem* item = &s->world->floor_items[index].item;
+            uint16_t target = world_map_item_is_rotatable(item->type)
+                ? world_map_rotate_target(item->type) : 0;
+            if (target) {
+                item->type = target;
+                broadcast_tile_refresh(s->world, x, y, z, 0);
+                return;
+            }
+        }
+    }
+    send_text(s, MESSAGE_EVENT_DEFAULT, "Sorry, not possible.");
+}
+
+/* 0xC9: CipSoft CRefreshField -- the client lost track of one tile. */
+static void handle_refresh_tile(GameSession* s, NetMsgReader* r)
+{
+    uint16_t x = nmr_u16(r);
+    uint16_t y = nmr_u16(r);
+    uint8_t z = nmr_u8(r);
+    int dz = (int)z - (int)s->z;
+    int visible_floor = s->z <= GROUND_FLOOR ? z <= GROUND_FLOOR
+                                              : (dz >= -2 && dz <= 2);
+    if (r->error || !visible_floor ||
+        (int)x < (int)s->x - 8 + dz || (int)x > (int)s->x + 9 + dz ||
+        (int)y < (int)s->y - 6 + dz || (int)y > (int)s->y + 7 + dz) {
+        return;
+    }
+    NetMsgWriter w;
+    out_begin(&w);
+    add_tile_refresh(&w, s, x, y, z);
+    out_send(s, &w);
+}
+
+/* 0xE6 / 0xE7 / 0xE8: reports have no in-game GM queue here; they are kept
+ * in the server log so an operator can read them. */
+static void handle_bug_report(GameSession* s, NetMsgReader* r)
+{
+    char text[512];
+    nmr_string(r, text, sizeof(text));
+    if (r->error) {
+        return;
+    }
+    printf("[%s] BUG REPORT from %s at %u,%u,%u: %s\n", s->peer_ip, s->name,
+           (unsigned)s->x, (unsigned)s->y, (unsigned)s->z, text);
+    send_text(s, MESSAGE_EVENT_DEFAULT, "Your report has been sent to the server operator.");
+}
+
+static void handle_rule_violation(GameSession* s, NetMsgReader* r)
+{
+    char name[32];
+    char comment[256];
+    nmr_string(r, name, sizeof(name));
+    uint8_t reason = nmr_u8(r);
+    uint8_t action = nmr_u8(r);
+    nmr_string(r, comment, sizeof(comment));
+    uint32_t statement_id = nmr_u32(r);
+    nmr_u8(r);                              /* IP banishment flag */
+    if (r->error) {
+        return;
+    }
+    printf("[%s] RULE VIOLATION report by %s against %s (reason %u, action %u, "
+           "statement %u): %s\n", s->peer_ip, s->name, name, (unsigned)reason,
+           (unsigned)action, (unsigned)statement_id, comment);
+    send_text(s, MESSAGE_FAILURE, "You do not have the right to report rule violations.");
+}
+
+static void handle_debug_assert(GameSession* s, NetMsgReader* r)
+{
+    char line[256], date[64], description[512], comment[256];
+    nmr_string(r, line, sizeof(line));
+    nmr_string(r, date, sizeof(date));
+    nmr_string(r, description, sizeof(description));
+    nmr_string(r, comment, sizeof(comment));
+    if (r->error) {
+        return;
+    }
+    printf("[%s] CLIENT DEBUG ASSERT from %s (%s): %s | %s | %s\n", s->peer_ip,
+           s->name, date, line, description, comment);
+}
+
 /* ---- dispatch -------------------------------------------------------------- */
 
 static void handle_packet(GameSession* s, const uint8_t* in, int inlen, uint32_t now)
@@ -12689,6 +13118,14 @@ static void handle_packet(GameSession* s, const uint8_t* in, int inlen, uint32_t
         handle_use_item_ex(s, &r, now);
         break;
 
+    case CLIENT_USE_ON_CREATURE:
+        handle_use_on_creature(s, &r, now);
+        break;
+
+    case CLIENT_ROTATE_ITEM:
+        handle_rotate_item(s, &r, now);
+        break;
+
     case CLIENT_CLOSE_CONTAINER:
         handle_close_container(s, &r);
         break;
@@ -12699,6 +13136,10 @@ static void handle_packet(GameSession* s, const uint8_t* in, int inlen, uint32_t
 
     case CLIENT_EDIT_TEXT:
         handle_edit_text(s, &r);
+        break;
+
+    case CLIENT_EDIT_LIST:
+        handle_edit_list(s, &r);
         break;
 
     case CLIENT_LOOK:
@@ -12725,6 +13166,18 @@ static void handle_packet(GameSession* s, const uint8_t* in, int inlen, uint32_t
         handle_channels_request(s);
         break;
 
+    case CLIENT_CREATE_CHANNEL:
+        handle_create_channel(s);
+        break;
+
+    case CLIENT_CHANNEL_INVITE:
+        handle_channel_invite(s, &r, 1);
+        break;
+
+    case CLIENT_CHANNEL_EXCLUDE:
+        handle_channel_invite(s, &r, 0);
+        break;
+
     case CLIENT_FIGHT_MODES:
         handle_fight_modes(s, &r, now);
         break;
@@ -12742,8 +13195,30 @@ static void handle_packet(GameSession* s, const uint8_t* in, int inlen, uint32_t
         clear_target(s, 1);
         break;
 
+    case CLIENT_REFRESH_TILE:
+        handle_refresh_tile(s, &r);
+        break;
+
     case CLIENT_REFRESH_CONTAINER:
         handle_refresh_container(s, &r);
+        break;
+
+    case CLIENT_PROCESS_REPORT:
+    case CLIENT_REMOVE_REPORT:
+    case CLIENT_CANCEL_REPORT:
+        /* GM request-queue commands: no player here holds GM rights. */
+        break;
+
+    case CLIENT_BUG_REPORT:
+        handle_bug_report(s, &r);
+        break;
+
+    case CLIENT_RULE_VIOLATION:
+        handle_rule_violation(s, &r);
+        break;
+
+    case CLIENT_DEBUG_ASSERT:
+        handle_debug_assert(s, &r);
         break;
 
     case CLIENT_REQUEST_OUTFIT:
@@ -12982,6 +13457,7 @@ void game_session_close(GameSession* s)
     if (s->logged_in) {
         broadcast_vip_logout(s);
         leave_party_internal(s);
+        leave_all_channels(s);
         leave_game_world(s, 1);
     }
     if (s->active) {
@@ -13780,12 +14256,120 @@ static void move_monster_towards(GameWorld* world, int slot,
     int selected = -1;
     int current_metric = current_x * current_x + current_y * current_y;
     int selected_metric = keep_away ? current_metric : 0x7FFFFFFF;
-    for (int i = 0; i < 4; ++i) {
-        int nx = monster->x + candidates[i][0];
-        int ny = monster->y + candidates[i][1];
-        if (monster->home_index < world->monster_home_count) {
-            const MonsterHomeDefinition* home =
-                monster_home_catalog_at(monster->home_index);
+    const MonsterHomeDefinition* home =
+        (monster->home_index < world->monster_home_count)
+            ? monster_home_catalog_at(monster->home_index) : 0;
+
+    /* When approaching a target (!keep_away), use a bounded 21x21 BFS around
+     * obstacles (boulders, pillars, tables, cave walls) so monsters naturally
+     * route around 1- or multi-tile obstacles when a walkable path exists. */
+    if (!keep_away) {
+        enum { BFS_R = 10, BFS_DIM = 21, BFS_CAP = 441 };
+        int8_t first_dir[BFS_DIM][BFS_DIM];
+        memset(first_dir, -1, sizeof(first_dir));
+        first_dir[BFS_R][BFS_R] = -2;
+
+        int dir_order[4] = {0, 1, 2, 3};
+        int dir_dist[4];
+        for (int i = 0; i < 4; ++i) {
+            int nx = (int)monster->x + candidates[i][0];
+            int ny = (int)monster->y + candidates[i][1];
+            int dx = nx - target_x;
+            int dy = ny - target_y;
+            dir_dist[i] = dx * dx + dy * dy;
+        }
+        for (int i = 0; i < 3; ++i) {
+            for (int j = i + 1; j < 4; ++j) {
+                if (dir_dist[dir_order[j]] < dir_dist[dir_order[i]]) {
+                    int tmp = dir_order[i];
+                    dir_order[i] = dir_order[j];
+                    dir_order[j] = tmp;
+                }
+            }
+        }
+
+        int pursuit_r = home ? (home->radius > 4 ? (int)home->radius * 3 : 14) : 65535;
+        int8_t qx[BFS_CAP];
+        int8_t qy[BFS_CAP];
+        int qhead = 0, qtail = 0;
+
+        for (int oi = 0; oi < 4; ++oi) {
+            int d = dir_order[oi];
+            int rx = candidates[d][0];
+            int ry = candidates[d][1];
+            int nx = (int)monster->x + rx;
+            int ny = (int)monster->y + ry;
+            if (home) {
+                int hdx = abs(nx - (int)home->x);
+                int hdy = abs(ny - (int)home->y);
+                if (hdx > pursuit_r || hdy > pursuit_r) continue;
+            }
+            if (!tile_walkable_for_creature(world, nx, ny, monster->z) ||
+                tile_has_creature(world, nx, ny, monster->z)) {
+                continue;
+            }
+            int gdx = abs(nx - target_x);
+            int gdy = abs(ny - target_y);
+            int gdist = gdx > gdy ? gdx : gdy;
+            if ((!is_distance_fighter && gdist <= 1) ||
+                (is_distance_fighter && gdist >= 2 && gdist <= 4)) {
+                selected = d;
+                break;
+            }
+            first_dir[BFS_R + ry][BFS_R + rx] = (int8_t)d;
+            qx[qtail] = (int8_t)rx;
+            qy[qtail] = (int8_t)ry;
+            ++qtail;
+        }
+
+        while (qhead < qtail && selected < 0) {
+            int rx = qx[qhead];
+            int ry = qy[qhead];
+            ++qhead;
+            int8_t root_dir = first_dir[BFS_R + ry][BFS_R + rx];
+            for (int oi = 0; oi < 4; ++oi) {
+                int d = dir_order[oi];
+                int nrx = rx + candidates[d][0];
+                int nry = ry + candidates[d][1];
+                if (nrx < -BFS_R || nrx > BFS_R || nry < -BFS_R || nry > BFS_R) {
+                    continue;
+                }
+                if (first_dir[BFS_R + nry][BFS_R + nrx] != -1) {
+                    continue;
+                }
+                int nx = (int)monster->x + nrx;
+                int ny = (int)monster->y + nry;
+                if (home) {
+                    int hdx = abs(nx - (int)home->x);
+                    int hdy = abs(ny - (int)home->y);
+                    if (hdx > pursuit_r || hdy > pursuit_r) continue;
+                }
+                if (!tile_walkable_for_creature(world, nx, ny, monster->z) ||
+                    tile_has_creature(world, nx, ny, monster->z)) {
+                    continue;
+                }
+                int gdx = abs(nx - target_x);
+                int gdy = abs(ny - target_y);
+                int gdist = gdx > gdy ? gdx : gdy;
+                if ((!is_distance_fighter && gdist <= 1) ||
+                    (is_distance_fighter && gdist >= 2 && gdist <= 4)) {
+                    selected = (int)root_dir;
+                    break;
+                }
+                first_dir[BFS_R + nry][BFS_R + nrx] = root_dir;
+                if (qtail < BFS_CAP) {
+                    qx[qtail] = (int8_t)nrx;
+                    qy[qtail] = (int8_t)nry;
+                    ++qtail;
+                }
+            }
+        }
+    }
+
+    if (selected < 0) {
+        for (int i = 0; i < 4; ++i) {
+            int nx = monster->x + candidates[i][0];
+            int ny = monster->y + candidates[i][1];
             if (home) {
                 int home_dx = nx - (int)home->x;
                 int home_dy = ny - (int)home->y;
@@ -13795,23 +14379,23 @@ static void move_monster_towards(GameWorld* world, int slot,
                     continue;
                 }
             }
+            if (!tile_walkable_for_creature(world, nx, ny, monster->z) ||
+                tile_has_creature(world, nx, ny, monster->z)) {
+                continue;
+            }
+            int distance_x = nx > target_x ? nx - target_x : target_x - nx;
+            int distance_y = ny > target_y ? ny - target_y : target_y - ny;
+            int metric = distance_x * distance_x + distance_y * distance_y;
+            if ((!keep_away && metric < selected_metric) ||
+                (keep_away && metric > selected_metric)) {
+                selected = i;
+                selected_metric = metric;
+            }
         }
-        if (!tile_walkable_for_creature(world, nx, ny, monster->z) ||
-            tile_has_creature(world, nx, ny, monster->z)) {
-            continue;
+        if (selected < 0 ||
+            (!keep_away && selected_metric >= current_metric)) {
+            return;
         }
-        int distance_x = nx > target_x ? nx - target_x : target_x - nx;
-        int distance_y = ny > target_y ? ny - target_y : target_y - ny;
-        int metric = distance_x * distance_x + distance_y * distance_y;
-        if ((!keep_away && metric < selected_metric) ||
-            (keep_away && metric > selected_metric)) {
-            selected = i;
-            selected_metric = metric;
-        }
-    }
-    if (selected < 0 ||
-        (!keep_away && selected_metric >= current_metric)) {
-        return;
     }
 
     int old_stack = tile_stack_position(world, monster->x, monster->y,

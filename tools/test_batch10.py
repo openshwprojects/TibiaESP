@@ -36,7 +36,7 @@ Covers 32 additional classic Tibia 7.70 mechanics:
  25. Unprovoked PvP attack (0xA0 secure=0) grants White Skull (3) & Yellow Skull (1) retaliation
  26. Auto-Chase Follow (0xA2 CLIENT_FOLLOW) walks toward target player
 - Channels, Private Messages, NPCs, Blessings & Postal System:
- 27. Game-Chat Channel Open (0x97 -> 0xAC) & Channel Broadcast (0x96 type 0x05)
+ 27. Game-Chat Channel Join (0x98 id 4 -> 0xAC) & Channel Broadcast (0x96 type 0x05)
  28. Private Message between players (0x96 type 0x04)
  29. NPC Cipfried greeting ("hi") & Temple Healing ("heal")
  30. NPC Al Dee Buy & Sell Rapier ("hi", "rapier", "yes", "sell rapier", "yes", "bye")
@@ -601,21 +601,21 @@ def run_batch10(host):
         print(f"  [PASS 26/{total}] Auto-Chase Follow (0xA2): walked from (32097,32219) -> {s1.pos} adjacent to {s2.pos}")
 
         # ------------------------------------------------------------------
-        # 27. Game-Chat Channel Open (0x97 -> 0xAC) & Broadcast (0x96 0x05)
+        # 27. Game-Chat Channel Join (0x98 -> 0xAC) & Broadcast (0x96 0x05)
         # ------------------------------------------------------------------
-        s1.send(struct.pack("<BH", 0x97, 0x0001))
-        s2.send(struct.pack("<BH", 0x97, 0x0001))
+        s1.send(struct.pack("<BH", 0x98, 0x0004))
+        s2.send(struct.pack("<BH", 0x98, 0x0004))
         pump_sessions([s1, s2], 0.35)
-        require(0x0001 in s1.open_channels and 0x0001 in s2.open_channels, f"Expected channel 0x0001 open on both, got {s1.open_channels}, {s2.open_channels}")
+        require(0x0004 in s1.open_channels and 0x0004 in s2.open_channels, f"Expected channel 0x0004 open on both, got {s1.open_channels}, {s2.open_channels}")
         sp_idx = len(s2.speech)
-        s1.send(struct.pack("<BBH", 0x96, 0x05, 0x0001) + pack_string("Hello Game-Chat 7.70!"))
+        s1.send(struct.pack("<BBH", 0x96, 0x05, 0x0004) + pack_string("Hello Game-Chat 7.70!"))
         pump_sessions([s1, s2], 0.35)
         require(
             any(tt == 0x05 and "Hello Game-Chat 7.70!" in txt for _, speaker, tt, txt in s2.speech[sp_idx:]),
             f"Expected Test2 to receive channel message, got {s2.speech[sp_idx:]}",
         )
         passed += 1
-        print(f"  [PASS 27/{total}] Game-Chat Channel (0x0001) Open (0xAC) & Broadcast")
+        print(f"  [PASS 27/{total}] Game-Chat Channel (0x0004) Join (0xAC) & Broadcast")
 
         # ------------------------------------------------------------------
         # 28. Private Message Between Players (0x96 type 0x04)

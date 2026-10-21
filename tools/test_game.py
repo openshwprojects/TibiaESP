@@ -410,9 +410,9 @@ class Client:
                 pos += 14
                 self.events.append("skills")
             elif op == 0xA2:
-                (icons,) = struct.unpack_from("<H", body, pos)
-                pos += 2
-                self.events.append("icons 0x%04X" % icons)
+                icons = body[pos]
+                pos += 1
+                self.events.append("icons 0x%02X" % icons)
             elif op == 0xAA:
                 (statement_id,) = struct.unpack_from("<I", body, pos)
                 pos += 4

@@ -260,8 +260,17 @@ int main(int argc, char** argv)
     } else {
         printf("Original map unavailable; using endless grass fallback\n");
     }
-    accounts_init(loaded_map_root);
-    player_store_init(loaded_map_root);
+    /* Mutable state (accounts, characters, house owners) normally lives next
+     * to the map; TIBIAESP_STATE_ROOT moves it elsewhere, e.g. so a test run
+     * starts from fresh characters without touching the real save files. */
+    const char* state_root = getenv("TIBIAESP_STATE_ROOT");
+    if (!state_root || !state_root[0]) {
+        state_root = loaded_map_root;
+    } else {
+        printf("Mutable state stored below %s\n", state_root);
+    }
+    accounts_init(state_root);
+    player_store_init(state_root);
     if (!world_map_catalog_ready()) {
         fprintf(stderr,
                 "Required original item catalogue is unavailable at "
@@ -290,7 +299,7 @@ int main(int argc, char** argv)
     }
     printf("NPC catalogue indexed %u Rookgaard definitions from %s/npc\n",
            npc_catalog_count(), loaded_map_root);
-    houses_init(loaded_map_root);
+    houses_init_with_state(loaded_map_root, state_root);
     printf("House system indexed %d houses\n", houses_count());
     if (!game_world_init(&g_world, g_sessions, MAX_GAME_SESSIONS)) {
         fprintf(stderr,

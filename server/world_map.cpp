@@ -152,6 +152,7 @@ struct WorldMapData {
     uint8_t type_ranges[WORLD_ITEM_TYPE_COUNT];
     uint8_t type_ammo_types[WORLD_ITEM_TYPE_COUNT];
     uint8_t type_source_liquids[WORLD_ITEM_TYPE_COUNT];
+    uint16_t type_disguise_targets[WORLD_ITEM_TYPE_COUNT];
     long type_offsets[WORLD_ITEM_TYPE_COUNT];
     SectorCache caches[SECTOR_CACHE_COUNT];
     SectorCache empty_sector;
@@ -195,6 +196,7 @@ static WorldMapData* g_map_data = &g_map_data_storage;
 #define g_type_ranges          (g_map_data->type_ranges)
 #define g_type_ammo_types      (g_map_data->type_ammo_types)
 #define g_type_source_liquids  (g_map_data->type_source_liquids)
+#define g_type_disguise_targets (g_map_data->type_disguise_targets)
 #define g_type_offsets         (g_map_data->type_offsets)
 #define g_caches               (g_map_data->caches)
 #define g_pak_entries          (g_map_data->pak_entries)
@@ -294,6 +296,11 @@ static void parse_object_attributes_line(int type_id, const char* line)
                 case 12:
                     if (memcmp(key, "BodyPosition", 12) == 0) {
                         g_type_body_positions[type_id] = u8;
+                    }
+                    break;
+                case 14:
+                    if (memcmp(key, "DisguiseTarget", 14) == 0 && uval <= 0xFFFFUL) {
+                        g_type_disguise_targets[type_id] = (uint16_t)uval;
                     }
                     break;
                 case 15:
@@ -464,6 +471,7 @@ static int load_object_types(void)
     memset(g_type_ranges, 0, sizeof(g_type_ranges));
     memset(g_type_ammo_types, 0, sizeof(g_type_ammo_types));
     memset(g_type_source_liquids, 0, sizeof(g_type_source_liquids));
+    memset(g_type_disguise_targets, 0, sizeof(g_type_disguise_targets));
     for (int i = 0; i < WORLD_ITEM_TYPE_COUNT; ++i) {
         g_type_offsets[i] = -1;
     }
@@ -502,6 +510,15 @@ static int load_object_types(void)
     }
     g_metadata_loaded = 1;
     return 1;
+}
+
+uint16_t world_map_item_disguise_target(uint16_t item_id)
+{
+    if (!g_metadata_loaded || item_id >= WORLD_ITEM_TYPE_COUNT) {
+        return item_id;
+    }
+    uint16_t target = g_type_disguise_targets[item_id];
+    return target ? target : item_id;
 }
 
 static int compare_portal(const void* a, const void* b)

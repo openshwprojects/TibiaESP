@@ -184,6 +184,9 @@ class ProtocolClient(object):
         self.icons = 0
         self.icon_events = []
         self.text_windows = []
+        self.edit_lists = []
+        self.own_channels = []
+        self.closed_channels = []
 
     def connect(self):
         self.sock = socket.create_connection((self.host, GAME_PORT), timeout=8)
@@ -569,6 +572,11 @@ class ProtocolClient(object):
                 text, pos = read_string(body, pos)
                 author, pos = read_string(body, pos)
                 self.text_windows.append((window_id, item_id, max_len, text, author))
+            elif opcode == 0x97:
+                list_type, window_id = struct.unpack_from("<BI", body, pos)
+                pos += 5
+                text, pos = read_string(body, pos)
+                self.edit_lists.append((list_type, window_id, text))
             elif opcode == 0xA0:
                 values = struct.unpack_from("<HHHIHBHHBBB", body, pos)
                 pos += 20
@@ -595,8 +603,8 @@ class ProtocolClient(object):
                 )
                 self.skill_events.append(self.skills)
             elif opcode == 0xA2:
-                (icons,) = struct.unpack_from("<H", body, pos)
-                pos += 2
+                icons = body[pos]
+                pos += 1
                 self.icons = icons
                 self.icon_events.append(icons)
             elif opcode == 0xA3:
@@ -633,6 +641,17 @@ class ProtocolClient(object):
             elif opcode == 0xAD:
                 target_name, pos = read_string(body, pos)
                 self.private_logs.append(target_name)
+            elif opcode == 0xB2:
+                (cid,) = struct.unpack_from("<H", body, pos)
+                pos += 2
+                cname, pos = read_string(body, pos)
+                self.open_channels[cid] = cname
+                self.own_channels.append((cid, cname))
+            elif opcode == 0xB3:
+                (cid,) = struct.unpack_from("<H", body, pos)
+                pos += 2
+                self.open_channels.pop(cid, None)
+                self.closed_channels.append(cid)
             elif opcode == 0xB4:
                 message_type = body[pos]
                 pos += 1

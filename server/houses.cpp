@@ -376,6 +376,11 @@ struct HouseStaticRecord {
 
 void houses_init(const char* data_dir)
 {
+    houses_init_with_state(data_dir, data_dir);
+}
+
+void houses_init_with_state(const char* data_dir, const char* state_dir)
+{
 #if defined(ESP_PLATFORM)
     if (!g_houses) {
         g_houses = (House*)heap_caps_calloc(
@@ -511,8 +516,8 @@ void houses_init(const char* data_dir)
     load_realots_houses(data_dir);
     build_house_spatial_index();
 #endif
-    if (data_dir && data_dir[0]) {
-        snprintf(g_owners_file, sizeof(g_owners_file), "%s/owners.dat", data_dir);
+    if (state_dir && state_dir[0]) {
+        snprintf(g_owners_file, sizeof(g_owners_file), "%s/owners.dat", state_dir);
     } else {
         snprintf(g_owners_file, sizeof(g_owners_file), "data/owners.dat");
     }

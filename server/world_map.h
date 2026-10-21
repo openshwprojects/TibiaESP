@@ -119,6 +119,7 @@ int world_map_item_is_rotatable(uint16_t item_id);
 int world_map_item_is_writable(uint16_t item_id);
 uint16_t world_map_expire_target(uint16_t item_id);
 uint32_t world_map_total_expire_time(uint16_t item_id);
+uint16_t world_map_item_disguise_target(uint16_t item_id);
 
 /* Decode the exact per-instance String="..." attribute from one original-map
  * item. item_index is its index in WorldMapTile::items, not a composed client

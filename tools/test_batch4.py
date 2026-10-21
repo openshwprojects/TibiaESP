@@ -13,10 +13,10 @@
     - Trade cancel (0x80) cancels active trade.
     - Walking / distance auto-cancels active trade.
 14. Chat Channels & Private Messages:
-    - Channels request (0x9A) returns channels list (0xAB: Game-Chat, Help, Trade, RealOTS).
-    - Channel open (0x97) & close (0x98).
+    - Channels request (0x97) returns channels list (0xAB: Game-Chat, Trade, RL-Chat, Help).
+    - Channel join (0x98) & leave (0x99) with CipSoft channel ids (Game-Chat = 4).
     - Channel speak broadcasts message only to joined players.
-    - Private log open (0x99) & private message to online player.
+    - Private log open (0x9A) & private message to online player.
     - Private message to offline player returns failure notification.
 """
 import os
@@ -277,52 +277,54 @@ def test_channels_and_private(client1, client2, clients):
     print("\n--- 14. Testing Chat Channels & Private Messages ---")
     drain(clients, max_time=0.2)
 
-    # 1. Request Channels List (0x9A)
-    print("  Requesting channel list (0x9A)...")
+    # 1. Request Channels List (0x97)
+    print("  Requesting channel list (0x97)...")
     client1.channels_list = []
-    client1.send(b"\x9A")
+    client1.send(b"\x97")
     pump_until(clients, lambda: len(client1.channels_list) >= 4, "channels list received")
     channel_names = [name for _, name in client1.channels_list]
     print(f"  Received channels: {client1.channels_list}")
     require("Game-Chat" in channel_names, "Missing Game-Chat channel")
     require("Help" in channel_names, "Missing Help channel")
     require("Trade" in channel_names, "Missing Trade channel")
-    require("RealOTS" in channel_names, "Missing RealOTS channel")
+    require("RL-Chat" in channel_names, "Missing RL-Chat channel")
+    require(client1.channels_list[0] == (0xFFFF, "Private Chat Channel"),
+            "Private Chat Channel entry must come first")
 
-    # 2. Open Game-Chat channel (0x97)
-    print("  Opening Game-Chat channel (id=1) on Client 1 and Client 2...")
-    client1.send(b"\x97" + struct.pack("<H", 1))
-    client2.send(b"\x97" + struct.pack("<H", 1))
-    pump_until(clients, lambda: 1 in client1.open_channels and 1 in client2.open_channels, "channel 1 open")
+    # 2. Join Game-Chat channel (0x98)
+    print("  Joining Game-Chat channel (id=4) on Client 1 and Client 2...")
+    client1.send(b"\x98" + struct.pack("<H", 4))
+    client2.send(b"\x98" + struct.pack("<H", 4))
+    pump_until(clients, lambda: 4 in client1.open_channels and 4 in client2.open_channels, "channel 4 open")
     print("  Both clients joined Game-Chat.")
 
     # 3. Send message in Game-Chat (talktype 0x05)
     print("  Sending message to Game-Chat from Client 1...")
     chat_text = "Greetings RealOTS world from Client 1!"
     client2.speech.clear()
-    client1.send(b"\x96\x05" + struct.pack("<H", 1) + pack_string(chat_text))
+    client1.send(b"\x96\x05" + struct.pack("<H", 4) + pack_string(chat_text))
     pump_until(clients, lambda: any(chat_text in sp[3] and sp[1] == client1.name for sp in client2.speech),
                "client 2 receives channel chat")
     print(f"  Client 2 successfully received channel message: '{chat_text}'")
 
-    # 4. Client 2 closes channel (0x98) and verify no longer receives channel messages
-    print("  Client 2 leaving Game-Chat (0x98)...")
-    client2.send(b"\x98" + struct.pack("<H", 1))
-    client2.open_channels.pop(1, None)
+    # 4. Client 2 leaves channel (0x99) and verify no longer receives channel messages
+    print("  Client 2 leaving Game-Chat (0x99)...")
+    client2.send(b"\x99" + struct.pack("<H", 4))
+    client2.open_channels.pop(4, None)
     time.sleep(0.1)
 
     chat_text_2 = "Is anyone there?"
     client2.speech.clear()
-    client1.send(b"\x96\x05" + struct.pack("<H", 1) + pack_string(chat_text_2))
+    client1.send(b"\x96\x05" + struct.pack("<H", 4) + pack_string(chat_text_2))
     pump_for(clients, 0.4)
     require(not any(chat_text_2 in sp[3] for sp in client2.speech),
             "Client 2 received channel message after closing channel!")
     print("  Client 2 correctly stopped receiving channel broadcasts.")
 
-    # 5. Open Private Log (0x99)
-    print("  Opening private message tab for Client 2 (0x99)...")
+    # 5. Open Private Log (0x9A)
+    print("  Opening private message tab for Client 2 (0x9A)...")
     client1.private_logs.clear()
-    client1.send(b"\x99" + pack_string(client2.name))
+    client1.send(b"\x9A" + pack_string(client2.name))
     pump_until(clients, lambda: client2.name in client1.private_logs, "private log open reply")
     print(f"  Private log opened for {client2.name}.")
 
