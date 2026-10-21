@@ -1,0 +1,1339 @@
+#!/usr/bin/env python3
+"""Espgard world, second edition: an organic island in the Rookgaard manner.
+
+The first Espgard was a 512x512 square of rectangular biomes, straight
+roads and identical octagonal cave rooms. This generator builds the world
+the way CipSoft's maps are shaped instead:
+
+  * a noise-shaped island with an irregular coast, offshore islets, ridges
+    and scattered rock outcrops, lakes and rivers that wind to the sea,
+    snowy north, desert south, boggy east and forests in between;
+  * winding dirt roads found with A* across the terrain, bridges where they
+    cross water;
+  * a compact town of varied houses grown along curving streets around a
+    temple plaza, with gardens, fences, wells and lamps;
+  * underground, networks of narrow winding tunnels joining irregular
+    chambers, with loops, dead ends and levels linked by holes, ladders and
+    rope spots - plus brick sewers below the town;
+  * every terrain edge, cave wall and piece of scenery rendered from the
+    rules learned from the original map (terrain_learn.py), so borders and
+    flora look like 7.7.
+
+It writes data/espgard/map/*.sec, dat/monster.db and data/espgard/layout.json
+(NPC homes, houses, travel destinations, bosses, quest chests) which
+gen_npcs.py, gen_dat.py and test_espgard.py read.
+"""
+import heapq
+import json
+import math
+import random
+from collections import defaultdict
+from pathlib import Path
+
+import gen_world as gw
+from tibia_map import load_objects
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+LAYOUT_PATH = ROOT / "data" / "espgard" / "layout.json"
+
+X_MIN, X_MAX, Y_MIN, Y_MAX = gw.X_MIN, gw.X_MAX, gw.Y_MIN, gw.Y_MAX
+
+# island frame
+CX, CY = 32010, 32186            # island centre
+RX, RY = 178, 196                # island radii
+TOWN = (32097, 32210)            # Espgard plaza
+TEMPLE_SPAWN = (32097, 32219)    # NewbieStart / temple courtyard
+
+DIRS8 = ((0, -1), (1, 0), (0, 1), (-1, 0), (-1, -1), (1, -1), (1, 1), (-1, 1))
+DIRS4 = ((0, -1), (1, 0), (0, 1), (-1, 0))
+
+WATER = "water"
+GRASS = "grass"
+SAND = "sand"
+SNOW = "snow"
+ICE = "ice"
+SWAMP = "swamp"
+MOUNTAIN = "mountain"
+DIRT = "dirt"
+COBBLE = "cobbled pavement"
+LAVA = "lava"
+ROCK = "rock"
+CAVE = "dirt floor"
+MUD = "muddy floor"
+SOIL = "ploughed soil"
+
+WALKABLE_SURFACE = {GRASS, SAND, SNOW, DIRT, COBBLE, SOIL, "gravel", "rock soil"}
+
+
+# ---------------------------------------------------------------- noise
+
+class Noise:
+    """Seeded 2-D value noise with fractal sums."""
+
+    def __init__(self, seed):
+        self.seed = seed & 0x7FFFFFFF
+
+    def _lattice(self, ix, iy):
+        h = (ix * 374761393 + iy * 668265263 + self.seed * 1442695041) & 0xFFFFFFFF
+        h = ((h ^ (h >> 13)) * 1274126177) & 0xFFFFFFFF
+        return ((h ^ (h >> 16)) & 0xFFFF) / 65535.0
+
+    def value(self, x, y):
+        ix, iy = math.floor(x), math.floor(y)
+        fx, fy = x - ix, y - iy
+        sx, sy = fx * fx * (3 - 2 * fx), fy * fy * (3 - 2 * fy)
+        a = self._lattice(ix, iy)
+        b = self._lattice(ix + 1, iy)
+        c = self._lattice(ix, iy + 1)
+        d = self._lattice(ix + 1, iy + 1)
+        top = a + (b - a) * sx
+        bottom = c + (d - c) * sx
+        return top + (bottom - top) * sy
+
+    def fbm(self, x, y, octaves=4):
+        total, amp, norm, freq = 0.0, 1.0, 0.0, 1.0
+        for _ in range(octaves):
+            total += self.value(x * freq, y * freq) * amp
+            norm += amp
+            amp *= 0.5
+            freq *= 2.03
+        return total / norm
+
+
+# ---------------------------------------------------------------- learned rules
+
+class TerrainRules:
+    """Renders terrain classes with the rules learned from the CipSoft map."""
+
+    def __init__(self, rng):
+        data = json.loads((HERE / "terrain_rules.json").read_text(encoding="utf-8"))
+        self.rng = rng
+        self.full = data["full_rules"]
+        self.single = data["single_rules"]
+        self.class_of = {int(k): v for k, v in data["class_of"].items()}
+        self.variants = {}
+        for cls, pairs in data["variants"].items():
+            total = float(sum(n for _, n in pairs))
+            # only grounds that really are common inside the terrain count as
+            # plain variants; rare ones (a lone cave-wall ground inside rock)
+            # must not wash out the learned edge grounds
+            pairs = [(g, n) for g, n in pairs if n / total >= 0.004]
+            ids = [g for g, _ in pairs]
+            weights = [n for _, n in pairs]
+            self.variants[cls] = (ids, weights, set(ids))
+        self.caps = data.get("cap_rules", {})
+        self.decor = data["decor"]
+
+    def variant(self, cls, x, y):
+        entry = self.variants.get(cls)
+        if not entry:
+            return None
+        ids, weights, _ = entry
+        # deterministic per tile, so re-rendering a region is stable
+        r = random.Random((x * 73856093) ^ (y * 19349663) ^ hash(cls))
+        return r.choices(ids, weights)[0]
+
+    def cap(self, cls, neigh):
+        """What CipSoft puts on the floor above such a tile (mountain tops)."""
+        key = cls + "|" + ",".join(neigh)
+        if key in self.caps:
+            return self.caps[key]
+        if cls == "mountain" and all(n == cls for n in neigh):
+            return [1127]
+        return None
+
+    def render(self, cls, neigh, x, y):
+        """-> (ground id, [structural overlay ids]) for one tile."""
+        if all(n == cls for n in neigh):
+            return self.variant(cls, x, y), []
+        rule = self.full.get(cls + "|" + ",".join(neigh))
+        if rule:
+            ground, items = rule[0], list(rule[1])
+        else:
+            ground, items = None, []
+            for other in sorted(set(n for n in neigh if n != cls)):
+                mask = sum(1 << k for k, n in enumerate(neigh) if n == other)
+                r = self.single.get("%s|%s|%d" % (cls, other, mask))
+                if r:
+                    if ground is None:
+                        ground = r[0]
+                    for i in r[1]:
+                        if i not in items:
+                            items.append(i)
+        plain = self.variants.get(cls)
+        if ground is None or (plain and ground in plain[2]) or self.class_of.get(ground) != cls:
+            ground = self.variant(cls, x, y) or ground
+        return ground, items
+
+
+# ---------------------------------------------------------------- helpers
+
+def dist(a, b):
+    return math.hypot(a[0] - b[0], a[1] - b[1])
+
+
+class Grid:
+    """Terrain classes of one floor."""
+
+    def __init__(self, default=None):
+        self.cells = {}
+        self.default = default
+
+    def get(self, x, y):
+        return self.cells.get((x, y), self.default)
+
+    def set(self, x, y, cls):
+        if X_MIN <= x <= X_MAX and Y_MIN <= y <= Y_MAX:
+            self.cells[(x, y)] = cls
+
+    def neigh(self, x, y):
+        return tuple(self.get(x + dx, y + dy) or "void" for dx, dy in DIRS8)
+
+
+def astar(start, goal, cost_fn, limit=60000):
+    """4-connected A*; cost_fn(x, y) -> step cost or None when blocked."""
+    open_heap = [(0, start)]
+    came = {start: None}
+    g = {start: 0}
+    expanded = 0
+    while open_heap:
+        _, cur = heapq.heappop(open_heap)
+        if cur == goal:
+            path = []
+            while cur:
+                path.append(cur)
+                cur = came[cur]
+            return path[::-1]
+        expanded += 1
+        if expanded > limit:
+            return None
+        for dx, dy in DIRS4:
+            nxt = (cur[0] + dx, cur[1] + dy)
+            c = cost_fn(*nxt)
+            if c is None:
+                continue
+            ng = g[cur] + c
+            if ng < g.get(nxt, 1e18):
+                g[nxt] = ng
+                came[nxt] = cur
+                h = abs(nxt[0] - goal[0]) + abs(nxt[1] - goal[1])
+                heapq.heappush(open_heap, (ng + h, nxt))
+    return None
+
+
+# ---------------------------------------------------------------- the world
+
+class World:
+    def __init__(self, seed=7702027):
+        self.rng = random.Random(seed)
+        self.noise = Noise(seed)
+        self.rules = TerrainRules(self.rng)
+        self.objects = load_objects(ROOT / "data" / "espgard" / "dat" / "objects.srv")
+        self.wb = gw.WorldBuilder()
+        self.surface = Grid()
+        self.caves = {z: Grid() for z in range(8, 13)}
+        self.biome = {}
+        self.forest = {}
+        self.reserved = set()            # surface tiles owned by structures
+        self.roads = set()
+        self.layout = {"npcs": {}, "houses": [], "places": {}, "bosses": [],
+                       "quest_chests": [], "transitions": [], "spawn_areas": []}
+        self.races = self._load_races()
+        self.big_items = self._load_sprite_sizes()
+
+    # -- data lookups
+
+    def _load_races(self):
+        races = {}
+        for path in (ROOT / "data" / "espgard" / "mon").glob("*.mon"):
+            race, name = None, None
+            for line in path.read_text(encoding="latin-1").splitlines()[:6]:
+                if line.startswith("RaceNumber"):
+                    race = int(line.split("=")[1])
+                elif line.startswith("Name"):
+                    name = line.split('"')[1]
+            if race and name:
+                races[name.lower()] = race
+        return races
+
+    def _load_sprite_sizes(self):
+        """Items whose sprite spans more than one tile (big trees, boulders)."""
+        import struct
+        dat = (ROOT / "Tibia 7.7" / "Tibia.dat").read_bytes()
+        _, max_item = struct.unpack_from("<IH", dat, 0)
+        payload = {0: 2, 8: 2, 9: 2, 21: 4, 24: 4, 25: 2, 28: 2, 29: 2}
+        pos = 12
+        big = set()
+        for idx in range(max_item - 100 + 1):
+            while True:
+                flag = dat[pos]
+                pos += 1
+                if flag == 0xFF:
+                    break
+                pos += payload.get(flag, 0)
+            w, h = dat[pos], dat[pos + 1]
+            pos += 2
+            if w > 1 or h > 1:
+                pos += 1
+                big.add(100 + idx)
+            layers, px, py, pz, anim = struct.unpack_from("<BBBBB", dat, pos)
+            pos += 5 + w * h * layers * px * py * pz * anim * 2
+        return big
+
+    def race(self, name):
+        name = name.lower()
+        if name not in self.races:
+            raise KeyError("no monster named %r in data/espgard/mon" % name)
+        return self.races[name]
+
+    # ------------------------------------------------------------ surface
+
+    def elevation(self, x, y):
+        nx, ny = (x - CX) / RX, (y - CY) / RY
+        d = math.sqrt(nx * nx + ny * ny)
+        e = self.noise.fbm(x / 70.0, y / 70.0, 5) * 0.55 + 0.45 - d * d * 0.95
+        e += (self.noise.fbm(x / 13.0 + 31, y / 13.0 + 17, 3) - 0.5) * 0.12
+        # keep the town and its harbour on dry land
+        dt = dist((x, y), TOWN)
+        if dt < 75:
+            e += ((75 - dt) / 75.0) ** 1.5 * 0.30
+        return e
+
+    def build_terrain(self):
+        n = self.noise
+        sea = 0.27
+        for y in range(Y_MIN, Y_MAX + 1):
+            for x in range(X_MIN, X_MAX + 1):
+                e = self.elevation(x, y)
+                if e < sea:
+                    self.surface.set(x, y, WATER)
+                    continue
+                t = (y - (CY - RY)) / (2.0 * RY) + (n.fbm(x / 90.0 + 50, y / 90.0 + 50, 3) - 0.5) * 0.35
+                m = n.fbm(x / 80.0 + 100, y / 80.0 + 100, 4) + (x - CX) / RX * 0.22
+                if t < 0.20:
+                    biome = SNOW
+                elif t > 0.80 and m < 0.62:
+                    biome = SAND
+                elif m > 0.66 and t > 0.30:
+                    biome = SWAMP
+                else:
+                    biome = GRASS
+                self.biome[(x, y)] = biome
+                cls = biome if biome != SWAMP else GRASS
+                if e < sea + 0.025 and biome != SNOW:
+                    cls = SAND                                   # beaches
+                if biome == SWAMP and n.fbm(x / 9.0 + 700, y / 9.0 + 700, 3) > 0.58 and e > sea + 0.03:
+                    cls = SWAMP                                  # bog pools
+                ridge = 1.0 - abs(2.0 * n.fbm(x / 46.0 + 200, y / 46.0 + 200, 4) - 1.0)
+                rocky = n.fbm(x / 17.0 + 300, y / 17.0 + 300, 3)
+                far_from_town = dist((x, y), TOWN) > 42
+                if far_from_town and cls not in (SWAMP,) and e > sea + 0.05 and \
+                        (ridge > 0.935 or (rocky > 0.80 and biome != SAND)):
+                    cls = MOUNTAIN
+                lake = n.fbm(x / 33.0 + 400, y / 33.0 + 400, 3)
+                if far_from_town and lake > 0.79 and e > sea + 0.06 and cls != MOUNTAIN:
+                    cls = ICE if biome == SNOW else WATER
+                self.surface.set(x, y, cls)
+                self.forest[(x, y)] = n.fbm(x / 24.0 + 500, y / 24.0 + 500, 4)
+
+    def carve_river(self, start, rng):
+        """Walk downhill from start to the sea, meandering."""
+        x, y = start
+        seen = set()
+        for _ in range(900):
+            if self.surface.get(x, y) == WATER and (x, y) not in seen and \
+                    self.elevation(x, y) < 0.27:
+                break
+            seen.add((x, y))
+            width = 2 if self.noise.value(x / 9.0, y / 9.0) > 0.55 else 1
+            for wx in range(width):
+                for wy in range(width):
+                    tx, ty = x + wx, y + wy
+                    if dist((tx, ty), TOWN) > 30 and (tx, ty) not in self.reserved:
+                        self.surface.set(tx, ty, ICE if self.biome.get((tx, ty)) == SNOW else WATER)
+            best, best_e = None, None
+            for dx, dy in DIRS4:
+                nx, ny = x + dx, y + dy
+                if (nx, ny) in seen:
+                    continue
+                e = self.elevation(nx, ny) + rng.uniform(-0.012, 0.012)
+                if best_e is None or e < best_e:
+                    best, best_e = (nx, ny), e
+            if best is None:
+                break
+            x, y = best
+
+    # ------------------------------------------------------------ roads
+
+    def road_cost(self, x, y):
+        if not (X_MIN + 2 <= x <= X_MAX - 2 and Y_MIN + 2 <= y <= Y_MAX - 2):
+            return None
+        if (x, y) in self.reserved:
+            return None
+        c = self.surface.get(x, y)
+        if (x, y) in self.roads:
+            return 0.6
+        if c in (GRASS, SOIL):
+            base = 1.0
+        elif c == SAND:
+            base = 1.4
+        elif c == SNOW:
+            base = 1.5
+        elif c in (DIRT, COBBLE):
+            base = 0.7
+        elif c in (WATER, ICE, SWAMP):
+            base = 18.0                                          # bridges are rare
+        else:
+            return None
+        wander = self.noise.value(x / 11.0 + 900, y / 11.0 + 900) * 2.4 + \
+            self.noise.value(x / 4.0, y / 4.0) * 0.6
+        return base + wander
+
+    def lay_road(self, a, b, cls=DIRT, width=1):
+        path = astar(a, b, self.road_cost)
+        if not path:
+            print("    road %s -> %s: no route" % (a, b))
+            return []
+        priority = {DIRT: 1, COBBLE: 2}
+        for i, (x, y) in enumerate(path):
+            tiles = [(x, y)]
+            if width > 1:
+                px, py = path[i - 1] if i else path[min(1, len(path) - 1)]
+                horizontal = abs(px - x) > 0 or (i + 1 < len(path) and path[i + 1][1] == y)
+                tiles.append((x, y + 1) if horizontal else (x + 1, y))
+            for tx, ty in tiles:
+                c = self.surface.get(tx, ty)
+                if c in (WATER, ICE, SWAMP):
+                    self.bridges.add((tx, ty))
+                elif c != MOUNTAIN and (tx, ty) not in self.reserved and \
+                        priority.get(c, 0) < priority[cls]:
+                    self.surface.set(tx, ty, cls)
+                self.roads.add((tx, ty))
+        return path
+
+    def smooth_streets(self):
+        """Round off cobble streets: fill notches, drop lone stubs."""
+        for _ in range(2):
+            changes = []
+            for (x, y) in list(self.roads):
+                for dx in (-1, 0, 1):
+                    for dy in (-1, 0, 1):
+                        p = (x + dx, y + dy)
+                        if self.surface.get(*p) != GRASS or p in self.reserved:
+                            continue
+                        n = sum(1 for ddx, ddy in DIRS4 if self.surface.get(p[0] + ddx, p[1] + ddy) == COBBLE)
+                        if n >= 3:
+                            changes.append(p)
+            for p in changes:
+                self.surface.set(p[0], p[1], COBBLE)
+                self.roads.add(p)
+
+    # ------------------------------------------------------------ town
+
+    def plan_town(self):
+        rng = self.rng
+        tx, ty = TOWN
+        # clear the town ground
+        for y in range(ty - 50, ty + 51):
+            for x in range(tx - 52, tx + 53):
+                if dist((x, y), TOWN) < 47 and self.surface.get(x, y) in (MOUNTAIN, ICE, SWAMP, SNOW):
+                    self.surface.set(x, y, GRASS)
+        # plaza: an irregular cobbled square in front of the temple
+        for y in range(ty - 9, ty + 12):
+            for x in range(tx - 12, tx + 13):
+                r = 9.5 + (self.noise.value(x / 3.0, y / 3.0) - 0.5) * 3
+                if dist((x, y), (tx, ty + 2)) < r:
+                    self.surface.set(x, y, COBBLE)
+                    self.roads.add((x, y))
+        # main streets winding out of the plaza to the town edge
+        self.gates = {}
+        street_ends = {
+            "north": (tx + 4, ty - 44),
+            "east": (tx + 46, ty + 3),
+            "south": (tx - 3, ty + 44),
+            "west": (tx - 47, ty - 2),
+            "northwest": (tx - 33, ty - 32),
+            "southeast": (tx + 31, ty + 33),
+        }
+        self.streets = []
+        for name, end in street_ends.items():
+            end = self.land_point(end, want=(GRASS,), max_r=12)
+            start = (tx + (8 if end[0] > tx + 5 else -8 if end[0] < tx - 5 else 0),
+                     ty + 2 + (8 if end[1] > ty + 5 else -8 if end[1] < ty - 5 else 0))
+            if name == "north":
+                start = (tx + 12, ty - 4)          # around the temple, not through it
+            path = self.lay_road(start, end, cls=COBBLE, width=2)
+            self.streets.append((name, path))
+        self.smooth_streets()
+        for name, path in self.streets:
+            if name in ("north", "east", "south", "west"):
+                self.gates[name] = path[-1] if path else end
+
+    def try_building(self, x1, y1, w, h, door_side, margin=1):
+        x2, y2 = x1 + w - 1, y1 + h - 1
+        for y in range(y1 - margin, y2 + margin + 1):
+            for x in range(x1 - margin, x2 + margin + 1):
+                if (x, y) in self.reserved or (x, y) in self.roads:
+                    return None
+                if self.surface.get(x, y) not in (GRASS, DIRT, SOIL, SAND):
+                    return None
+        if dist(((x1 + x2) / 2.0, (y1 + y2) / 2.0), TOWN) > 41:
+            return None
+        return (x1, y1, x2, y2, door_side)
+
+    def place_town_buildings(self):
+        rng = self.rng
+        lots = []
+        # the temple anchors the plaza's north side
+        tx, ty = TOWN
+        temple = (tx - 8, ty - 22, tx + 8, ty - 9, "S")
+        lots.append(("temple", temple))
+        for y in range(temple[1] - 1, temple[3] + 2):
+            for x in range(temple[0] - 1, temple[2] + 2):
+                self.reserved.add((x, y))
+        # buildings grow along both sides of every street
+        for name, path in self.streets:
+            i = 3
+            while i < len(path) - 3:
+                x, y = path[i]
+                px, py = path[max(0, i - 2)]
+                nx_, ny_ = path[min(len(path) - 1, i + 2)]
+                horizontal = abs(nx_ - px) >= abs(ny_ - py)
+                placed = False
+                for side in (1, -1) if rng.random() < 0.5 else (-1, 1):
+                    w, h = rng.randint(6, 9), rng.randint(5, 7)
+                    if horizontal:
+                        bx = x - w // 2
+                        by = y + 3 if side > 0 else y - 2 - h
+                        door = "N" if side > 0 else "S"
+                    else:
+                        by = y - h // 2
+                        bx = x + 3 if side > 0 else x - 2 - w
+                        door = "W" if side > 0 else "E"
+                    lot = self.try_building(bx, by, w, h, door)
+                    if lot:
+                        lots.append(("house", lot))
+                        for yy in range(lot[1] - 1, lot[3] + 2):
+                            for xx in range(lot[0] - 1, lot[2] + 2):
+                                self.reserved.add((xx, yy))
+                        placed = True
+                i += rng.randint(4, 7) if placed else 2
+        # fill the gaps: lots facing any street or the plaza
+        road_list = sorted(self.roads)
+        for _ in range(4000):
+            if len(lots) >= 34:
+                break
+            x, y = rng.choice(road_list)
+            if dist((x, y), TOWN) > 40:
+                continue
+            w, h = rng.randint(5, 8), rng.randint(5, 7)
+            side = rng.choice("NSWE")
+            if side == "N":
+                bx, by = x - w // 2, y + 2
+            elif side == "S":
+                bx, by = x - w // 2, y - 1 - h
+            elif side == "W":
+                bx, by = x + 2, y - h // 2
+            else:
+                bx, by = x - 1 - w, y - h // 2
+            lot = self.try_building(bx, by, w, h, side)
+            if lot:
+                lots.append(("house", lot))
+                for yy in range(lot[1] - 1, lot[3] + 2):
+                    for xx in range(lot[0] - 1, lot[2] + 2):
+                        self.reserved.add((xx, yy))
+        print("    town: %d buildings" % len(lots))
+        return lots
+
+    def build_town(self):
+        wb, rng = self.wb, self.rng
+        lots = self.place_town_buildings()
+        tx, ty = TOWN
+        # roles for the NPCs, nearest-to-plaza buildings first
+        roles = ["bank", "post", "smith", "armor", "fletcher", "magic", "alchemy",
+                 "tools", "tavern", "tanner", "jeweler", "furniture",
+                 "knight_guild", "paladin_guild", "sorcerer_guild", "druid_guild",
+                 "archive", "bakery"]
+        houses = [lot for kind, lot in lots if kind == "house"]
+        houses.sort(key=lambda l: dist(((l[0] + l[2]) / 2, (l[1] + l[3]) / 2), (tx, ty)))
+        styles = [(gw.W_BRICK, gw.G_WOOD, "tiled"), (gw.W_STONE, gw.G_STONE_FLOOR, "flat"),
+                  (gw.W_FRAME, gw.G_WOOD, "tiled"), (gw.W_BRICK, gw.G_STONE_FLOOR, "flat")]
+        assigned = {}
+        house_id = 1001
+        for i, lot in enumerate(houses):
+            role = roles[i] if i < len(roles) else "home"
+            wall, floor, roof = styles[rng.randrange(len(styles))]
+            if role in ("knight_guild", "paladin_guild", "sorcerer_guild", "druid_guild", "archive"):
+                wall, floor, roof = gw.W_STONE, gw.G_STONE_FLOOR, "flat"
+            self.build_house(lot, wall, floor, roof, role)
+            assigned[role] = lot
+            if role == "home":
+                x1, y1, x2, y2, side = lot
+                door = self.door_pos(lot)
+                exit_pos = self.outside_of(lot, door)
+                self.layout["houses"].append({
+                    "id": house_id, "name": "%s Cottage %d" % (self.street_name(lot), house_id - 1000),
+                    "door": [door[0], door[1], 7], "exit": [exit_pos[0], exit_pos[1], 7],
+                    "rect": [x1, y1, x2, y2, 7], "rent": 300 + (x2 - x1) * (y2 - y1) * 12,
+                })
+                house_id += 1
+        self.build_temple([l for k, l in lots if k == "temple"][0])
+        self.place_npcs(assigned)
+        self.decorate_town()
+
+    def street_name(self, lot):
+        cx = (lot[0] + lot[2]) / 2.0 - TOWN[0]
+        cy = (lot[1] + lot[3]) / 2.0 - TOWN[1]
+        if abs(cx) > abs(cy):
+            return "Harbour Lane" if cx > 0 else "Miller's Way"
+        return "Kingsgate" if cy < 0 else "Southmarch"
+
+    def door_pos(self, lot):
+        x1, y1, x2, y2, side = lot
+        mx, my = (x1 + x2) // 2, (y1 + y2) // 2
+        return {"N": (mx, y1), "S": (mx, y2), "W": (x1, my), "E": (x2, my)}[side]
+
+    def outside_of(self, lot, door):
+        side = lot[4]
+        dx, dy = {"N": (0, -1), "S": (0, 1), "W": (-1, 0), "E": (1, 0)}[side]
+        return (door[0] + dx, door[1] + dy)
+
+    def path_to_street(self, start):
+        """Short dirt path from a door to the nearest road tile."""
+        best = None
+        for (rx, ry) in self.roads:
+            d = abs(rx - start[0]) + abs(ry - start[1])
+            if d < 14 and (best is None or d < best[0]):
+                best = (d, (rx, ry))
+        if not best:
+            return
+        x, y = start
+        gx, gy = best[1]
+        steps = 0
+        while (x, y) != (gx, gy) and steps < 30:
+            if (x, y) not in self.reserved and self.surface.get(x, y) in (GRASS, SAND, SNOW):
+                self.surface.set(x, y, DIRT)
+            if x != gx and (abs(gx - x) >= abs(gy - y) or y == gy):
+                x += 1 if gx > x else -1
+            else:
+                y += 1 if gy > y else -1
+            steps += 1
+
+    def build_house(self, lot, wall, floor, roof, role):
+        wb = self.wb
+        x1, y1, x2, y2, side = lot
+        door = self.door_pos(lot)
+        door_item = 1633 if side in ("N", "S") else 1630
+        wb.build_room(x1, y1, x2, y2, 7, wall_base=wall, floor_id=floor,
+                      doors=[(door[0], door[1], door_item)], windows=True, roof=roof)
+        out = self.outside_of(lot, door)
+        self.path_to_street(out)
+        self.furnish(lot, role)
+        # a fenced garden behind some homes
+        if role == "home" and self.rng.random() < 0.45:
+            gy1, gy2 = (y2 + 2, y2 + 5) if side == "N" else (y1 - 5, y1 - 2)
+            if all(self.surface.get(x, y) == GRASS and (x, y) not in self.reserved
+                   for x in range(x1, x2 + 1) for y in range(gy1, gy2 + 1)):
+                gate = (x1 + 1, gy2 if side == "N" else gy1)
+                wb.build_fence_rect(x1, gy1, x2, gy2, 7, openings=[gate])
+                for y in range(gy1 + 1, gy2):
+                    for x in range(x1 + 1, x2):
+                        self.surface.set(x, y, SOIL)
+                        if self.rng.random() < 0.5:
+                            self.later_items.append((x, y, 7, self.rng.choice([3653, 3653, 3666])))
+                for y in range(gy1, gy2 + 1):
+                    for x in range(x1, x2 + 1):
+                        self.reserved.add((x, y))
+
+    def furnish(self, lot, role):
+        wb, rng = self.wb, self.rng
+        x1, y1, x2, y2, side = lot
+        inner = [(x, y) for y in range(y1 + 1, y2) for x in range(x1 + 1, x2)]
+        door = self.door_pos(lot)
+        keep_clear = {(door[0] + dx, door[1] + dy) for dx in (-1, 0, 1) for dy in (-1, 0, 1)}
+
+        def put(x, y, item):
+            if (x, y) in keep_clear:
+                return False
+            wb.add_item(x, y, 7, item, protect=True)
+            keep_clear.add((x, y))
+            return True
+
+        far_wall_y = y1 + 1 if side == "S" else y2 - 1
+        if role == "home":
+            # bed (two tiles), a table with chairs, a chest
+            bx = x2 - 1
+            if y2 - y1 >= 4:
+                put(bx, y1 + 1, 2487) and put(bx, y1 + 2, 2488)
+            put(x1 + 1, y1 + 1, 2480)
+            tx, ty = (x1 + x2) // 2, (y1 + y2) // 2
+            if put(tx, ty, 2322):
+                put(tx - 1, ty, 2358 + 1)
+            return
+        # shops: a counter row facing the door with stock behind it
+        counter_y = (y1 + y2) // 2 if side in ("N", "S") else None
+        if side in ("N", "S"):
+            cy = y1 + 2 if side == "S" else y2 - 2
+            for x in range(x1 + 2, x2 - 1):
+                put(x, cy, 2321)
+        else:
+            cx = x1 + 2 if side == "E" else x2 - 2
+            for y in range(y1 + 2, y2 - 1):
+                put(cx, y, 2320)
+        stock = {
+            "smith": [3458, 2519], "armor": [3458, 2519], "fletcher": [2519, 2471],
+            "magic": [2435, 2436], "alchemy": [2904, 2876], "tools": [2471, 2471],
+            "tavern": [2519, 2523], "bakery": [2535, 2519], "tanner": [2471, 2524],
+            "jeweler": [2435, 2480], "furniture": [2441, 2427], "bank": [2480, 2480],
+            "post": [3501, 2471], "archive": [2435, 2436, 2437],
+        }.get(role, [2471])
+        corner = (x1 + 1, far_wall_y) if side in ("N", "S") else (x1 + 1 if side == "E" else x2 - 1, y1 + 1)
+        for k, item in enumerate(stock):
+            px = corner[0] + (k if side in ("N", "S") else 0)
+            py = corner[1] + (0 if side in ("N", "S") else k)
+            put(px, py, item)
+        if role == "tavern":
+            for y in range(y1 + 2, y2 - 1, 2):
+                for x in range(x1 + 2, x2 - 1, 3):
+                    if put(x, y, 2322):
+                        put(x + 1, y, 2358 + 3)
+
+    def build_temple(self, lot):
+        wb = self.wb
+        x1, y1, x2, y2, side = lot
+        door = self.door_pos(lot)
+        wb.build_room(x1, y1, x2, y2, 7, wall_base=gw.W_STONE, floor_id=gw.G_MARBLE_WHITE,
+                      doors=[(door[0] - 1, door[1], "ARCH")], windows=True, roof="flat")
+        cx = (x1 + x2) // 2
+        # altar, pillars and a carpet of black marble down the nave
+        for y in range(y1 + 3, y2):
+            wb.set_ground(cx, y, 7, gw.G_MARBLE_BLACK)
+            wb.set_ground(cx - 1, y, 7, gw.G_MARBLE_BLACK)
+        wb.add_item(cx, y1 + 2, 7, 3515, protect=True)
+        wb.add_item(cx - 1, y1 + 2, 7, 3516, protect=True)
+        for y in range(y1 + 3, y2 - 1, 3):
+            wb.add_item(x1 + 2, y, 7, 2153, protect=True)
+            wb.add_item(x2 - 2, y, 7, 2153, protect=True)
+        # the Oracle's chamber above, reached by stairs in the north-east
+        ox1, oy1, ox2, oy2 = cx - 4, y1, cx + 4, y1 + 6
+        wb.build_room(ox1, oy1, ox2, oy2, 6, wall_base=gw.W_STONE, floor_id=gw.G_MARBLE_WHITE,
+                      doors=None, windows=True, roof="flat")
+        wb.link_stairs(x2 - 2, y1 + 2, 6, top_floor=gw.G_MARBLE_WHITE, bot_floor=gw.G_MARBLE_WHITE)
+        self.temple = lot
+        self.layout["npcs"]["seraphina"] = [cx, y1 + 4, 7]
+        self.layout["npcs"]["aethelgard"] = [cx, oy1 + 3, 6]
+        self.layout["places"]["temple"] = [cx, y2 + 2, 7]
+
+    def place_npcs(self, assigned):
+        role_npc = {
+            "bank": "aurelius", "post": "lyra", "smith": "thargrim", "armor": "brynhild",
+            "fletcher": "artemis", "magic": "zephyra", "alchemy": "sylvara", "tools": "diggory",
+            "tavern": "barnabas", "bakery": "mira", "tanner": "garrett", "jeweler": "cassian",
+            "furniture": "isolde", "knight_guild": "valerius", "paladin_guild": "elowen",
+            "sorcerer_guild": "solarius", "druid_guild": "thalindra", "archive": "cornelius",
+        }
+        for role, npc in role_npc.items():
+            lot = assigned.get(role)
+            if not lot:
+                raise RuntimeError("town has no building for %s" % role)
+            x1, y1, x2, y2, side = lot
+            # behind the counter, away from the door
+            if side == "S":
+                pos = ((x1 + x2) // 2, y1 + 1)
+            elif side == "N":
+                pos = ((x1 + x2) // 2, y2 - 1)
+            elif side == "E":
+                pos = (x1 + 1, (y1 + y2) // 2)
+            else:
+                pos = (x2 - 1, (y1 + y2) // 2)
+            # never stand on furniture
+            self.wb.items[7].pop(pos, None)
+            self.layout["npcs"][npc] = [pos[0], pos[1], 7]
+        for gate, npc in (("north", "roland"), ("east", "freya"), ("south", "darius"), ("west", "gideon")):
+            gx, gy = self.gates[gate]
+            self.layout["npcs"][npc] = [gx, gy, 7]
+
+    def decorate_town(self):
+        wb, rng = self.wb, self.rng
+        tx, ty = TOWN
+        # a well and benches on the plaza, lamps along the streets
+        wb.add_item(tx + 5, ty + 6, 7, 1922, protect=True)
+        for bx in (tx - 6, tx + 6):
+            wb.add_item(bx, ty + 9, 7, 2370, protect=True)
+        for name, path in self.streets:
+            for i in range(6, len(path), 9):
+                x, y = path[i]
+                for nx_, ny_ in ((x + 2, y), (x - 2, y), (x, y + 2), (x, y - 2)):
+                    if (nx_, ny_) not in self.roads and (nx_, ny_) not in self.reserved and \
+                            self.surface.get(nx_, ny_) == GRASS:
+                        wb.add_item(nx_, ny_, 7, 2109, protect=True)
+                        self.reserved.add((nx_, ny_))
+                        break
+        # a mailbox and signs at the plaza
+        wb.add_item(tx - 5, ty + 6, 7, 3501, protect=True)
+        wb.add_sign(tx + 2, ty - 7, 7, "Espgard Temple. May the gods guide your steps.")
+        self.reserved.update({(tx + 5, ty + 6), (tx - 5, ty + 6), (tx + 2, ty - 7),
+                              (tx - 6, ty + 9), (tx + 6, ty + 9)})
+        self.layout["places"]["espgard"] = [TEMPLE_SPAWN[0], TEMPLE_SPAWN[1], 7]
+
+    # ------------------------------------------------------------ caves
+
+    def carve_blob(self, grid, cx, cy, r, cls=CAVE):
+        for y in range(cy - r - 2, cy + r + 3):
+            for x in range(cx - r - 2, cx + r + 3):
+                rr = r + (self.noise.value(x / 2.3 + cx, y / 2.3 + cy) - 0.5) * r * 0.9
+                if dist((x, y), (cx, cy)) <= rr:
+                    grid.set(x, y, cls)
+
+    def carve_tunnel(self, grid, a, b, cls=CAVE, wide=False):
+        """Winding 1-2 wide tunnel: a biased random walk from a to b."""
+        rng = self.rng
+        x, y = a
+        steps = 0
+        while (abs(x - b[0]) + abs(y - b[1])) > 1 and steps < 2000:
+            steps += 1
+            dx = (b[0] > x) - (b[0] < x)
+            dy = (b[1] > y) - (b[1] < y)
+            r = rng.random()
+            if r < 0.30 and dy:
+                x, y = x, y + dy
+            elif r < 0.60 and dx:
+                x, y = x + dx, y
+            elif r < 0.80:
+                ddx, ddy = rng.choice(DIRS4)
+                x, y = x + ddx, y + ddy
+            else:
+                if abs(b[0] - x) > abs(b[1] - y):
+                    x += dx
+                else:
+                    y += dy
+            grid.set(x, y, cls)
+            if wide and rng.random() < 0.55:
+                ox, oy = rng.choice(DIRS4)
+                grid.set(x + ox, y + oy, cls)
+        grid.set(*b, cls)
+
+    def cave_network(self, z, center, radius, chambers, rng=None, mud=0.15, pools=0,
+                     extra_loops=0.3, dead_ends=4):
+        """Chambers spread around center, joined by a spanning tree of
+        winding tunnels plus a few loops and dead-end side passages.
+        Returns the chamber centres (first one nearest to center)."""
+        rng = rng or self.rng
+        grid = self.caves[z]
+        pts = []
+        tries = 0
+        while len(pts) < chambers and tries < chambers * 60:
+            tries += 1
+            ang = rng.uniform(0, 2 * math.pi)
+            r = radius * math.sqrt(rng.random())
+            p = (int(center[0] + math.cos(ang) * r), int(center[1] + math.sin(ang) * r * 0.85))
+            if all(dist(p, q) > 9 for q in pts):
+                pts.append(p)
+        pts.sort(key=lambda p: dist(p, center))
+        for i, p in enumerate(pts):
+            self.carve_blob(grid, p[0], p[1], rng.randint(2, 5) if i else 4)
+        # Prim's spanning tree over the chambers
+        connected = [pts[0]]
+        rest = pts[1:]
+        edges = []
+        while rest:
+            a, b = min(((a, b) for a in connected for b in rest), key=lambda e: dist(*e))
+            edges.append((a, b))
+            connected.append(b)
+            rest.remove(b)
+        for a, b in edges:
+            self.carve_tunnel(grid, a, b, wide=rng.random() < 0.35)
+        # loops make it a network, not a tree
+        for _ in range(int(len(pts) * extra_loops)):
+            a, b = rng.sample(pts, 2)
+            if dist(a, b) < radius * 0.9:
+                self.carve_tunnel(grid, a, b)
+        # dead ends that reward exploration
+        ends = []
+        for _ in range(dead_ends):
+            a = rng.choice(pts)
+            ang = rng.uniform(0, 2 * math.pi)
+            b = (int(a[0] + math.cos(ang) * rng.randint(7, 14)), int(a[1] + math.sin(ang) * rng.randint(7, 14)))
+            self.carve_tunnel(grid, a, b)
+            self.carve_blob(grid, b[0], b[1], 1)
+            ends.append(b)
+        # muddy patches and the odd pool
+        for (x, y), c in list(grid.cells.items()):
+            if c == CAVE and self.noise.value(x / 4.0 + z * 7, y / 4.0) < mud:
+                grid.cells[(x, y)] = MUD
+        for p in rng.sample(pts[1:], min(pools, max(0, len(pts) - 1))):
+            for y in range(p[1] - 1, p[1] + 2):
+                for x in range(p[0] - 1, p[0] + 2):
+                    if dist((x, y), p) < 1.6:
+                        grid.set(x, y, WATER)
+        return pts, ends
+
+    def build_sewers(self):
+        """Brick sewers below the town: corridors under the main streets."""
+        wb = self.wb
+        z = 8
+        grid = self.caves[z]
+        tx, ty = TOWN
+        corridors = [((tx - 30, ty + 4), (tx + 30, ty + 4)), ((tx + 2, ty - 26), (tx + 2, ty + 30)),
+                     ((tx - 22, ty - 14), (tx - 22, ty + 22)), ((tx + 22, ty - 18), (tx + 22, ty + 18))]
+        self.sewer_tiles = set()
+        for (ax, ay), (bx, by) in corridors:
+            for x in range(min(ax, bx), max(ax, bx) + 1):
+                for y in range(min(ay, by), max(ay, by) + 1):
+                    for d in (-1, 0, 1):
+                        p = (x, y + d) if ay == by else (x + d, y)
+                        self.sewer_tiles.add(p)
+        for (x, y) in self.sewer_tiles:
+            grid.set(x, y, "stone floor")
+        # a drain channel down the middle of the long corridors
+        self.sewer_water = set()
+        for (ax, ay), (bx, by) in corridors[:2]:
+            for x in range(min(ax, bx) + 2, max(ax, bx) - 1):
+                for y in range(min(ay, by) + 2, max(ay, by) - 1):
+                    if (x, y) != (tx + 2, ty + 4):
+                        self.sewer_water.add((x, y))
+        # grates: plaza and two streets
+        grates = []
+        for want in ((tx - 3, ty + 4), (tx + 22, ty + 4), (tx - 22, ty + 4)):
+            best = min((p for p in self.sewer_tiles
+                        if self.surface.get(*p) == COBBLE and p not in self.reserved and
+                        (p[0], p[1] - 1) in self.sewer_tiles),
+                       key=lambda p: dist(p, want), default=None)
+            if best and best not in grates:
+                grates.append(best)
+        self.sewer_grates = grates
+        self.layout["places"]["sewers"] = [grates[0][0], grates[0][1] - 1, 8]
+
+    # ------------------------------------------------------------ themed areas
+
+    def area(self, name, center, z_levels, monsters, boss=None, chest=None, surface_monsters=None,
+             entrance="hole", chambers=9, radius=26, pools=1):
+        """A hunting area: surface spawns plus a cave network on each floor
+        of z_levels, linked downwards. monsters[z] -> [(name, count)]."""
+        rng = self.rng
+        info = {"name": name, "center": list(center), "floors": list(z_levels)}
+        if surface_monsters:
+            for mname, count in surface_monsters:
+                self.spawn_near(mname, center, 7, count, spread=20)
+        prev_link = None
+        for depth, z in enumerate(z_levels):
+            c = (center[0] + rng.randint(-6, 6), center[1] + rng.randint(-6, 6))
+            pts, ends = self.cave_network(z, c, radius - depth * 3, max(4, chambers - depth * 2),
+                                          pools=pools if depth == 0 else 0)
+            for mname, count in monsters.get(z, []):
+                for _ in range(max(1, count // 3)):
+                    p = rng.choice(pts)
+                    self.wb.add_spawn(self.race(mname), p[0], p[1], z, radius=3,
+                                      count=min(3, count), regen=rng.randint(60, 180))
+            # link this floor with the one above
+            entry = pts[0]
+            if depth == 0:
+                self.cave_entrances.append((entry, z, entrance, name))
+            else:
+                self.cave_links.append((prev_link, entry, z))
+            prev_link = pts[-1]
+            if boss and z == z_levels[-1]:
+                far = max(pts, key=lambda p: dist(p, entry))
+                self.carve_blob(self.caves[z], far[0], far[1], 5)
+                self.wb.add_spawn(self.race(boss), far[0], far[1], z, radius=2, count=1, regen=1800)
+                self.layout["bosses"].append({"name": boss, "pos": [far[0], far[1], z]})
+            if chest and z == z_levels[-1] and ends:
+                qid, contents = chest
+                self.chests.append((ends[0], z, qid, contents))
+        self.layout["spawn_areas"].append(info)
+
+    def spawn_near(self, mname, center, z, count, spread=16):
+        rng = self.rng
+        for _ in range(max(1, count // 2)):
+            for _attempt in range(40):
+                x = center[0] + rng.randint(-spread, spread)
+                y = center[1] + rng.randint(-spread, spread)
+                if self.surface.get(x, y) in (GRASS, SAND, SNOW, DIRT) and (x, y) not in self.reserved \
+                        and dist((x, y), TOWN) > 48:
+                    self.wb.add_spawn(self.race(mname), x, y, z, radius=4,
+                                      count=min(3, max(1, count // 2)), regen=rng.randint(60, 120))
+                    break
+
+    def land_point(self, near, want=(GRASS, SAND, SNOW, DIRT), max_r=40):
+        best = None
+        for r in range(0, max_r):
+            for dy in range(-r, r + 1):
+                for dx in range(-r, r + 1):
+                    if max(abs(dx), abs(dy)) != r:
+                        continue
+                    p = (near[0] + dx, near[1] + dy)
+                    if self.surface.get(*p) in want and p not in self.reserved:
+                        return p
+        return near
+
+    # ------------------------------------------------------------ render
+
+    def render_surface(self):
+        wb, rules = self.wb, self.rules
+        g = self.surface
+        for (x, y), cls in g.cells.items():
+            if (x, y) in wb.protected[7] or (x, y) in wb.indoor[7]:
+                continue
+            neigh = g.neigh(x, y)
+            ground, items = rules.render(cls, neigh, x, y)
+            if ground:
+                wb.set_ground(x, y, 7, ground)
+            for i in items:
+                wb.insert_border_item(x, y, 7, i)
+            if cls == MOUNTAIN:
+                cap = rules.cap(cls, neigh)
+                if cap and not wb.get_ground(x, y, 6) and not wb.items[6].get((x, y)):
+                    if cap[0] == 1127:
+                        wb.set_ground(x, y, 6, 1127)
+                        rest = cap[1:]
+                    else:
+                        rest = cap
+                    for i in rest:
+                        wb.add_item(x, y, 6, i)
+        for (x, y) in self.bridges:
+            wb.set_ground(x, y, 7, 1771)
+            wb.items[7].pop((x, y), None)
+            wb.protected[7].add((x, y))
+
+    def render_caves(self):
+        wb, rules = self.wb, self.rules
+        for z, grid in self.caves.items():
+            floor_cells = [p for p, c in grid.cells.items() if c != ROCK]
+            if not floor_cells:
+                continue
+            # rock around every passage so the walls have something to stand in
+            for (x, y) in floor_cells:
+                for dy in range(-3, 4):
+                    for dx in range(-3, 4):
+                        if (x + dx, y + dy) not in grid.cells:
+                            grid.cells[(x + dx, y + dy)] = ROCK
+            grid.default = ROCK
+            for (x, y), cls in grid.cells.items():
+                if not (X_MIN <= x <= X_MAX and Y_MIN <= y <= Y_MAX):
+                    continue
+                if (x, y) in wb.protected[z]:
+                    continue
+                ground, items = rules.render(cls, grid.neigh(x, y), x, y)
+                if ground:
+                    wb.set_ground(x, y, z, ground)
+                for i in items:
+                    wb.insert_border_item(x, y, z, i)
+
+    def scatter_decor(self):
+        """Scenery from the learned decoration mix, denser in forests."""
+        wb, rules, rng = self.wb, self.rules, self.rng
+        blocked = set()
+        decor_cache = {}
+
+        def mix(cls):
+            if cls not in decor_cache:
+                d = rules.decor.get(cls)
+                if not d or not d["sets"]:
+                    decor_cache[cls] = None
+                else:
+                    sets = [tuple(s) for s, _ in d["sets"]]
+                    weights = [n for _, n in d["sets"]]
+                    rate = sum(weights) / float(d["interior_tiles"])
+                    decor_cache[cls] = (sets, weights, rate)
+            return decor_cache[cls]
+
+        for (x, y), cls in self.surface.cells.items():
+            if (x, y) in self.reserved or (x, y) in self.roads or (x, y) in blocked or \
+                    (x, y) in wb.protected[7] or wb.items[7].get((x, y)):
+                continue
+            if any(n != cls for n in self.surface.neigh(x, y)):
+                continue
+            m = mix(cls)
+            if not m:
+                continue
+            sets, weights, rate = m
+            f = self.forest.get((x, y), 0.5)
+            density = rate * (0.35 + 3.2 * max(0.0, f - 0.42) ** 1.2 / 0.58)
+            if self.biome.get((x, y)) == SWAMP:
+                density *= 1.6
+            if dist((x, y), TOWN) < 46:
+                density *= 0.25
+            if rng.random() >= density:
+                continue
+            chosen = rng.choices(sets, weights)[0]
+            if any(i in self.big_items for i in chosen):
+                cover = [(x - 1, y), (x, y - 1), (x - 1, y - 1)]
+                if any(c in blocked or wb.items[7].get(c) or c in self.roads or c in self.reserved
+                       for c in cover):
+                    continue
+                blocked.update(cover)
+            for i in chosen:
+                wb.add_item(x, y, 7, i)
+            blocked.add((x, y))
+        # caves: stalagmites, stones and bones in quiet corners
+        cave_mix = rules.decor.get(CAVE)
+        sets = [tuple(s) for s, _ in cave_mix["sets"]] if cave_mix else [(388,), (389,)]
+        weights = [n for _, n in cave_mix["sets"]] if cave_mix else [1, 1]
+        for z, grid in self.caves.items():
+            for (x, y), cls in grid.cells.items():
+                if cls not in (CAVE, MUD) or (x, y) in wb.protected[z] or wb.items[z].get((x, y)):
+                    continue
+                if sum(1 for n in grid.neigh(x, y) if n in (CAVE, MUD)) < 7:
+                    continue
+                if rng.random() < 0.035:
+                    chosen = rng.choices(sets, weights)[0]
+                    if any(i in self.big_items for i in chosen):
+                        continue
+                    for i in chosen:
+                        wb.add_item(x, y, z, i)
+
+    # ------------------------------------------------------------ world plan
+
+    def build(self):
+        rng = self.rng
+        self.bridges = set()
+        self.later_items = []
+        self.cave_entrances = []
+        self.cave_links = []
+        self.chests = []
+        print("  [world2] terrain ...")
+        self.build_terrain()
+        print("  [world2] town ...")
+        self.plan_town()
+        tx, ty = TOWN
+
+        # named places around the island (land points chosen on the terrain)
+        places = {
+            "frostpeak": (32010, 32040), "forest": (32060, 32130), "west": (31890, 32195),
+            "rookhaven": (32050, 32250), "oasis": (32050, 32320), "corsair": (31940, 32300),
+            "mire": (32135, 32290), "orcs": (31930, 32100), "graveyard": (31990, 32200),
+            "elves": (32120, 32100), "minotaurs": (32000, 32260), "amazons": (31930, 32040),
+            "harbour": (32148, 32212),
+        }
+        for k, p in places.items():
+            places[k] = self.land_point(p, want=(GRASS, SAND, SNOW))
+        self.places = places
+        print("  [world2] rivers & roads ...")
+        for start in ((31975, 32080), (31915, 32235)):
+            self.carve_river(start, rng)
+        for gate, target in (("north", "forest"), ("north", "frostpeak"), ("west", "graveyard"),
+                             ("west", "west"), ("south", "rookhaven"), ("south", "oasis"),
+                             ("south", "minotaurs"), ("east", "harbour"), ("east", "mire"),
+                             ("north", "elves"), ("west", "orcs"), ("west", "corsair")):
+            self.lay_road(self.gates[gate], places[target])
+        print("  [world2] buildings ...")
+        self.build_town()
+        self.build_landmarks()
+        print("  [world2] underground ...")
+        self.build_sewers()
+        self.build_areas()
+        print("  [world2] rendering ...")
+        self.render_surface()
+        self.render_caves()
+        self.place_transitions()
+        self.scatter_decor()
+        for x, y, z, item in self.later_items:
+            self.wb.add_item(x, y, z, item, protect=True)
+        self.finish_walls()
+        self.write()
+
+    def build_landmarks(self):
+        wb, p = self.wb, self.places
+        # harbour pier with the captain, ferry dock, frontier and oasis traders
+        hx, hy = p["harbour"]
+        for x in range(hx, hx + 7):
+            if self.surface.get(x, hy) in (WATER,):
+                self.bridges.add((x, hy))
+        self.layout["npcs"]["blackwake"] = [hx, hy, 7]
+        self.layout["npcs"]["finnick"] = list(self.land_point((tx_ := TOWN[0] - 16, TOWN[1] + 30))) + [7]
+        self.layout["npcs"]["borin"] = list(self.land_point(p["west"])) + [7]
+        self.layout["npcs"]["zahra"] = list(self.land_point(p["oasis"])) + [7]
+        for name, key in (("frostpeak", "frostpeak"), ("oasis", "oasis"), ("jungle", "mire"),
+                          ("dragon crag", "west"), ("rookhaven", "rookhaven"), ("cove", "corsair"),
+                          ("forest", "forest"), ("desert", "oasis"), ("citadel", "elves")):
+            pt = self.land_point(p[key])
+            self.layout["places"][name] = [pt[0], pt[1], 7]
+        # palisade around the orc camp
+        ox, oy = p["orcs"]
+        for x in range(ox - 7, ox + 8):
+            for y in (oy - 6, oy + 6):
+                if x != ox and self.surface.get(x, y) in (GRASS, SNOW, SAND, DIRT):
+                    wb.set_fence(x, y, 7)
+        # a graveyard with tombstones
+        gx, gy = p["graveyard"]
+        for y in range(gy - 4, gy + 5, 2):
+            for x in range(gx - 6, gx + 7, 3):
+                if self.surface.get(x, y) == GRASS and (x, y) not in self.roads:
+                    self.later_items.append((x, y, 7, 1407 if (x + y) % 2 else 1408))
+                    self.reserved.add((x, y))
+
+    def build_areas(self):
+        p = self.places
+        tx, ty = TOWN
+        # (name, centre, floors, {floor: [(monster, count)]}, boss, chest, surface)
+        self.area("Espgard catacombs", (tx - 8, ty - 30), [8, 9, 10, 11, 12],
+                  {8: [("rat", 9), ("cave rat", 6)], 9: [("skeleton", 6), ("ghoul", 4)],
+                   10: [("vampire", 3), ("necromancer", 3), ("ghost", 3)],
+                   11: [("warlock", 2), ("monk", 4), ("priestess", 3)],
+                   12: [("demon", 2), ("behemoth", 2), ("dragon lord", 2)]},
+                  boss="archprelate malakor", chest=(113, "3366, 3043 Amount=2"),
+                  entrance="ladder", chambers=11, radius=30)
+        self.area("Rat king's warren", (tx + 26, ty + 26), [8, 9],
+                  {8: [("rat", 9), ("cave rat", 6), ("bug", 3)], 9: [("cave rat", 6), ("rotworm", 6)]},
+                  boss="festerfang the rat king", chest=(101, "3411, 3286, 3031 Amount=50"),
+                  entrance="grate", chambers=8, radius=20)
+        self.area("Rookhaven cellars", p["rookhaven"], [8],
+                  {8: [("rat", 6), ("bug", 6), ("spider", 3)]}, chest=(116, "3358, 3273"),
+                  surface_monsters=[("rabbit", 6), ("sheep", 4), ("pig", 3), ("deer", 3)],
+                  chambers=6, radius=16)
+        self.area("Whispering caves", p["forest"], [8, 9],
+                  {8: [("bear", 4), ("wolf", 6), ("spider", 6)], 9: [("poison spider", 6), ("troll", 6)]},
+                  chest=(118, "3352, 3378"),
+                  surface_monsters=[("wolf", 8), ("bear", 4), ("deer", 4), ("wasp", 4)])
+        self.area("Frostpeak ice caves", p["frostpeak"], [8, 9],
+                  {8: [("frost troll", 8), ("winter wolf", 6)], 9: [("yeti", 2), ("polar bear", 4)]},
+                  chest=(120, "3284"),
+                  surface_monsters=[("winter wolf", 6), ("polar bear", 4), ("frost troll", 4)])
+        self.area("Orc fortress tunnels", p["orcs"], [8, 9, 10],
+                  {8: [("orc", 8), ("orc spearman", 6)], 9: [("orc warrior", 6), ("orc shaman", 4)],
+                   10: [("orc berserker", 4), ("orc leader", 3), ("orc warlord", 2)]},
+                  boss="warlord grokka", chest=(126, "3305, 3369"),
+                  surface_monsters=[("orc", 8), ("orc spearman", 4), ("orc rider", 2)])
+        self.area("Dwarven border mines", p["west"], [8, 9, 10],
+                  {8: [("dwarf", 8), ("rotworm", 6)], 9: [("dwarf soldier", 6), ("dwarf guard", 3)],
+                   10: [("dwarf geomancer", 3), ("dwarf guard", 4)]},
+                  chest=(135, "3305, 3092"), chambers=10,
+                  surface_monsters=[("dwarf", 4), ("bear", 3)])
+        self.area("Ghostlands crypt", p["graveyard"], [8, 9, 10],
+                  {8: [("skeleton", 8), ("ghoul", 6)], 9: [("ghost", 4), ("mummy", 4), ("banshee", 2)],
+                   10: [("lich", 2), ("vampire", 3), ("demon skeleton", 3)]},
+                  chest=(136, "3567, 3043"),
+                  surface_monsters=[("skeleton", 6), ("ghoul", 4)])
+        self.area("Mintwallin labyrinth", p["minotaurs"], [8, 9],
+                  {8: [("minotaur", 9), ("minotaur archer", 4)],
+                   9: [("minotaur guard", 6), ("minotaur mage", 4)]},
+                  chest=(129, "3410, 3375"), chambers=12, radius=24,
+                  surface_monsters=[("minotaur", 4)])
+        self.area("Sunscorch tombs", p["oasis"], [8, 9, 10],
+                  {8: [("larva", 8), ("scarab", 6)], 9: [("mummy", 6), ("ancient scarab", 3)],
+                   10: [("mummy", 4), ("lich", 2)]},
+                  boss="pharaoh khephren", chest=(131, "3433, 3043 Amount=3"),
+                  surface_monsters=[("scarab", 4), ("hyena", 6), ("lion", 3), ("cobra", 3)])
+        self.area("Green mire hollows", p["mire"], [8, 9],
+                  {8: [("swamp troll", 8), ("slime", 4)], 9: [("giant spider", 2), ("tarantula", 4)]},
+                  chest=(125, "3577, 3079"),
+                  surface_monsters=[("swamp troll", 6), ("witch", 3), ("crocodile", 3)])
+        self.area("Corsair smugglers' cave", p["corsair"], [8, 9],
+                  {8: [("smuggler", 8), ("bandit", 6)], 9: [("wild warrior", 6), ("hunter", 4)]},
+                  boss="dread captain vance", chest=(133, "3279, 3031 Amount=100"),
+                  surface_monsters=[("bandit", 6), ("smuggler", 4)])
+        self.area("Elven glade grottoes", p["elves"], [8],
+                  {8: [("elf scout", 6), ("elf arcanist", 3), ("elf", 6)]}, chest=(123, "3350"),
+                  surface_monsters=[("elf", 6), ("elf scout", 4)])
+        self.area("Amazon camp cellars", p["amazons"], [8],
+                  {8: [("amazon", 8), ("valkyrie", 6)]}, chest=(119, "3280"),
+                  surface_monsters=[("amazon", 6), ("valkyrie", 4), ("witch", 2)])
+        # the deep dragon pits under the western cliffs
+        self.area("Dragon crag pits", (p["west"][0] + 12, p["west"][1] - 70), [9, 10, 11],
+                  {9: [("dragon", 4), ("fire elemental", 3)], 10: [("dragon", 4), ("dragon lord", 2)],
+                   11: [("dragon lord", 3), ("fire devil", 3)]},
+                  boss="ignis the eternal", chest=(139, "3392, 3043 Amount=5"), entrance="hole")
+
+    def place_transitions(self):
+        wb = self.wb
+        for (x, y) in self.sewer_grates:
+            wb.link_sewer_grate(x, y, 7)
+            self.layout["transitions"].append({"kind": "grate", "pos": [x, y, 7]})
+        self.layout["places"]["sewer_grate"] = [self.sewer_grates[0][0], self.sewer_grates[0][1], 7]
+        for (x, y), z, kind, name in self.cave_entrances:
+            top = self.land_point((x, y), want=(GRASS, SAND, SNOW, DIRT), max_r=20)
+            # connect the surface spot with the first chamber by a short tunnel
+            self.carve_tunnel_render(z, top, (x, y))
+            if kind == "ladder" or kind == "grate":
+                wb.link_sewer_grate(top[0], top[1] + 1, 7)
+            else:
+                wb.link_cave_hole(top[0], top[1], 7)
+            self.layout["transitions"].append({"kind": kind, "area": name, "pos": [top[0], top[1], 7]})
+        for upper, lower, z in self.cave_links:
+            # rope spot under a hole one floor up
+            self.carve_tunnel_render(z, upper, lower)
+            wb.link_cave_hole(upper[0], upper[1], z - 1)
+        for (x, y), z, qid, contents in self.chests:
+            wb.add_quest_chest(x, y, z, qid, contents)
+            self.layout["quest_chests"].append({"id": qid, "pos": [x, y, z]})
+
+    def carve_tunnel_render(self, z, a, b):
+        """Tunnels added after rendering: carve and re-render the area."""
+        grid = self.caves[z]
+        before = set(grid.cells)
+        self.carve_tunnel(grid, a, b)
+        grid.set(a[0], a[1], CAVE)
+        touched = set()
+        for (x, y), c in grid.cells.items():
+            if c != ROCK and ((x, y) not in before or abs(x - a[0]) + abs(y - a[1]) < 3):
+                for dy in range(-3, 4):
+                    for dx in range(-3, 4):
+                        touched.add((x + dx, y + dy))
+        for (x, y) in touched:
+            if (x, y) not in grid.cells:
+                grid.cells[(x, y)] = ROCK
+            if (x, y) in self.wb.protected[z]:
+                continue
+            ground, items = self.rules.render(grid.cells[(x, y)], grid.neigh(x, y), x, y)
+            self.wb.items[z].pop((x, y), None)
+            if ground:
+                self.wb.set_ground(x, y, z, ground)
+            for i in items:
+                self.wb.insert_border_item(x, y, z, i)
+
+    def finish_walls(self):
+        wb = self.wb
+        # sewer walls and water on top of the rendered stone floor
+        for (x, y) in self.sewer_water:
+            if (x, y) not in wb.protected[8]:
+                wb.set_ground(x, y, 8, 4608)
+        for z, wall_dict in list(wb.walls.items()):
+            conn = wb.wall_connect[z] | set(wall_dict.keys())
+            for (x, y), base in wall_dict.items():
+                mask = 0
+                if (x, y - 1) in conn:
+                    mask |= 1
+                if (x + 1, y) in conn:
+                    mask |= 2
+                if (x, y + 1) in conn:
+                    mask |= 4
+                if (x - 1, y) in conn:
+                    mask |= 8
+                wb.insert_border_item(x, y, z, base + gw.WALL_MASK_OFFSET.get(mask, 0))
+        for z, fset in list(wb.fences.items()):
+            for (x, y) in fset:
+                fmask = 0
+                if (x, y - 1) in fset:
+                    fmask |= 1
+                if (x + 1, y) in fset:
+                    fmask |= 2
+                if (x, y + 1) in fset:
+                    fmask |= 4
+                if (x - 1, y) in fset:
+                    fmask |= 8
+                if fmask == 9:
+                    fid = 2173
+                elif fmask in (2, 8, 10):
+                    fid = 2174
+                elif fmask in (1, 4, 5):
+                    fid = 2172
+                else:
+                    fid = 2171
+                wb.add_item(x, y, z, fid, protect=True)
+
+    def write(self):
+        gw.write_sectors_and_monster_db(self.wb)
+        self.layout["places"]["newbie_start"] = [TEMPLE_SPAWN[0], TEMPLE_SPAWN[1], 7]
+        LAYOUT_PATH.write_text(json.dumps(self.layout, indent=1), encoding="utf-8")
+        print("  [world2] layout manifest: %d NPC homes, %d houses, %d bosses, %d chests -> %s" % (
+            len(self.layout["npcs"]), len(self.layout["houses"]), len(self.layout["bosses"]),
+            len(self.layout["quest_chests"]), LAYOUT_PATH))
+
+
+def main():
+    World().build()
+
+
+if __name__ == "__main__":
+    main()
