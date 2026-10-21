@@ -8,6 +8,10 @@ quest chest opened and every boss lair entered, and reports spawn homes that
 stand on blocked or unreachable ground.
 
     python tools/espgard/validate_world.py [--dataset espgard]
+    python tools/espgard/validate_world.py --show 11 31850 32090 31930 32135
+
+--show prints a floor region: '*' reachable, '.' walkable but cut off,
+'#' blocked, 'O' hole, '^' way up, 'v' way down, ' ' nothing.
 
 Exit status 1 when an NPC, a boss or a quest chest is out of reach.
 """
@@ -38,6 +42,8 @@ def load_world(dataset):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--dataset", default="espgard")
+    parser.add_argument("--show", nargs=5, type=int, metavar=("Z", "X1", "Y1", "X2", "Y2"),
+                        help="print a floor region with the reachable tiles marked")
     args = parser.parse_args()
 
     objects = load_objects(ROOT / "data" / args.dataset / "dat" / "objects.srv")
@@ -71,7 +77,8 @@ def main():
     while queue:
         x, y, z = queue.popleft()
         ids = tiles.get((x, y, z), [])
-        nexts = [(x + 1, y, z), (x - 1, y, z), (x, y + 1, z), (x, y - 1, z)]
+        # Tibia lets a player step diagonally, even between two blocked corners
+        nexts = [(x + dx, y + dy, z) for dx in (-1, 0, 1) for dy in (-1, 0, 1) if dx or dy]
         idset = set(ids)
         if idset & HOLES or idset & STAIRS_DOWN:
             nexts.append(land(x, y, z + 1))
@@ -94,6 +101,27 @@ def main():
     print("reachable from the temple: %d tiles %s" % (
         len(seen), " ".join("z%d:%d" % kv for kv in sorted(floors.items()))))
 
+    if args.show:
+        z, x1, y1, x2, y2 = args.show
+        for y in range(y1, y2 + 1):
+            row = []
+            for x in range(x1, x2 + 1):
+                ids = set(tiles.get((x, y, z), ()))
+                if not ids:
+                    row.append(" ")
+                elif ids & HOLES:
+                    row.append("O")
+                elif ids & (ROPE_SPOTS | LADDERS | STAIRS_UP):
+                    row.append("^")
+                elif ids & (GRATES | STAIRS_DOWN):
+                    row.append("v")
+                elif blocked(ids):
+                    row.append("#")
+                else:
+                    row.append("*" if (x, y, z) in seen else ".")
+            print("%5d %s" % (y, "".join(row)))
+        return 0
+
     def near(p, r):
         x, y, z = p
         return any((x + dx, y + dy, z) in seen for dx in range(-r, r + 1) for dy in range(-r, r + 1))
@@ -108,6 +136,9 @@ def main():
     for chest in layout["quest_chests"]:
         if not near(tuple(chest["pos"]), 1):
             failures.append("quest chest %d at %s cannot be reached" % (chest["id"], chest["pos"]))
+    for t in layout["transitions"]:
+        if t.get("area") and t["pos"][2] == 7 and not near(tuple(t["pos"]), 1):
+            failures.append("entrance to %s at %s cannot be reached" % (t["area"], t["pos"]))
 
     spawn_bad = 0
     spawn_unreached = 0
@@ -127,8 +158,9 @@ def main():
         print("FAIL: " + f)
     if failures:
         return 1
-    print("PASS: all %d NPCs, %d bosses and %d quest chests are reachable" % (
-        len(layout["npcs"]), len(layout["bosses"]), len(layout["quest_chests"])))
+    print("PASS: all %d NPCs, %d bosses, %d quest chests and %d area entrances are reachable" % (
+        len(layout["npcs"]), len(layout["bosses"]), len(layout["quest_chests"]),
+        sum(1 for t in layout["transitions"] if t.get("area") and t["pos"][2] == 7)))
     return 0
 
 
