@@ -19,6 +19,7 @@
 #include "rsa.h"
 #include "spells.h"
 #include "world_map.h"
+#include "perf.h"
 #include "player_store.h"
 #include "houses.h"
 #include "http_server.h"
@@ -39,6 +40,7 @@ static HttpServer g_http_server;
 struct PendingLogin {
     net_sock sock;
     int active;
+    int game_overflow;      /* game socket that found the player pool full */
     int used;
     int expected;
     uint32_t deadline_ms;
@@ -73,7 +75,14 @@ static int self_test(void)
         printf("RSA decrypt: FAILED (plaintext mismatch)\n");
         failed = 1;
     } else {
-        printf("RSA round trip: OK\n");
+        uint32_t t0 = perf_now_us();
+        for (int i = 0; i < 20; ++i) {
+            memcpy(block, original, sizeof(block));
+            rsa_public_encrypt(block);
+            rsa_decrypt(block);
+        }
+        printf("RSA round trip: OK (%u us per encrypt+decrypt)\n",
+               (unsigned)((perf_now_us() - t0) / 20u));
     }
 
     /* XTEA known answer: all-zero key and block -> DEE9D4D8 F7131ED9. */
@@ -211,7 +220,11 @@ static void pending_login_on_readable(PendingLogin* login)
         return;
     }
 
-    int n = login_handle_packet(login->buffer + 2, login->expected - 2,
+    int n = login->game_overflow
+        ? game_login_waiting_list(login->buffer + 2, login->expected - 2,
+                                  g_login_out, (int)sizeof(g_login_out),
+                                  login->peer_ip)
+        : login_handle_packet(login->buffer + 2, login->expected - 2,
                                 g_login_out, (int)sizeof(g_login_out),
                                 login->peer_ip);
     if (n > 0) {
@@ -238,6 +251,11 @@ int main(int argc, char** argv)
 
     if (argc > 1 && strcmp(argv[1], "--selftest") == 0) {
         return self_test();
+    }
+
+    const char* trace_env = getenv("TIBIAESP_TRACE");
+    if (trace_env && trace_env[0]) {
+        game_set_trace_logging(trace_env[0] != '0');
     }
 
     const char* map_root = getenv("TIBIAESP_MAP_ROOT");
@@ -416,6 +434,7 @@ int main(int argc, char** argv)
         fflush(stdout);
         uint8_t ready_flags[3 + MAX_PENDING_LOGINS + MAX_GAME_SESSIONS + HTTP_SERVER_MAX_CLIENTS];
         int ready = net_select_ex(socks, count, timeout_ms, ready_flags);
+        uint32_t perf_round_start = perf_now_us();
         if (ready < 0) {
             break;
         }
@@ -454,8 +473,20 @@ int main(int argc, char** argv)
                         break;
                     }
                 }
+                PendingLogin* overflow = 0;
+                for (int i = 0; !free_session && i < MAX_PENDING_LOGINS; ++i) {
+                    if (!g_pending_logins[i].active) {
+                        overflow = &g_pending_logins[i];
+                        break;
+                    }
+                }
                 if (free_session) {
                     game_session_start(free_session, client, peer_ip);
+                } else if (overflow) {
+                    /* read its login packet, then answer with the
+                     * waiting list so the client retries by itself */
+                    pending_login_start(overflow, client, peer_ip);
+                    overflow->game_overflow = 1;
                 } else {
                     printf("[%s] game connection rejected: player pool full\n", peer_ip);
                     net_close(client);
@@ -503,6 +534,8 @@ int main(int argc, char** argv)
         for (int i = 0; i < MAX_GAME_SESSIONS; ++i) {
             game_session_tick(&g_sessions[i], now);
         }
+        game_world_flush(&g_world);
+        perf_add(PERF_LOOP, perf_now_us() - perf_round_start);
         http_server_tick(&g_http_server, now);
     }
 

@@ -2,19 +2,29 @@
  * accounts.cpp - see accounts.h
  */
 #include "accounts.h"
+#include "config.h"
+#include "sha256.h"
 
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#if defined(ESP_PLATFORM)
+#include <esp_random.h>
+#endif
 
 #ifdef _WIN32
 #define strcasecmp _stricmp
+#define strncasecmp _strnicmp
 #endif
 
 static char g_accounts_path[512] = {0};
 static char g_char_names[ACCOUNT_COUNT][32];
-static char g_passwords[ACCOUNT_COUNT][32];
+/* Built-in test accounts keep their plain password in memory only; every
+ * registered account stores "$5$<16 hex salt>$<sha256(salt|password)>". */
+#define PASSWORD_RECORD_CAP 96
+static char g_passwords[ACCOUNT_COUNT][PASSWORD_RECORD_CAP];
 static uint8_t g_account_active[ACCOUNT_COUNT];
 static AccountRecord g_accounts[ACCOUNT_COUNT];
 static int g_defaults_ready = 0;
@@ -57,34 +67,103 @@ static void ensure_defaults(void)
     g_defaults_ready = 1;
 }
 
+static uint32_t random_word(void)
+{
+#if defined(ESP_PLATFORM)
+    return esp_random();
+#else
+    static uint32_t state = 0;
+    if (state == 0) {
+        state = (uint32_t)time(0) ^ ((uint32_t)clock() << 16) ^
+                (uint32_t)(size_t)&state;
+    }
+    /* xorshift32, seeded from time, clock and the address space layout */
+    state ^= state << 13;
+    state ^= state >> 17;
+    state ^= state << 5;
+    return state ^ (uint32_t)clock();
+#endif
+}
+
+static void password_digest(const char* salt, const char* password, char out[65])
+{
+    char material[16 + 1 + 64];
+    int n = snprintf(material, sizeof(material), "%s|%s", salt, password);
+    if (n < 0) n = 0;
+    if ((size_t)n >= sizeof(material)) n = (int)sizeof(material) - 1;
+    sha256_hex(material, (size_t)n, out);
+}
+
+static void make_password_record(const char* password, char out[PASSWORD_RECORD_CAP])
+{
+    char salt[17];
+    snprintf(salt, sizeof(salt), "%08x%08x", (unsigned)random_word(), (unsigned)random_word());
+    char digest[65];
+    password_digest(salt, password, digest);
+    snprintf(out, PASSWORD_RECORD_CAP, "$5$%s$%s", salt, digest);
+}
+
+/* Compares without an early exit so the reply time does not reveal how
+ * much of a guess matched. */
+static int constant_time_equal(const char* a, const char* b)
+{
+    size_t la = strlen(a), lb = strlen(b);
+    unsigned diff = (unsigned)(la ^ lb);
+    for (size_t i = 0; i < la && i < lb; ++i) {
+        diff |= (unsigned)(unsigned char)(a[i] ^ b[i]);
+    }
+    return diff == 0;
+}
+
+static int password_matches(const char* record, const char* password)
+{
+    if (!record || !password) {
+        return 0;
+    }
+    if (strncmp(record, "$5$", 3) == 0 && strlen(record) == 3 + 16 + 1 + 64 &&
+        record[19] == '$') {
+        char salt[17];
+        memcpy(salt, record + 3, 16);
+        salt[16] = '\0';
+        char digest[65];
+        password_digest(salt, password, digest);
+        return constant_time_equal(record + 20, digest);
+    }
+    return constant_time_equal(record, password);
+}
+
+/* Written to a temporary file first so a crash or power loss mid-write
+ * (likely on an ESP32) can never truncate the account table. */
 static void save_accounts_file(void)
 {
     if (!g_accounts_path[0]) {
         return;
     }
-    static char buf[4096];
-    size_t pos = 0;
+    char tmp_path[sizeof(g_accounts_path) + 8];
+    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", g_accounts_path);
+    FILE* f = fopen(tmp_path, "wb");
+    if (!f) {
+        return;
+    }
+    int ok = 1;
     for (int i = DEFAULT_ACCOUNT_COUNT; i < ACCOUNT_COUNT; ++i) {
         if (!g_account_active[i]) {
             continue;
         }
-        int n = snprintf(buf + pos, sizeof(buf) - pos, "%d|%u|%s|%s\n",
-                         i,
-                         (unsigned)g_accounts[i].number,
-                         g_passwords[i],
-                         g_char_names[i]);
-        if (n > 0 && pos + (size_t)n < sizeof(buf)) {
-            pos += (size_t)n;
+        if (fprintf(f, "%d|%u|%s|%s\n", i, (unsigned)g_accounts[i].number,
+                    g_passwords[i], g_char_names[i]) < 0) {
+            ok = 0;
         }
     }
-    FILE* f = fopen(g_accounts_path, "wb");
-    if (!f) {
+    if (fclose(f) != 0) {
+        ok = 0;
+    }
+    if (!ok) {
+        remove(tmp_path);
         return;
     }
-    if (pos > 0) {
-        fwrite(buf, 1, pos, f);
-    }
-    fclose(f);
+    remove(g_accounts_path);
+    rename(tmp_path, g_accounts_path);
 }
 
 void accounts_init(const char* map_root)
@@ -99,8 +178,15 @@ void accounts_init(const char* map_root)
 
     FILE* f = fopen(g_accounts_path, "rb");
     if (!f) {
-        return;
+        /* A save interrupted after the old file was removed */
+        char tmp_path[sizeof(g_accounts_path) + 8];
+        snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", g_accounts_path);
+        f = fopen(tmp_path, "rb");
+        if (!f) {
+            return;
+        }
     }
+    int upgraded = 0;
     char line[256];
     while (fgets(line, sizeof(line), f)) {
         size_t len = strlen(line);
@@ -129,7 +215,13 @@ void accounts_init(const char* map_root)
             continue;
         }
         snprintf(g_char_names[idx], sizeof(g_char_names[idx]), "%s", cname);
-        snprintf(g_passwords[idx], sizeof(g_passwords[idx]), "%s", pass);
+        if (strncmp(pass, "$5$", 3) == 0) {
+            snprintf(g_passwords[idx], sizeof(g_passwords[idx]), "%s", pass);
+        } else {
+            /* accounts.dat from before hashing: upgrade in place */
+            make_password_record(pass, g_passwords[idx]);
+            upgraded = 1;
+        }
         g_account_active[idx] = 1;
         g_accounts[idx].player_index = (uint8_t)idx;
         g_accounts[idx].number = acc_num;
@@ -141,6 +233,119 @@ void accounts_init(const char* map_root)
         g_accounts[idx].look_feet = 76;
     }
     fclose(f);
+    if (upgraded) {
+        save_accounts_file();
+    }
+}
+
+/* ---- failed-login throttling ----------------------------------------- */
+
+#define LOGIN_GUARD_SLOTS 16
+
+struct LoginGuardEntry {
+    uint32_t key;
+    uint8_t  used;
+    uint8_t  failures;
+    uint32_t first_failure_ms;
+    uint32_t blocked_until_ms;
+};
+
+static LoginGuardEntry g_ip_guard[LOGIN_GUARD_SLOTS];
+static LoginGuardEntry g_account_guard[LOGIN_GUARD_SLOTS];
+
+static uint32_t ip_key(const char* peer_ip)
+{
+    uint32_t h = 2166136261u;               /* FNV-1a */
+    for (const char* p = peer_ip ? peer_ip : ""; *p; ++p) {
+        h = (h ^ (uint8_t)*p) * 16777619u;
+    }
+    return h ? h : 1;
+}
+
+static LoginGuardEntry* guard_find(LoginGuardEntry* table, uint32_t key, int create,
+                                   uint32_t now_ms)
+{
+    LoginGuardEntry* victim = 0;
+    for (int i = 0; i < LOGIN_GUARD_SLOTS; ++i) {
+        LoginGuardEntry* e = &table[i];
+        if (e->used && e->key == key) {
+            return e;
+        }
+        /* reuse a free slot, else the one whose failures are oldest */
+        if (!e->used) {
+            if (!victim || victim->used) victim = e;
+        } else if (victim && victim->used &&
+                   (int32_t)(now_ms - e->first_failure_ms) >
+                   (int32_t)(now_ms - victim->first_failure_ms) &&
+                   (int32_t)(e->blocked_until_ms - now_ms) <= 0) {
+            victim = e;
+        } else if (!victim && (int32_t)(e->blocked_until_ms - now_ms) <= 0) {
+            victim = e;
+        }
+    }
+    if (!create || !victim) {
+        return 0;
+    }
+    memset(victim, 0, sizeof(*victim));
+    victim->used = 1;
+    victim->key = key;
+    return victim;
+}
+
+static int guard_blocked(LoginGuardEntry* table, uint32_t key, uint32_t now_ms)
+{
+    LoginGuardEntry* e = guard_find(table, key, 0, now_ms);
+    return e && e->blocked_until_ms && (int32_t)(e->blocked_until_ms - now_ms) > 0;
+}
+
+static void guard_failure(LoginGuardEntry* table, uint32_t key, unsigned limit,
+                          uint32_t block_ms, uint32_t now_ms)
+{
+    LoginGuardEntry* e = guard_find(table, key, 1, now_ms);
+    if (!e) {
+        return;
+    }
+    if (e->failures == 0 ||
+        (int32_t)(now_ms - e->first_failure_ms) > (int32_t)LOGIN_FAILURE_WINDOW_MS) {
+        e->failures = 0;
+        e->first_failure_ms = now_ms;
+    }
+    if (e->failures < 255) {
+        ++e->failures;
+    }
+    if (e->failures >= limit) {
+        e->blocked_until_ms = now_ms + block_ms;
+        if (e->blocked_until_ms == 0) e->blocked_until_ms = 1;
+        e->failures = 0;
+    }
+}
+
+const char* login_guard_check(const char* peer_ip, uint32_t account, uint32_t now_ms)
+{
+    if (guard_blocked(g_ip_guard, ip_key(peer_ip), now_ms)) {
+        return "IP address blocked for 30 minutes. Please wait.";
+    }
+    if (account && guard_blocked(g_account_guard, account, now_ms)) {
+        return "Account disabled for five minutes. Please wait.";
+    }
+    return 0;
+}
+
+void login_guard_result(const char* peer_ip, uint32_t account, int success, uint32_t now_ms)
+{
+    if (success) {
+        LoginGuardEntry* e = guard_find(g_ip_guard, ip_key(peer_ip), 0, now_ms);
+        if (e) e->used = 0;
+        e = guard_find(g_account_guard, account, 0, now_ms);
+        if (e) e->used = 0;
+        return;
+    }
+    guard_failure(g_ip_guard, ip_key(peer_ip), LOGIN_IP_MAX_FAILURES,
+                  LOGIN_IP_BLOCK_MS, now_ms);
+    if (account) {
+        guard_failure(g_account_guard, account, LOGIN_ACCOUNT_MAX_FAILURES,
+                      LOGIN_ACCOUNT_BLOCK_MS, now_ms);
+    }
 }
 
 int accounts_active_count(void)
@@ -215,7 +420,7 @@ const AccountRecord* account_authenticate(uint32_t number,
     }
     for (int i = 0; i < ACCOUNT_COUNT; ++i) {
         if (g_account_active[i] && g_accounts[i].number == number) {
-            return strcmp(password, g_passwords[i]) == 0 ? &g_accounts[i] : 0;
+            return password_matches(g_passwords[i], password) ? &g_accounts[i] : 0;
         }
     }
     return 0;
@@ -233,7 +438,7 @@ const AccountRecord* account_authenticate_character(uint32_t number,
         if (g_account_active[i] &&
             g_accounts[i].number == number &&
             strcasecmp(g_accounts[i].character, character) == 0 &&
-            strcmp(password, g_passwords[i]) == 0) {
+            password_matches(g_passwords[i], password)) {
             return &g_accounts[i];
         }
     }
@@ -269,17 +474,32 @@ const AccountRecord* account_create(uint32_t number,
         return 0;
     }
 
+    /* Classic Tibia names: letters with single spaces, every word starting
+     * with a capital ("john doe" becomes "John Doe"). */
     char clean_name[32];
     int clen = 0;
+    int word_start = 1;
     while (*character == ' ' || *character == '\t') ++character;
-    for (const char* p = character; *p && clen < 24; ++p) {
+    for (const char* p = character; *p; ++p) {
         unsigned char c = (unsigned char)*p;
-        if (isalnum(c) || c == ' ' || c == '-' || c == '\'') {
-            clean_name[clen++] = (char)c;
-        } else {
-            if (err_buf && err_cap > 0) snprintf(err_buf, (size_t)err_cap, "Character name may only contain letters, numbers, spaces, hyphens, or apostrophes.");
+        if (c == ' ') {
+            if (!word_start) {
+                if (clen >= 24) break;
+                clean_name[clen++] = ' ';
+            }
+            word_start = 1;
+            continue;
+        }
+        if (!isalpha(c)) {
+            if (err_buf && err_cap > 0) snprintf(err_buf, (size_t)err_cap, "Character name may only contain letters and spaces.");
             return 0;
         }
+        if (clen >= 24) {
+            if (err_buf && err_cap > 0) snprintf(err_buf, (size_t)err_cap, "Character name must be 2 to 24 characters.");
+            return 0;
+        }
+        clean_name[clen++] = (char)(word_start ? toupper(c) : c);
+        word_start = 0;
     }
     while (clen > 0 && clean_name[clen - 1] == ' ') --clen;
     clean_name[clen] = '\0';
@@ -287,21 +507,22 @@ const AccountRecord* account_create(uint32_t number,
         if (err_buf && err_cap > 0) snprintf(err_buf, (size_t)err_cap, "Character name must be 2 to 24 characters.");
         return 0;
     }
+    static const char* const reserved[] = { "GM ", "CM ", "God ", "Tutor ", "Gamemaster", "Admin" };
+    for (size_t i = 0; i < sizeof(reserved) / sizeof(reserved[0]); ++i) {
+        if (strncasecmp(clean_name, reserved[i], strlen(reserved[i])) == 0) {
+            if (err_buf && err_cap > 0) snprintf(err_buf, (size_t)err_cap, "This name is reserved.");
+            return 0;
+        }
+    }
 
     const AccountRecord* by_num = account_by_number(number);
     const AccountRecord* by_name = account_by_name(clean_name);
 
-    /* Allow updating password on an existing custom account if character belongs to this account */
-    if (by_name && by_name->number == number && by_name->player_index >= DEFAULT_ACCOUNT_COUNT) {
-        for (int i = DEFAULT_ACCOUNT_COUNT; i < ACCOUNT_COUNT; ++i) {
-            if (g_account_active[i] && g_accounts[i].number == number) {
-                snprintf(g_passwords[i], sizeof(g_passwords[i]), "%s", password);
-            }
-        }
-        uint8_t idx = by_name->player_index;
-        snprintf(g_char_names[idx], sizeof(g_char_names[idx]), "%s", clean_name);
-        save_accounts_file();
-        return &g_accounts[idx];
+    /* Registering an existing character again is only an idempotent no-op
+     * for its owner; it never changes the password. */
+    if (by_name && by_name->number == number &&
+        password_matches(g_passwords[by_name->player_index], password)) {
+        return by_name;
     }
     if (by_name) {
         if (err_buf && err_cap > 0) snprintf(err_buf, (size_t)err_cap, "Character name '%s' is already taken.", clean_name);
@@ -309,7 +530,7 @@ const AccountRecord* account_create(uint32_t number,
     }
     /* If account number already exists, allow adding another character to it if the password matches */
     if (by_num) {
-        if (strcmp(password, g_passwords[by_num->player_index]) != 0) {
+        if (!password_matches(g_passwords[by_num->player_index], password)) {
             if (err_buf && err_cap > 0) {
                 snprintf(err_buf, (size_t)err_cap,
                          "Account %u already exists. Enter its existing password to add another character to it.",
@@ -332,7 +553,7 @@ const AccountRecord* account_create(uint32_t number,
     }
 
     snprintf(g_char_names[free_idx], sizeof(g_char_names[free_idx]), "%s", clean_name);
-    snprintf(g_passwords[free_idx], sizeof(g_passwords[free_idx]), "%s", password);
+    make_password_record(password, g_passwords[free_idx]);
     g_account_active[free_idx] = 1;
     g_accounts[free_idx].player_index = (uint8_t)free_idx;
     g_accounts[free_idx].number = number;

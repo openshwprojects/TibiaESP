@@ -351,13 +351,17 @@ class MonsterCatalogTests(unittest.TestCase):
         self.assertEqual(self.definition_count, 159)
         self.assertEqual(self.values["initial"], (1, self.definition_count, 0))
 
-    def test_indexes_real_rookgaard_homes_without_loading_definitions(self):
-        self.assertEqual(self.values["home_catalog"], (1, 434, 0))
+    def test_indexes_real_world_homes_without_loading_definitions(self):
+        # The server indexes the complete CipSoft monster.db (all of Tibia,
+        # not only Rookgaard) while still loading no .mon definition.
+        self.assertEqual(self.values["home_catalog"], (1, 9615, 0))
 
-    def test_real_rookgaard_rat_homes_match_source_data(self):
+    def test_real_rat_homes_match_source_data(self):
+        # 170 rat homes / 362 rats world wide; the first in sorted order is
+        # the Rookgaard sewer home from the original file.
         self.assertEqual(
             self.values["rat_homes"],
-            (109, 187, 1, 21, 32097, 32211, 8, 50, 2, 400),
+            (170, 362, 1, 21, 32097, 32211, 8, 50, 2, 400),
         )
 
     def test_home_source_terminal_zero_accepts_trailing_comment(self):
@@ -374,7 +378,7 @@ class MonsterCatalogTests(unittest.TestCase):
         self.assertEqual(
             self.run_home_fixture(
                 "21 32097 32211 8 50 2 400\n"
-                "21 50000 50000 8 5000 1 600\n"
+                "21 70000 70000 8 5000 1 600\n"
                 "0 # zero for end of file\n"
             ),
             (1, 1, 1, 0),

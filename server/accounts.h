@@ -34,6 +34,12 @@ const AccountRecord* account_authenticate(uint32_t number,
 const AccountRecord* account_authenticate_character(uint32_t number,
                                                     const char* password,
                                                     const char* character);
+/* Login throttling shared by the login and game servers. check returns
+ * the message to show when the address or account is blocked, else 0. */
+const char* login_guard_check(const char* peer_ip, uint32_t account, uint32_t now_ms);
+void        login_guard_result(const char* peer_ip, uint32_t account,
+                               int success, uint32_t now_ms);
+
 const AccountRecord* account_create(uint32_t number,
                                     const char* password,
                                     const char* character,

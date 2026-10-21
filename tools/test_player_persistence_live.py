@@ -20,7 +20,11 @@ from test_multiplayer import ProtocolClient, pump_until, drain, send_words
 from test_map_interactions import teleport
 
 SERVER_EXE = os.path.join(os.path.dirname(__file__), "..", "server", "tibiaesp.exe")
-SAVE_FILE = os.path.join(os.path.dirname(__file__), "..", "data", "realots-map", "players", "1234.dat")
+# The server keeps characters below TIBIAESP_STATE_ROOT when it is set
+# (tools/run_tests.py points it at a throwaway directory).
+STATE_ROOT = os.environ.get("TIBIAESP_STATE_ROOT") or os.path.join(
+    os.path.dirname(__file__), "..", "data", "realots-map")
+SAVE_FILE = os.path.join(STATE_ROOT, "players", "1234.dat")
 
 def main():
     print("==================================================")

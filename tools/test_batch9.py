@@ -364,44 +364,23 @@ def run_batch9(host: str):
           any("successfully bought Harbour Haven for 750 gold" in t for t in recent_texts(c1)),
           f"msgs={recent_texts(c1)}")
 
-    # 25. House: aleta sio opens 0x96 Guest List window and 0x89 edit updates guest list
-    c1.text_windows.clear()
-    c1.text_messages.clear()
-    say_and_drain(c1, "aleta sio")
-    has_guest_win = len(c1.text_windows) > 0
-    if has_guest_win:
-        wid = c1.text_windows[-1][0]
-        c1.send(b"\x89" + struct.pack("<I", wid) + pack_string(f"{name2}\nTest3"))
-        drain_session(c1, 0.35)
-    check("House: aleta sio opens 0x96 window and updates House guest list",
-          has_guest_win and any("House guest list updated." in t for t in recent_texts(c1)),
-          f"win={c1.text_windows}, msgs={recent_texts(c1)}")
-
-    # 26. House: aleta som opens 0x96 Subowner List window and 0x89 edit updates subowners
-    c1.text_windows.clear()
-    c1.text_messages.clear()
-    say_and_drain(c1, "aleta som")
-    has_sub_win = len(c1.text_windows) > 0
-    if has_sub_win:
-        wid = c1.text_windows[-1][0]
-        c1.send(b"\x89" + struct.pack("<I", wid) + pack_string(name2))
-        drain_session(c1, 0.35)
-    check("House: aleta som opens 0x96 window and updates House subowner list",
-          has_sub_win and any("House subowner list updated." in t for t in recent_texts(c1)),
-          f"win={c1.text_windows}, msgs={recent_texts(c1)}")
-
-    # 27. House: aleta gom (aleta grav) opens 0x96 Door Permissions window and updates door list
-    c1.text_windows.clear()
-    c1.text_messages.clear()
-    say_and_drain(c1, "aleta gom")
-    has_door_win = len(c1.text_windows) > 0
-    if has_door_win:
-        wid = c1.text_windows[-1][0]
-        c1.send(b"\x89" + struct.pack("<I", wid) + pack_string(name2))
-        drain_session(c1, 0.35)
-    check("House: aleta gom opens 0x96 window and updates House door permissions",
-          has_door_win and any("House door permissions updated." in t for t in recent_texts(c1)),
-          f"win={c1.text_windows}, msgs={recent_texts(c1)}")
+    # 25-27. House lists use CipSoft's edit-list window: aleta sio/som/gom
+    # open 0x97 and the client answers with 0x8A (u8 type, u32 id, text).
+    for number, spell, label, list_text, reply in (
+            (25, "aleta sio", "guest list", f"{name2}\nTest3", "House guest list updated."),
+            (26, "aleta som", "subowner list", name2, "House subowner list updated."),
+            (27, "aleta gom", "door permissions", name2, "House door permissions updated.")):
+        c1.edit_lists.clear()
+        c1.text_messages.clear()
+        say_and_drain(c1, spell)
+        has_window = len(c1.edit_lists) > 0
+        if has_window:
+            list_type, wid, _ = c1.edit_lists[-1]
+            c1.send(struct.pack("<BBI", 0x8A, list_type, wid) + pack_string(list_text))
+            drain_session(c1, 0.35)
+        check("House: %s opens 0x97 window and updates House %s" % (spell, label),
+              has_window and any(reply in t for t in recent_texts(c1)),
+              f"win={c1.edit_lists}, msgs={recent_texts(c1)}")
 
     # 28. House: alana grav "Test2" kicks Test2 from inside Harbour Haven (32097, 32216, 7) to exit (32095, 32216, 7)
     say_and_drain(c2, "/tp 32097 32216 7")

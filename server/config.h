@@ -42,10 +42,24 @@
 #define MAX_GAME_PACKET_OUT     32768
 #endif
 
+/* Messages generated for one player while handling a packet or a world
+ * tick are collected and sent as one encrypted frame, like CipSoft's 16 KB
+ * per-connection output buffer: one XTEA pass and one send() per round
+ * instead of one per message. */
+#define GAME_OUT_COALESCE_BYTES 16384
+
 /* ---- account and character -------------------------------------------- */
 
 #define GAME_WORLD_NAME         "TibiaESP"
 #define PREMIUM_DAYS            0
+
+/* Per-action trace lines in the console log (every step, spell, spawn).
+ * The ESP32 console is slow enough to show up in the step time. */
+#if defined(ESP_PLATFORM) || defined(ARDUINO) || defined(ESP32)
+#define LOG_TRACE_DEFAULT       0
+#else
+#define LOG_TRACE_DEFAULT       1
+#endif
 
 /* Message of the day shown by the login screen. The client only shows it
  * when MOTD_NUMBER differs from the "LastMotD" value in its Tibia.cfg. */
@@ -54,6 +68,20 @@
 
 /* Printed in the game window right after entering the world. */
 #define WELCOME_TEXT            "Welcome to TibiaESP and the original Tibia 7.7 map."
+
+/* Failed-login throttling, with CipSoft's own messages: too many wrong
+ * passwords disable the account for five minutes, too many failures from
+ * one address block it for 30 minutes. A success resets the counters. */
+#define LOGIN_ACCOUNT_MAX_FAILURES  5
+#define LOGIN_ACCOUNT_BLOCK_MS      (5u * 60u * 1000u)
+#define LOGIN_IP_MAX_FAILURES       15
+#define LOGIN_IP_BLOCK_MS           (30u * 60u * 1000u)
+#define LOGIN_FAILURE_WINDOW_MS     (10u * 60u * 1000u)
+
+/* CipSoft lets only one character of an account into the world at once
+ * ("You may only login with one character of your account at the same
+ * time."). Set to 0 to allow several. */
+#define ONE_CHARACTER_PER_ACCOUNT   1
 
 /* Accepted client protocol versions (770 = Tibia 7.7 ... 772 = Tibia 7.72). */
 #define MIN_CLIENT_VERSION      770

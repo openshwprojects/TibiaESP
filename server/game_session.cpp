@@ -15,9 +15,12 @@
 #include "monster_catalog.h"
 #include "netmsg.h"
 #include "npc_catalog.h"
+#include "perf.h"
 #include "rsa.h"
 #include "spells.h"
 #include "world_map.h"
+
+#include <stdarg.h>
 #include "player_store.h"
 #include "houses.h"
 
@@ -92,6 +95,8 @@
 /* server -> client */
 #define SERVER_INIT             0x0A
 #define SERVER_LOGIN_ERROR      0x14
+#define SERVER_WAITING_LIST     0x16    /* string, u8 seconds until retry */
+#define WAITING_LIST_RETRY_SECONDS 15
 #define SERVER_PING             0x1E
 #define SERVER_MAP              0x64
 #define SERVER_MAP_ROW_NORTH    0x65
@@ -273,6 +278,35 @@ static Monster* find_monster_at(GameWorld* world, int x, int y, int z, int* slot
 static void apply_combat_damage_at(GameSession* attacker, int x, int y, int z, uint32_t damage, uint32_t now);
 static void floor_remove_world(GameWorld* world, int index);
 
+/* ---- logging ------------------------------------------------------------ */
+
+/* Per-action trace lines (every step, spell, container, spawn). On the
+ * ESP32 every console line costs real time, so they are off there by
+ * default; "verbose" on the serial console or TIBIAESP_TRACE=0/1 on a PC
+ * switches them. */
+static int g_trace_enabled = LOG_TRACE_DEFAULT;
+
+void game_set_trace_logging(int enabled)
+{
+    g_trace_enabled = enabled ? 1 : 0;
+}
+
+int game_trace_logging(void)
+{
+    return g_trace_enabled;
+}
+
+static void trace(const char* format, ...)
+{
+    if (!g_trace_enabled) {
+        return;
+    }
+    va_list args;
+    va_start(args, format);
+    vprintf(format, args);
+    va_end(args);
+}
+
 /* ---- outgoing packets --------------------------------------------------- */
 
 static void out_begin(NetMsgWriter* w)
@@ -281,6 +315,31 @@ static void out_begin(NetMsgWriter* w)
              MAX_GAME_PACKET_OUT - FRAME_HEADER_BYTES - FRAME_PADDING_BYTES);
 }
 
+static int flush_session_output(GameSession* s)
+{
+    if (s->out_pending_len == 0) {
+        return 1;
+    }
+    int len = s->out_pending_len;
+    s->out_pending_len = 0;
+    if (!s->active) {
+        return 0;
+    }
+    uint32_t t0 = perf_now_us();
+    int n = frame_seal(s->out_pending, len, s->key);
+    int sent = net_send_all(s->sock, s->out_pending, n, CLIENT_SEND_TIMEOUT_MS);
+    perf_add(PERF_FLUSH, perf_now_us() - t0);
+    perf_add_bytes((uint32_t)n, 1);
+    if (!sent) {
+        printf("[%s] send failed, closing\n", s->peer_ip);
+        game_session_close(s);
+        return 0;
+    }
+    return 1;
+}
+
+/* Queue one finished message for s. It joins the player's pending frame,
+ * which game_world_flush() seals and sends once per main-loop round. */
 static int out_send(GameSession* s, NetMsgWriter* w)
 {
     if (w->error) {
@@ -288,12 +347,26 @@ static int out_send(GameSession* s, NetMsgWriter* w)
         game_session_close(s);
         return 0;
     }
-    int n = frame_seal(g_out, w->len, s->key);
-    if (!net_send_all(s->sock, g_out, n, CLIENT_SEND_TIMEOUT_MS)) {
-        printf("[%s] send failed, closing\n", s->peer_ip);
-        game_session_close(s);
+    if (!s->active) {
         return 0;
     }
+    if (s->out_pending_len + w->len > GAME_OUT_COALESCE_BYTES &&
+        !flush_session_output(s)) {
+        return 0;
+    }
+    if (w->len > GAME_OUT_COALESCE_BYTES) {
+        /* A message larger than the buffer goes out on its own. */
+        int n = frame_seal(g_out, w->len, s->key);
+        if (!net_send_all(s->sock, g_out, n, CLIENT_SEND_TIMEOUT_MS)) {
+            printf("[%s] send failed, closing\n", s->peer_ip);
+            game_session_close(s);
+            return 0;
+        }
+        return 1;
+    }
+    memcpy(s->out_pending + FRAME_HEADER_BYTES + s->out_pending_len,
+           w->buf, (size_t)w->len);
+    s->out_pending_len = (uint16_t)(s->out_pending_len + w->len);
     return 1;
 }
 
@@ -506,18 +579,21 @@ static uint8_t calculate_player_icons(const GameSession* s, uint32_t now)
     return icons;
 }
 
-static void add_icons(NetMsgWriter* w, const GameSession* s)
-{
-    nmw_u8(w, SERVER_ICONS);
-    nmw_u8(w, calculate_player_icons(s, net_now_ms()));
-}
-
+/* Conditions call this whenever they might have changed an icon; only an
+ * actual change costs a packet. */
 static void send_icons(GameSession* s)
 {
     if (!s || !s->active || !s->logged_in) return;
+    uint8_t icons = calculate_player_icons(s, net_now_ms());
+    if (s->icons_sent_valid && s->icons_sent == icons) {
+        return;
+    }
+    s->icons_sent = icons;
+    s->icons_sent_valid = 1;
     NetMsgWriter w;
     out_begin(&w);
-    add_icons(&w, s);
+    nmw_u8(&w, SERVER_ICONS);
+    nmw_u8(&w, icons);
     out_send(s, &w);
 }
 
@@ -1043,7 +1119,16 @@ static void add_floor(NetMsgWriter* w, GameSession* s, int x, int y, int z,
 
 /* Map description of a width x height area whose top-left tile is x, y on
  * the floor z, including the floors the client can see above/below it. */
+static void add_map_impl(NetMsgWriter* w, GameSession* s, int x, int y, int z, int width, int height);
+
 static void add_map(NetMsgWriter* w, GameSession* s, int x, int y, int z, int width, int height)
+{
+    uint32_t t0 = perf_now_us();
+    add_map_impl(w, s, x, y, z, width, height);
+    perf_add(PERF_MAP_DESCRIPTION, perf_now_us() - t0);
+}
+
+static void add_map_impl(NetMsgWriter* w, GameSession* s, int x, int y, int z, int width, int height)
 {
     int skip = -1;
     int startz, endz, zstep;
@@ -1245,6 +1330,7 @@ static void broadcast_speed(GameSession* subject)
 
 static void broadcast_outfit(GameSession* subject)
 {
+    subject->outfit_invisible_shown = (uint8_t)(player_is_invisible(subject) ? 1 : 0);
     for (int pass = 0; pass < 2; ++pass) {
         for (int i = 0; i < subject->world->session_count; ++i) {
             GameSession* viewer = &subject->world->sessions[i];
@@ -1340,8 +1426,10 @@ static void refresh_player_equipment_modifiers(GameSession* s)
         }
     }
 
-    /* 5. Invisibility modifier (Stealth Ring) */
-    if (s->active && s->logged_in) {
+    /* 5. Invisibility modifier (Stealth Ring): spectators only need a new
+     * outfit when the equipment change toggled invisibility. */
+    if (s->active && s->logged_in &&
+        s->outfit_invisible_shown != (player_is_invisible(s) ? 1 : 0)) {
         broadcast_outfit(s);
     }
 
@@ -1828,6 +1916,8 @@ static int load_character_state(GameSession* s, uint8_t player_index)
     s->trade_partner_slot = 0xFF;
     s->trade_state = 0;
     s->trade_count = 0;
+    s->icons_sent_valid = 0;
+    s->outfit_invisible_shown = 0;
     s->joined_channels_mask = 0;
     s->owns_private_channel = 0;
     s->private_invited_mask = 0;
@@ -1985,6 +2075,11 @@ static void handle_game_login(GameSession* s, const uint8_t* in, int inlen)
         return;
     }
 
+    if (block[0] != 0) {
+        printf("[%s] RSA block does not start with 0x00, closing\n", s->peer_ip);
+        game_session_close(s);
+        return;
+    }
     NetMsgReader b;
     nmr_init(&b, block + 1, RSA_BLOCK_SIZE - 1);    /* skip the 0x00 byte */
     for (int i = 0; i < 4; ++i) {
@@ -2028,20 +2123,40 @@ static void handle_game_login(GameSession* s, const uint8_t* in, int inlen)
         game_session_close(s);
         return;
     }
-    const AccountRecord* record =
-        account_authenticate_character(account, password, name);
-    if (!record) {
-        printf("[%s] -> rejected: wrong account, password or character\n", s->peer_ip);
-        send_login_error(s, "Please enter a valid account number and password.");
+    uint32_t login_now = net_now_ms();
+    const char* blocked = login_guard_check(s->peer_ip, account, login_now);
+    if (blocked) {
+        printf("[%s] -> rejected: %s\n", s->peer_ip, blocked);
+        send_login_error(s, blocked);
         game_session_close(s);
         return;
     }
+    const AccountRecord* record =
+        account_authenticate_character(account, password, name);
+    if (!record) {
+        login_guard_result(s->peer_ip, account, 0, login_now);
+        printf("[%s] -> rejected: wrong account, password or character\n", s->peer_ip);
+        send_login_error(s, "Accountnumber or password is not correct.");
+        game_session_close(s);
+        return;
+    }
+    login_guard_result(s->peer_ip, account, 1, login_now);
     for (int i = 0; i < s->world->session_count; ++i) {
         GameSession* other = &s->world->sessions[i];
-        if (other != s && other->logged_in &&
-            other->player_index == record->player_index) {
+        if (other == s || !other->logged_in) {
+            continue;
+        }
+        if (other->player_index == record->player_index) {
             printf("[%s] -> rejected: character already online\n", s->peer_ip);
             send_login_error(s, "This character is already logged in.");
+            game_session_close(s);
+            return;
+        }
+        if (ONE_CHARACTER_PER_ACCOUNT && other->account_number == record->number) {
+            /* CipSoft: one character per account in the world at a time */
+            printf("[%s] -> rejected: another character of account %u is online\n",
+                   s->peer_ip, (unsigned)record->number);
+            send_login_error(s, "You may only login with one character\nof your account at the same time.");
             game_session_close(s);
             return;
         }
@@ -2140,7 +2255,7 @@ static void queue_client_step(GameSession* s, uint8_t dir, uint32_t now)
 {
     int32_t wait = (int32_t)(s->next_step_ms - now);
     queue_step(s, dir);
-    printf("[%s] %s requests %s at %u,%u,%u (queue %d, wait %d ms)\n",
+    trace("[%s] %s requests %s at %u,%u,%u (queue %d, wait %d ms)\n",
            s->peer_ip, s->name, direction_name(dir),
            (unsigned)s->x, (unsigned)s->y, (unsigned)s->z,
            s->walk_count, wait > 0 ? (int)wait : 0);
@@ -2272,7 +2387,7 @@ static void do_step(GameSession* s, uint8_t dir, uint32_t now)
     if (!tile_walkable_for_creature(s->world, nx, ny, z) ||
         tile_has_creature(s->world, nx, ny, z)) {
         s->walk_count = 0;
-        printf("[%s] %s cannot walk to %d,%d,%d (blocked)\n",
+        trace("[%s] %s cannot walk to %d,%d,%d (blocked)\n",
                s->peer_ip, s->name, nx, ny, z);
         send_cancel_walk(s);
         return;
@@ -2348,7 +2463,7 @@ static void do_step(GameSession* s, uint8_t dir, uint32_t now)
         duration = ((duration + SERVER_BEAT_MS - 1) / SERVER_BEAT_MS) * SERVER_BEAT_MS;
     }
     s->next_step_ms = now + duration;
-    printf("[%s] %s walks %d,%d,%d -> %d,%d,%d (stack %u, ground %u)\n",
+    trace("[%s] %s walks %d,%d,%d -> %d,%d,%d (stack %u, ground %u)\n",
            s->peer_ip, s->name, ox, oy, z, nx, ny, z,
            (unsigned)old_stackpos, (unsigned)ground_speed);
     sync_container_windows(s, 0);
@@ -2356,8 +2471,12 @@ static void do_step(GameSession* s, uint8_t dir, uint32_t now)
     /* Execute Separation rules on the old tile (ox, oy, z) */
     execute_moveuse_coord_rules(s, ox, oy, z, 0, MOVEUSE_TRIGGER_SEPARATION, now);
 
-    /* Execute Collision rules on the new tile (nx, ny, z) */
-    if (execute_moveuse_coord_rules(s, nx, ny, z, 0, MOVEUSE_TRIGGER_COLLISION, now)) {
+    /* Execute Collision rules on the new tile (nx, ny, z). A matching rule
+     * (even a NOP such as the Rookgaard bridge's level check) is the final
+     * word; the portal fast path below must not override it. */
+    int collision_rule_matched =
+        execute_moveuse_coord_rules(s, nx, ny, z, 0, MOVEUSE_TRIGGER_COLLISION, now);
+    if (collision_rule_matched) {
         if (s->x != nx || s->y != ny || s->z != z) {
             return;
         }
@@ -2380,7 +2499,8 @@ static void do_step(GameSession* s, uint8_t dir, uint32_t now)
                 break;
             }
             /* Magic Forcefield / Teleporter (1949, 1387, 452, 430) */
-            if (tid == 1949 || tid == 1387 || tid == 452 || tid == 430) {
+            if (!collision_rule_matched &&
+                (tid == 1949 || tid == 1387 || tid == 452 || tid == 430)) {
                 uint16_t pdx = 0, pdy = 0;
                 uint8_t pdz = 0, pset_start = 0;
                 if (world_map_find_portal(nx, ny, z, &pdx, &pdy, &pdz, &pset_start)) {
@@ -2429,15 +2549,8 @@ static void do_step(GameSession* s, uint8_t dir, uint32_t now)
     }
 
 
-    /* Rookgaard main bridge barrier (requires level 2) */
-    if ((nx == 32091 || nx == 32092) && ny == 32175 && z == 6) {
-        if (s->level < 2) {
-            send_text(s, MESSAGE_EVENT_DEFAULT, "You need level 2 to cross this bridge.");
-            teleport_player(s, nx, 32176, 6);
-            broadcast_magic_effect(s, nx, 32176, 6, 13);
-            return;
-        }
-    }
+    /* The Rookgaard level-2 bridge is moveuse.dat's own Collision rule
+     * (HasLevel >= 2, else MoveTop to [x,32176,07]), run above. */
     /* Rookgaard premium bridge barrier */
     if (nx == 32057 && (ny == 32192 || ny == 32193) && z == 7) {
         send_text(s, MESSAGE_EVENT_DEFAULT, "You need a premium account to cross this bridge.");
@@ -3157,7 +3270,7 @@ static void handle_npc_speech(GameSession* speaker, const char* text,
                     broadcast_magic_effect(speaker, speaker->x, speaker->y, speaker->z, eff);
                 }
                 if (response[0] && (result.action_flags & NPC_ACTION_TELEPORT)) {
-                    printf("[NPC] %s says to %s: %s\n", npc->definition->name,
+                    trace("[NPC] %s says to %s: %s\n", npc->definition->name,
                            speaker->name, response);
                     broadcast_npc_speech(world, npc, response);
                     response[0] = 0;
@@ -3211,7 +3324,7 @@ static void handle_npc_speech(GameSession* speaker, const char* text,
         turn_npc_toward(world, i, speaker->x, speaker->y);
 
         if (response[0]) {
-            printf("[NPC] %s says to %s: %s\n", npc->definition->name,
+            trace("[NPC] %s says to %s: %s\n", npc->definition->name,
                    speaker->name, response);
             broadcast_npc_speech(world, npc, response);
         }
@@ -3613,7 +3726,7 @@ static void initialize_monster(GameSession* s, uint8_t slot,
 {
     initialize_monster_at(s->world, slot, type, point->x, point->y, s->z,
                           MONSTER_HOME_NONE, now);
-    printf("[%s] %s spawns %s (%u) at %d,%d,%u\n", s->peer_ip,
+    trace("[%s] %s spawns %s (%u) at %d,%d,%u\n", s->peer_ip,
            s->name, type->name,
            (unsigned)s->world->monsters[slot].id,
            (int)point->x, (int)point->y, (unsigned)s->z);
@@ -4424,6 +4537,36 @@ static int find_nearest_matching_monster(GameWorld* world, int x, int y, int z,
     return best_slot;
 }
 
+enum WarpTargetKind { WARP_NONE, WARP_PLAYER, WARP_NPC, WARP_MONSTER };
+
+/* /warpto and /warptome: an exact player, NPC or monster name always wins
+ * over a substring match (with 337 NPCs loaded, "rat" would otherwise pick
+ * the first NPC whose name happens to contain it). */
+static int resolve_warp_target(GameSession* s, const char* name,
+                               GameSession** player, int* slot)
+{
+    for (int allow_contains = 0; allow_contains < 2; ++allow_contains) {
+        for (int i = 0; i < s->world->session_count; ++i) {
+            GameSession* other = &s->world->sessions[i];
+            if (other != s && other->active && other->logged_in && !other->dead &&
+                (strcasecmp(other->name, name) == 0 ||
+                 (allow_contains && ci_contains(other->name, name)))) {
+                *player = other;
+                return WARP_PLAYER;
+            }
+        }
+        if (find_matching_npc(s->world, name, allow_contains, slot)) {
+            return WARP_NPC;
+        }
+        *slot = find_nearest_matching_monster(s->world, s->x, s->y, s->z, name,
+                                              allow_contains);
+        if (*slot >= 0) {
+            return WARP_MONSTER;
+        }
+    }
+    return WARP_NONE;
+}
+
 static uint16_t resolve_give_item_alias(const char* name_buf, unsigned* io_action_id)
 {
     struct ItemAlias {
@@ -4733,38 +4876,31 @@ static int handle_slash_command(GameSession* s, const char* text)
             send_text(s, MESSAGE_EVENT_DEFAULT, "Usage: /warpto <player|npc|monster>");
             return 1;
         }
-        int found = 0;
+        int found = 1;
         int tx = -1, ty = -1, tz = -1;
         const char* found_label = 0;
-        char name_buf[64];
-
-        for (int i = 0; i < s->world->session_count; ++i) {
-            GameSession* other = &s->world->sessions[i];
-            if (other != s && other->active && other->logged_in && !other->dead &&
-                strcasecmp(other->name, target_name) == 0) {
-                tx = other->x; ty = other->y; tz = other->z;
-                found_label = other->name;
-                found = 1;
-                break;
-            }
+        GameSession* target_player = 0;
+        int target_slot = -1;
+        switch (resolve_warp_target(s, target_name, &target_player, &target_slot)) {
+        case WARP_PLAYER:
+            tx = target_player->x; ty = target_player->y; tz = target_player->z;
+            found_label = target_player->name;
+            break;
+        case WARP_NPC: {
+            const Npc* npc = &s->world->npcs[target_slot];
+            tx = npc->x; ty = npc->y; tz = npc->z;
+            found_label = npc->definition->name;
+            break;
         }
-        if (!found) {
-            Npc* npc = find_matching_npc(s->world, target_name, 1, 0);
-            if (npc) {
-                tx = npc->x; ty = npc->y; tz = npc->z;
-                found_label = npc->definition->name;
-                found = 1;
-            }
+        case WARP_MONSTER: {
+            const Monster* bm = &s->world->monsters[target_slot];
+            tx = bm->x; ty = bm->y; tz = bm->z;
+            found_label = bm->definition->name;
+            break;
         }
-        if (!found) {
-            int best_slot = find_nearest_matching_monster(s->world, s->x, s->y, s->z, target_name, 1);
-            if (best_slot >= 0) {
-                Monster* bm = &s->world->monsters[best_slot];
-                tx = bm->x; ty = bm->y; tz = bm->z;
-                snprintf(name_buf, sizeof(name_buf), "%s", bm->definition->name);
-                found_label = name_buf;
-                found = 1;
-            }
+        default:
+            found = 0;
+            break;
         }
         if (found) {
             int cdx = abs((int)s->x - tx);
@@ -4800,44 +4936,50 @@ static int handle_slash_command(GameSession* s, const char* text)
         uint16_t dest_x = s->x, dest_y = s->y;
         find_adjacent_walkable(s->world, s->x, s->y, s->z, &dest_x, &dest_y);
 
-        for (int i = 0; i < s->world->session_count; ++i) {
-            GameSession* other = &s->world->sessions[i];
-            if (other != s && other->active && other->logged_in && !other->dead &&
-                (strcasecmp(other->name, target_name) == 0 || ci_contains(other->name, target_name))) {
-                if (abs((int)other->x - (int)s->x) > 1 || abs((int)other->y - (int)s->y) > 1 || other->z != s->z) {
-                    teleport_player(other, dest_x, dest_y, s->z);
-                }
-                char msg[96];
-                snprintf(msg, sizeof(msg), "Warped %s to you.", other->name);
-                send_text(s, MESSAGE_EVENT_DEFAULT, msg);
-                return 1;
-            }
-        }
-        int npc_slot = -1;
-        Npc* npc = find_matching_npc(s->world, target_name, 1, &npc_slot);
-        if (npc && npc_slot >= 0) {
-            if (abs((int)npc->x - (int)s->x) > 1 || abs((int)npc->y - (int)s->y) > 1 || npc->z != s->z) {
-                teleport_npc(s->world, npc_slot, dest_x, dest_y, s->z);
-            }
-            char msg[96];
-            snprintf(msg, sizeof(msg), "Warped %s to you.", npc->definition->name);
-            send_text(s, MESSAGE_EVENT_DEFAULT, msg);
+        GameSession* other = 0;
+        int slot = -1;
+        const char* label = 0;
+        int far_x = 0, far_y = 0, far_z = 0;
+        int kind = resolve_warp_target(s, target_name, &other, &slot);
+        if (kind == WARP_PLAYER) {
+            far_x = other->x; far_y = other->y; far_z = other->z;
+            label = other->name;
+        } else if (kind == WARP_NPC) {
+            const Npc* npc = &s->world->npcs[slot];
+            far_x = npc->x; far_y = npc->y; far_z = npc->z;
+            label = npc->definition->name;
+        } else if (kind == WARP_MONSTER) {
+            const Monster* bm = &s->world->monsters[slot];
+            far_x = bm->x; far_y = bm->y; far_z = bm->z;
+            label = bm->definition->name;
+        } else {
+            send_text(s, MESSAGE_EVENT_DEFAULT, "Player, NPC or monster not found.");
             return 1;
         }
-        int best_slot = find_nearest_matching_monster(s->world, s->x, s->y, s->z, target_name, 1);
-        if (best_slot >= 0) {
-            Monster* bm = &s->world->monsters[best_slot];
-            if (abs((int)bm->x - (int)s->x) > 1 || abs((int)bm->y - (int)s->y) > 1 || bm->z != s->z) {
-                teleport_monster(s->world, best_slot, dest_x, dest_y, s->z);
+        if (abs(far_x - (int)s->x) > 1 || abs(far_y - (int)s->y) > 1 || far_z != s->z) {
+            if (kind == WARP_PLAYER) {
+                teleport_player(other, dest_x, dest_y, s->z);
+            } else if (kind == WARP_NPC) {
+                teleport_npc(s->world, slot, dest_x, dest_y, s->z);
+            } else {
+                teleport_monster(s->world, slot, dest_x, dest_y, s->z);
             }
-            char msg[96];
-            snprintf(msg, sizeof(msg), "Warped %s to you.", bm->definition->name);
-            send_text(s, MESSAGE_EVENT_DEFAULT, msg);
-            return 1;
         }
-
-        send_text(s, MESSAGE_EVENT_DEFAULT, "Player, NPC or monster not found.");
+        char msg[96];
+        snprintf(msg, sizeof(msg), "Warped %s to you.", label);
+        send_text(s, MESSAGE_EVENT_DEFAULT, msg);
         return 1;
+    }
+    {
+        unsigned quest_id = 0, quest_value = 0;
+        if (sscanf(text, "/setquest %u %u %c", &quest_id, &quest_value, &extra) == 2 &&
+            quest_id <= 0xFFFFu && quest_value <= 0xFFFFu) {
+            player_set_quest_value(s, (uint16_t)quest_id, (uint16_t)quest_value);
+            char msg[64];
+            snprintf(msg, sizeof(msg), "Quest value %u set to %u.", quest_id, quest_value);
+            send_text(s, MESSAGE_EVENT_DEFAULT, msg);
+            return 1;
+        }
     }
     if (strcmp(text, "/coord") == 0 || strcmp(text, "/pos") == 0) {
         char msg[64];
@@ -6173,7 +6315,7 @@ static int handle_spell(GameSession* s, const char* text, uint32_t now)
         broadcast_magic_effect(s, s->x, s->y, s->z, EFFECT_MAGIC_ENERGY);
         send_stats(s);
         send_icons(s);
-        printf("[%s] %s casts %s (%u mana)\n", s->peer_ip, s->name,
+        trace("[%s] %s casts %s (%u mana)\n", s->peer_ip, s->name,
                text, (unsigned)mdef->summon_cost);
         return 1;
     }
@@ -6380,7 +6522,7 @@ static int handle_spell(GameSession* s, const char* text, uint32_t now)
     }
     send_stats(s);
     send_icons(s);
-    printf("[%s] %s casts %s (%u mana)\n", s->peer_ip, s->name,
+    trace("[%s] %s casts %s (%u mana)\n", s->peer_ip, s->name,
            spell->words, (unsigned)spell->mana_cost);
     return 1;
 }
@@ -6421,7 +6563,7 @@ static void handle_say(GameSession* s, NetMsgReader* r)
                 out_send(viewer, &w);
             }
         }
-        printf("[%s] %s channel %u: %s\n", s->peer_ip, s->name, (unsigned)channel_id, text);
+        trace("[%s] %s channel %u: %s\n", s->peer_ip, s->name, (unsigned)channel_id, text);
         return;
     }
 
@@ -6440,7 +6582,7 @@ static void handle_say(GameSession* s, NetMsgReader* r)
         nmw_u8(&w, type);
         nmw_string(&w, text);
         out_send(target, &w);
-        printf("[%s] %s -> %s (private): %s\n", s->peer_ip, s->name, target->name, text);
+        trace("[%s] %s -> %s (private): %s\n", s->peer_ip, s->name, target->name, text);
         return;
     }
 
@@ -7310,7 +7452,7 @@ static void handle_move_thing(GameSession* s, NetMsgReader* r)
         add_stats(&w, s);
         add_tile_refresh(&w, s, to_x, to_y, to_z);
         append_container_window_sync(s, &w, 0);
-        printf("[%s] %s drops item %u at %u,%u,%u\n", s->peer_ip, s->name,
+        trace("[%s] %s drops item %u at %u,%u,%u\n", s->peer_ip, s->name,
                (unsigned)sprite_id, (unsigned)to_x, (unsigned)to_y,
                (unsigned)to_z);
         out_send(s, &w);
@@ -7392,7 +7534,7 @@ static void handle_move_thing(GameSession* s, NetMsgReader* r)
                     add_stats(&w, s);
                 }
                 add_tile_refresh(&w, s, from_x, from_y, from_z);
-                printf("[%s] %s picks up item %u from %u,%u,%u\n",
+                trace("[%s] %s picks up item %u from %u,%u,%u\n",
                        s->peer_ip, s->name, (unsigned)sprite_id,
                        (unsigned)from_x, (unsigned)from_y, (unsigned)from_z);
                 out_send(s, &w);
@@ -8242,10 +8384,27 @@ static int moveuse_parse_cmp(const char* p, int32_t lhs, const char** out_end)
         if (out_end) *out_end = p;
         return 1;
     }
+    /* In argument lists the value is its own argument: "(Obj2,>=,2)". */
+    while (*p == ' ' || *p == '\t' || *p == ',') ++p;
     char* after = 0;
     int32_t rhs = (int32_t)strtol(p, &after, 10);
     if (out_end) *out_end = (after != p) ? after : p;
     return moveuse_eval_op(lhs, op, rhs);
+}
+
+/* moveuse.dat keeps comparisons inside the argument list, e.g.
+ * HasQuestValue (Obj2,8,<>,0), HasLevel (Obj2,>=,2) or
+ * CountObjectsOnMap ([x,y,z],= ,2). Returns the character after the n-th
+ * top-level comma, or 0 when the list has fewer commas. */
+static const char* moveuse_arg_after_comma(const char* args, const char* end, int n)
+{
+    int depth = 0;
+    for (const char* q = args; q < end; ++q) {
+        if (*q == '[' || *q == '(') ++depth;
+        else if (*q == ']' || *q == ')') --depth;
+        else if (*q == ',' && depth == 0 && --n == 0) return q + 1;
+    }
+    return 0;
 }
 
 static int execute_moveuse_coord_rules(GameSession* s, int x, int y, int z,
@@ -8336,19 +8495,26 @@ static int execute_moveuse_coord_rules(GameSession* s, int x, int y, int z,
                     if (neg ? found_p : !found_p) match = 0;
                 }
             } else if (name_len == 17 && strncmp(name_start, "CountObjectsOnMap", 17) == 0 && args_start) {
-                unsigned cx = 0, cy = 0, cz = 0, tid = 0;
+                /* ([x,y,z],op,n): the number of objects on that field. */
+                unsigned cx = 0, cy = 0, cz = 0;
                 const char* br = strchr(args_start, '[');
-                if (br && br < args_end && sscanf(br, "[%u,%u,%u],%u", &cx, &cy, &cz, &tid) == 4) {
-                    int cnt = moveuse_count_item_at(s->world, (int)cx, (int)cy, (int)cz, (uint16_t)tid);
-                    int ok = moveuse_parse_cmp(p, cnt, &p);
+                const char* cmp = moveuse_arg_after_comma(args_start, args_end, 1);
+                if (br && br < args_end && cmp &&
+                    sscanf(br, "[%u,%u,%u]", &cx, &cy, &cz) == 3) {
+                    WorldMapTile field;
+                    int cnt = get_tile(s->world, (int)cx, (int)cy, (int)cz, &field)
+                        ? field.count : 0;
+                    int ok = moveuse_parse_cmp(cmp, cnt, 0);
                     if (neg ? ok : !ok) match = 0;
                 }
             } else if (name_len == 13 && strncmp(name_start, "HasQuestValue", 13) == 0 && args_start) {
-                const char* comma = strchr(args_start, ',');
-                if (comma && comma < args_end) {
-                    uint16_t qid = (uint16_t)strtoul(comma + 1, 0, 10);
+                /* (Obj,quest,op,value) */
+                const char* id_arg = moveuse_arg_after_comma(args_start, args_end, 1);
+                const char* cmp = moveuse_arg_after_comma(args_start, args_end, 2);
+                if (id_arg && cmp) {
+                    uint16_t qid = (uint16_t)strtoul(id_arg, 0, 10);
                     int32_t qv = (int32_t)player_get_quest_value(s, qid);
-                    int ok = moveuse_parse_cmp(p, qv, &p);
+                    int ok = moveuse_parse_cmp(cmp, qv, 0);
                     if (neg ? ok : !ok) match = 0;
                 }
             } else if (name_len == 13 && strncmp(name_start, "HasProfession", 13) == 0 && args_start) {
@@ -8360,13 +8526,10 @@ static int execute_moveuse_coord_rules(GameSession* s, int x, int y, int z,
                     if (neg ? ok : !ok) match = 0;
                 }
             } else if (name_len == 8 && strncmp(name_start, "HasLevel", 8) == 0 && args_start) {
-                const char* comma = strchr(args_start, ',');
-                if (comma && comma < args_end) {
-                    int32_t req_lvl = (int32_t)strtol(comma + 1, 0, 10);
-                    int ok = (s->level >= req_lvl);
-                    if (neg ? ok : !ok) match = 0;
-                } else {
-                    int ok = moveuse_parse_cmp(p, (int32_t)s->level, &p);
+                /* (Obj,op,level) */
+                const char* cmp = moveuse_arg_after_comma(args_start, args_end, 1);
+                if (cmp) {
+                    int ok = moveuse_parse_cmp(cmp, (int32_t)s->level, 0);
                     if (neg ? ok : !ok) match = 0;
                 }
             } else if (name_len == 19 && strncmp(name_start, "IsObjectInInventory", 19) == 0 && args_start) {
@@ -9091,7 +9254,7 @@ static void finish_eating(GameSession* s, NetMsgWriter* w,
     uint32_t statement_id = ++g_statement_id;
     add_spatial_speech(w, s, statement_id, TALKTYPE_MONSTER_SAY, eat_sound);
     append_container_window_sync(s, w, 0);
-    printf("[%s] %s eats item %u (%u food seconds)\n",
+    trace("[%s] %s eats item %u (%u food seconds)\n",
            s->peer_ip, s->name, (unsigned)sprite_id,
            (unsigned)food_seconds);
     out_send(s, w);
@@ -9273,7 +9436,7 @@ static void handle_use_item(GameSession* s, NetMsgReader* r, uint32_t now)
                         &s->inventory, &floor_out,
                         &s->world->floor_items[index].item,
                         sprite_id, window_id)) {
-                    printf("[%s] %s opens floor container %u\n",
+                    trace("[%s] %s opens floor container %u\n",
                            s->peer_ip, s->name, (unsigned)window_id);
                     out_send(s, &floor_out);
                     return;
@@ -9438,7 +9601,7 @@ static void handle_use_item(GameSession* s, NetMsgReader* r, uint32_t now)
         add_spatial_speech(&w, s, statement_id,
                            TALKTYPE_MONSTER_SAY, drink_sound);
         append_container_window_sync(s, &w, 0);
-        printf("[%s] %s drinks item %u (fluid %u, +%u mana, +%u hp)\n",
+        trace("[%s] %s drinks item %u (fluid %u, +%u mana, +%u hp)\n",
                s->peer_ip, s->name, (unsigned)sprite_id, (unsigned)fluid_type,
                (unsigned)mana_gain, (unsigned)hp_gain);
         out_send(s, &w);
@@ -9467,7 +9630,7 @@ static void handle_use_item(GameSession* s, NetMsgReader* r, uint32_t now)
         return;
     }
     if (inventory_open(&s->inventory, &w, x, y, z, sprite_id, window_id)) {
-        printf("[%s] %s opens container %u\n",
+        trace("[%s] %s opens container %u\n",
                s->peer_ip, s->name, (unsigned)window_id);
         out_send(s, &w);
     }
@@ -10753,14 +10916,21 @@ static void handle_look(GameSession* s, NetMsgReader* r)
             case 14: voc_str = "an elder druid"; break;
             default: break;
             }
+            int female = subject->looktype >= 136 && subject->looktype <= 142;
             const char* subj_pronoun = (subject == s) ? "You are" :
-                ((subject->looktype >= 136 && subject->looktype <= 142) ? "She is" : "He is");
+                (female ? "She is" : "He is");
+            /* 7.7: "He is a knight." but "He has no vocation." */
+            const char* voc_phrase_subject = subj_pronoun;
+            if (subject->vocation == 0) {
+                voc_phrase_subject = (subject == s) ? "You have" :
+                    (female ? "She has" : "He has");
+            }
             if (subject == s) {
                 snprintf(text, sizeof(text), "You see yourself (Level %u). %s %s.",
-                         (unsigned)subject->level, subj_pronoun, voc_str);
+                         (unsigned)subject->level, voc_phrase_subject, voc_str);
             } else {
                 snprintf(text, sizeof(text), "You see %s (Level %u). %s %s.",
-                         subject->name, (unsigned)subject->level, subj_pronoun, voc_str);
+                         subject->name, (unsigned)subject->level, voc_phrase_subject, voc_str);
             }
             if (subject->guild_name[0] != 0) {
                 size_t cur_len = strlen(text);
@@ -13033,7 +13203,10 @@ static void handle_packet(GameSession* s, const uint8_t* in, int inlen, uint32_t
 
     switch (opcode) {
     case CLIENT_LOGOUT:
-        if (is_player_pz_locked(s, now)) {
+        /* CipSoft TCreature::LogoutPossible() only looks at the combat
+         * timer (EarliestLogoutRound); a skull alone does not keep a
+         * player in the game. */
+        if (s->infight_deadline_ms && (int32_t)(s->infight_deadline_ms - now) > 0) {
             send_text(s, MESSAGE_FAILURE, "You may not logout during or immediately after a fight!");
             break;
         }
@@ -13057,7 +13230,7 @@ static void handle_packet(GameSession* s, const uint8_t* in, int inlen, uint32_t
                 queue_step(s, raw_to_dir[raw]);
             }
         }
-        printf("[%s] %s requests autowalk at %u,%u,%u (%d steps queued)\n",
+        trace("[%s] %s requests autowalk at %u,%u,%u (%d steps queued)\n",
                s->peer_ip, s->name, (unsigned)s->x, (unsigned)s->y,
                (unsigned)s->z, s->walk_count);
         break;
@@ -13072,7 +13245,7 @@ static void handle_packet(GameSession* s, const uint8_t* in, int inlen, uint32_t
     case CLIENT_WALK_SOUTHWEST: queue_client_step(s, DIR_SOUTHWEST, now); break;
     case CLIENT_WALK_NORTHWEST: queue_client_step(s, DIR_NORTHWEST, now); break;
     case CLIENT_STOP_WALK:
-        printf("[%s] %s stops walking at %u,%u,%u (%d queued steps cleared)\n",
+        trace("[%s] %s stops walking at %u,%u,%u (%d queued steps cleared)\n",
                s->peer_ip, s->name, (unsigned)s->x, (unsigned)s->y,
                (unsigned)s->z, s->walk_count);
         s->walk_count = 0;
@@ -13448,6 +13621,49 @@ void game_session_start(GameSession* s, net_sock sock, const char* peer_ip)
     printf("[%s] game connection\n", s->peer_ip);
 }
 
+int game_login_waiting_list(const uint8_t* in, int inlen, uint8_t* out,
+                            int outcap, const char* peer_ip)
+{
+    /* Same two layouts as handle_game_login: 0x0A [u16 OS, u16 version]
+     * followed by the RSA block whose first 16 bytes after the 0x00 are
+     * the XTEA key. */
+    int plain_len = inlen - 1 - RSA_BLOCK_SIZE;
+    if (inlen < 1 || in[0] != CLIENT_GAME_LOGIN || (plain_len != 0 && plain_len != 4)) {
+        return 0;
+    }
+    uint8_t block[RSA_BLOCK_SIZE];
+    memcpy(block, in + 1 + plain_len, RSA_BLOCK_SIZE);
+    if (!rsa_decrypt(block) || block[0] != 0) {
+        return 0;
+    }
+    NetMsgReader b;
+    nmr_init(&b, block + 1, RSA_BLOCK_SIZE - 1);
+    uint32_t key[4];
+    for (int i = 0; i < 4; ++i) {
+        key[i] = nmr_u32(&b);
+    }
+    NetMsgWriter w;
+    nmw_init(&w, out + FRAME_HEADER_BYTES, outcap - FRAME_HEADER_BYTES - FRAME_PADDING_BYTES);
+    nmw_u8(&w, SERVER_WAITING_LIST);
+    nmw_string(&w, "Too many players online.\nYou are at place 1 on the waiting list.");
+    nmw_u8(&w, WAITING_LIST_RETRY_SECONDS);
+    if (w.error) {
+        return 0;
+    }
+    printf("[%s] game login put on the waiting list: player pool full\n", peer_ip);
+    return frame_seal(out, w.len, key);
+}
+
+void game_world_flush(GameWorld* world)
+{
+    for (int i = 0; i < world->session_count; ++i) {
+        GameSession* s = &world->sessions[i];
+        if (s->out_pending_len) {
+            flush_session_output(s);
+        }
+    }
+}
+
 void game_session_close(GameSession* s)
 {
     cancel_trade(s);
@@ -13460,6 +13676,12 @@ void game_session_close(GameSession* s)
         leave_all_channels(s);
         leave_game_world(s, 1);
     }
+    if (s->active) {
+        /* Deliver what is still queued (login errors, the logout map
+         * removal ...) before the socket goes away. */
+        flush_session_output(s);
+    }
+    s->out_pending_len = 0;
     if (s->active) {
         net_close(s->sock);
         printf("[%s] game connection closed\n", s->peer_ip);
@@ -13501,7 +13723,23 @@ static void process_incoming_frame(GameSession* s, uint8_t* body, int len)
         return;
     }
     s->last_activity_ms = now;
+    uint32_t t0 = perf_now_us();
     handle_packet(s, payload, n, now);
+    uint32_t elapsed = perf_now_us() - t0;
+    perf_add(PERF_PACKETS, elapsed);
+    if (n > 0) {
+        char detail[64];
+        detail[0] = 0;
+        if (elapsed >= PERF_SLOW_US && payload[0] == CLIENT_SAY && n > 4) {
+            /* the spoken text tells NPC dialogue, spells and commands apart */
+            int len = payload[2] | (payload[3] << 8);
+            if (len > n - 4) len = n - 4;
+            if (len > 60) len = 60;
+            memcpy(detail, payload + 4, (size_t)len);
+            detail[len] = 0;
+        }
+        perf_add_opcode(payload[0], elapsed, detail[0] ? detail : 0);
+    }
 }
 
 void game_session_on_readable(GameSession* s)
@@ -14100,7 +14338,7 @@ static void process_monster_homes(GameWorld* world, uint32_t now)
             runtime->next_spawn_ms = 0;
             schedule_monster_home_respawn(world, best_home, now);
         }
-        printf("monster home %u spawns %s (%u) at %u,%u,%u\n",
+        trace("monster home %u spawns %s (%u) at %u,%u,%u\n",
                (unsigned)best_home, type->name,
                (unsigned)world->monsters[slot].id,
                (unsigned)x, (unsigned)y, (unsigned)home->z);
@@ -14214,7 +14452,20 @@ static uint8_t acquire_monster_target(GameWorld* world,
     return best;
 }
 
+static void move_monster_towards_impl(GameWorld* world, int slot,
+                                 int target_x, int target_y, int target_z,
+                                 uint32_t now, int fleeing);
+
 static void move_monster_towards(GameWorld* world, int slot,
+                                 int target_x, int target_y, int target_z,
+                                 uint32_t now, int fleeing)
+{
+    uint32_t t0 = perf_now_us();
+    move_monster_towards_impl(world, slot, target_x, target_y, target_z, now, fleeing);
+    perf_add(PERF_PATHFIND, perf_now_us() - t0);
+}
+
+static void move_monster_towards_impl(GameWorld* world, int slot,
                                  int target_x, int target_y, int target_z,
                                  uint32_t now, int fleeing)
 {
@@ -15265,7 +15516,30 @@ int trigger_world_raid(GameWorld* world, const char* name, uint32_t now)
     return spawned_total > 0;
 }
 
+static uint32_t g_perf_monster_ai_start;
+
+static void game_world_tick_impl(GameWorld* world, uint32_t now);
+
 void game_world_tick(GameWorld* world, uint32_t now)
+{
+    uint32_t t0 = perf_now_us();
+    g_perf_monster_ai_start = 0;
+    game_world_tick_impl(world, now);
+    uint32_t t1 = perf_now_us();
+    if (g_perf_monster_ai_start) {
+        perf_add(PERF_MONSTER_AI, t1 - g_perf_monster_ai_start);
+        if (g_perf_monster_ai_start - t0 >= PERF_SLOW_US) {
+            printf("[PERF] slow world tick: %lu ms before monster AI (homes/decay)\n",
+                   (unsigned long)((g_perf_monster_ai_start - t0) / 1000u));
+        }
+    }
+    if (t1 - t0 >= PERF_SLOW_US) {
+        printf("[PERF] slow world tick: %lu ms total\n", (unsigned long)((t1 - t0) / 1000u));
+    }
+    perf_add(PERF_WORLD_TICK, t1 - t0);
+}
+
+static void game_world_tick_impl(GameWorld* world, uint32_t now)
 {
     if (!world) {
         return;
@@ -15314,6 +15588,7 @@ void game_world_tick(GameWorld* world, uint32_t now)
         }
     }
 
+    g_perf_monster_ai_start = perf_now_us();
     for (int i = 0; i < MAX_MONSTERS; ++i) {
         Monster* monster = &world->monsters[i];
         if (!monster->active) {
@@ -15530,7 +15805,19 @@ int game_world_timeout_ms(const GameWorld* world, uint32_t now)
     return wait < 0 ? 0 : wait;
 }
 
+static void game_session_tick_impl(GameSession* s, uint32_t now);
+
 void game_session_tick(GameSession* s, uint32_t now)
+{
+    if (!s->active) {
+        return;
+    }
+    uint32_t t0 = perf_now_us();
+    game_session_tick_impl(s, now);
+    perf_add(PERF_SESSION_TICK, perf_now_us() - t0);
+}
+
+static void game_session_tick_impl(GameSession* s, uint32_t now)
 {
     if (!s->active) {
         return;

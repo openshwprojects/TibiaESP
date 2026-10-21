@@ -279,17 +279,19 @@ def test_rookgaard_bridge_and_fields(client, clients):
     time.sleep(0.1)
     drain(clients, max_time=0.2)
 
-    # Attempt to step North onto bridge plank (32091, 32175, 6)
+    # Attempt to step North onto bridge plank (32091, 32175, 6). The original
+    # moveuse.dat rule drops a level-1 player to [32091,32176,07].
     client.send(b"\x65")  # walk North
     time.sleep(0.3)
     drain(clients, max_time=0.2)
-    require(client.pos == (32091, 32176, 6), f"level 1 player was not bounced back: {client.pos}")
-    print("  Level 1 player bounced back from Rookgaard bridge barrier.")
+    require(client.pos == (32091, 32176, 7), f"level 1 player was not dropped off the bridge: {client.pos}")
+    print("  Level 1 player dropped off the Rookgaard bridge (moveuse MoveTop).")
 
     # Now set level to 2 and step North
     send_words(client, "/level 2")
     time.sleep(0.1)
     drain(clients, max_time=0.2)
+    safe_teleport(client, clients, (32091, 32176, 6))
 
     client.send(b"\x65")  # walk North
     pump_until(

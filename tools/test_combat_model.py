@@ -296,8 +296,9 @@ class CombatModelTests(unittest.TestCase):
                 str(MODEL_SOURCE), str(INVENTORY_SOURCE),
                 str(MONSTER_SOURCE),
                 str(WORLD_MAP_SOURCE), str(NETMSG_SOURCE), str(FLUIDS_SOURCE),
-                str(MINIZ_SOURCE),
+                str(MINIZ_SOURCE), str(SERVER_ROOT / "net.cpp"),
                 "-o", str(executable),
+            ] + (["-lws2_32"] if os.name == "nt" else []) + [
             ]
             compiled = subprocess.run(
                 command, check=False, env=cls._environment,

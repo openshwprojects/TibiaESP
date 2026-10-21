@@ -34,7 +34,17 @@ int      bn_bit_length(const BigNum* a);
 uint32_t bn_sub(BigNum* r, const BigNum* a, const BigNum* b);
 
 /* r = base ^ exp mod m.  m must be odd and base < 2*m.
- * Returns 1 on success, 0 if m is even. r may alias any input. */
+ * Returns 1 on success, 0 if m is even. r may alias any input. The cost
+ * follows the size of m: a 512-bit modulus needs a quarter of the work. */
 int      bn_mod_exp(BigNum* r, const BigNum* base, const BigNum* exp, const BigNum* m);
+
+/* r = a * b mod m for odd m and a, b < m. r may alias any input. */
+int      bn_mod_mul(BigNum* r, const BigNum* a, const BigNum* b, const BigNum* m);
+
+/* r = a + b * c, the product of two values below 2^512 (for CRT). */
+void     bn_mul_add_half(BigNum* r, const BigNum* a, const BigNum* b, const BigNum* c);
+
+/* r = a mod m by repeated subtraction of shifted m (a < 2^1024). */
+void     bn_mod(BigNum* r, const BigNum* a, const BigNum* m);
 
 #endif /* TIBIAESP_BIGNUM_H */

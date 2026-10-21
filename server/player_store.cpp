@@ -5,6 +5,7 @@
 #include "accounts.h"
 #include "inventory.h"
 #include "houses.h"
+#include "save_queue.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -368,13 +369,21 @@ int player_store_save(GameWorld* world, uint8_t player_index)
     if (!mw_write(&mw, ch->guild_rank, 32)) return 0;
     if (!mw_write(&mw, ch->guild_nick, 32)) return 0;
 
-    FILE* f = fopen(final_path, "wb");
+    return save_queue_write(final_path, mw.buf, mw.pos);
+}
+
+/* Open a save for reading after pending background writes have landed; a
+ * save interrupted between its rename steps is still found as ".tmp". */
+static FILE* open_save_for_reading(const char* path)
+{
+    save_queue_drain();
+    FILE* f = fopen(path, "rb");
     if (!f) {
-        return 0;
+        char tmp[PATH_CAPACITY + 8];
+        snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+        f = fopen(tmp, "rb");
     }
-    int ok = (fwrite(mw.buf, 1, mw.pos, f) == mw.pos);
-    fclose(f);
-    return ok;
+    return f;
 }
 
 int player_store_load(GameWorld* world, uint8_t player_index)
@@ -396,7 +405,7 @@ int player_store_load(GameWorld* world, uint8_t player_index)
     uint8_t* io_buf = get_io_buf();
     if (!io_buf) return 0;
 
-    FILE* f = fopen(path, "rb");
+    FILE* f = open_save_for_reading(path);
     if (!f) {
         return 0;
     }
@@ -615,13 +624,7 @@ int player_store_save_house_items(GameWorld* world)
         if (!serialize_item_mem(&mw, &world->inventory_store, &fi->item)) return 0;
     }
 
-    FILE* f = fopen(final_path, "wb");
-    if (!f) {
-        return 0;
-    }
-    int ok = (fwrite(mw.buf, 1, mw.pos, f) == mw.pos);
-    fclose(f);
-    if (!ok) {
+    if (!save_queue_write(final_path, mw.buf, mw.pos)) {
         return 0;
     }
     g_last_house_items_hash = cur_hash;
@@ -643,7 +646,7 @@ int player_store_load_house_items(GameWorld* world)
     uint8_t* io_buf = get_io_buf();
     if (!io_buf) return 0;
 
-    FILE* f = fopen(path, "rb");
+    FILE* f = open_save_for_reading(path);
     if (!f) {
         return 0;
     }

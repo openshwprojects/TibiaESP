@@ -6,6 +6,7 @@
 #include "accounts.h"
 #include "config.h"
 #include "frame.h"
+#include "net.h"
 #include "netmsg.h"
 #include "rsa.h"
 
@@ -113,6 +114,11 @@ int login_handle_packet(const uint8_t* in, int inlen,
         return 0;
     }
 
+    if (block[0] != 0) {
+        /* a correctly encrypted block always starts with a zero byte */
+        printf("[%s] RSA block does not start with 0x00, dropping\n", peer_ip);
+        return 0;
+    }
     NetMsgReader b;
     nmr_init(&b, block + 1, RSA_BLOCK_SIZE - 1);    /* skip the 0x00 byte */
     uint32_t key[4];
@@ -134,14 +140,21 @@ int login_handle_packet(const uint8_t* in, int inlen,
     NetMsgWriter w;
     nmw_init(&w, out + FRAME_HEADER_BYTES, outcap - FRAME_HEADER_BYTES - FRAME_PADDING_BYTES);
 
-    const AccountRecord* record = account_authenticate(account, password);
+    uint32_t now = net_now_ms();
+    const char* blocked = login_guard_check(peer_ip, account, now);
+    const AccountRecord* record = 0;
     if (version < MIN_CLIENT_VERSION || version > MAX_CLIENT_VERSION) {
         printf("[%s] -> rejected: unsupported client version\n", peer_ip);
         write_login_error(&w, "Only clients with protocol 7.7 - 7.72 allowed!");
-    } else if (!record) {
+    } else if (blocked) {
+        printf("[%s] -> rejected: %s\n", peer_ip, blocked);
+        write_login_error(&w, blocked);
+    } else if ((record = account_authenticate(account, password)) == 0) {
+        login_guard_result(peer_ip, account, 0, now);
         printf("[%s] -> rejected: wrong account number or password\n", peer_ip);
         write_login_error(&w, "Please enter a valid account number and password.");
     } else {
+        login_guard_result(peer_ip, account, 1, now);
         printf("[%s] -> accepted, sending character list (%s @ %s, game server %s:%d)\n",
                peer_ip, record->character, GAME_WORLD_NAME, login_get_game_ip(), GAME_PORT);
         write_character_list(&w, record);

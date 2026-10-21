@@ -1107,7 +1107,7 @@ def test_visibility_and_speech(clients):
     observer.send(look_at(target.pos, 0xFF, 0xFFFF))
     pump_until(
         clients,
-        lambda: any(text == "You see %s (Level 1)." % target.name
+        lambda: any(text == "You see %s (Level 1). He has no vocation." % target.name
                     for _, text in observer.text_messages[before_text:]),
         "look at another player through canonical top-visible tile state",
     )
@@ -2541,8 +2541,22 @@ def test_targeting_and_combat(clients):
 
 def test_logout_visibility(clients):
     print("multiplayer: logout removes the creature from observers")
-    leaving = clients[-1]
-    observers = clients[:-1]
+    # The PvP killer is still in fight (CipSoft EarliestLogoutRound), so
+    # its logout must be refused; a peaceful player then leaves.
+    fighters = [c for c in clients if c.icons & 0x80]
+    if fighters:
+        fighter = fighters[0]
+        before = len(fighter.text_messages)
+        fighter.send(b"\x14")
+        pump_until(
+            clients,
+            lambda: any("You may not logout" in text
+                        for _, text in fighter.text_messages[before:]),
+            "in-fight logout refusal",
+        )
+        require(not fighter.closed, "in-fight player was logged out")
+    leaving = next(c for c in reversed(clients) if not c.icons & 0x80)
+    observers = [c for c in clients if c is not leaving]
     leaving.send(b"\x14")
     pump_until(
         clients,

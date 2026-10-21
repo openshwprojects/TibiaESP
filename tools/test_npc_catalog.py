@@ -159,9 +159,10 @@ class NpcCatalogTests(unittest.TestCase):
             except FileNotFoundError:
                 pass
 
-    def test_rookgaard_index_is_complete_and_deterministic(self):
-        self.assertEqual(self.rows["catalog"], "1,19")
-        self.assertEqual(self.rows["first"], "aldee.npc,Al Dee")
+    def test_world_index_is_complete_and_deterministic(self):
+        self.assertEqual(self.rows["catalog"], "1,337")
+        # sorted by home position (z, x, y) for the spatial index
+        self.assertEqual(self.rows["first"], "thanita.npc,Thanita")
 
     def test_source_spawn_and_outfit_metadata(self):
         self.assertEqual(

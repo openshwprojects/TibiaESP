@@ -22,6 +22,8 @@
 #include "rsa.h"
 #include "spells.h"
 #include "world_map.h"
+#include "perf.h"
+#include "save_queue.h"
 #include "player_store.h"
 #include "houses.h"
 #include "http_server.h"
@@ -32,6 +34,7 @@
 struct PendingLogin {
     net_sock sock;
     int active;
+    int game_overflow;      /* game socket that found the player pool full */
     int used;
     int expected;
     uint32_t deadline_ms;
@@ -55,6 +58,9 @@ static uint32_t g_boot_total_ms = 0;
 
 static void print_esp32_status();
 static void run_esp32_benchmark();
+static void start_load_test(int bots, int seconds);
+static volatile int g_load_bots = 0;
+static volatile int g_load_seconds = 0;
 
 static void pending_login_close(PendingLogin* login)
 {
@@ -104,7 +110,11 @@ static void pending_login_on_readable(PendingLogin* login)
         return;
     }
 
-    int n = login_handle_packet(login->buffer + 2, login->expected - 2,
+    int n = login->game_overflow
+        ? game_login_waiting_list(login->buffer + 2, login->expected - 2,
+                                  g_login_out, (int)sizeof(g_login_out),
+                                  login->peer_ip)
+        : login_handle_packet(login->buffer + 2, login->expected - 2,
                                 g_login_out, (int)sizeof(g_login_out),
                                 login->peer_ip);
     if (n > 0) {
@@ -143,6 +153,7 @@ static void server_task(void* param)
         return;
     }
 
+    save_queue_init();
     const char* map_root = "/littlefs";
     uint32_t boot_t0 = millis();
     uint32_t step_t0 = boot_t0;
@@ -325,6 +336,7 @@ static void server_task(void* param)
 
         uint8_t ready_flags[3 + MAX_PENDING_LOGINS + MAX_GAME_SESSIONS + HTTP_SERVER_MAX_CLIENTS];
         int ready = net_select_ex(socks, count, timeout_ms, ready_flags);
+        uint32_t perf_round_start = perf_now_us();
         if (ready < 0) {
             printf("[NET] select() returned error, breaking\n");
             break;
@@ -364,8 +376,20 @@ static void server_task(void* param)
                         break;
                     }
                 }
+                PendingLogin* overflow = 0;
+                for (int i = 0; !free_session && i < MAX_PENDING_LOGINS; ++i) {
+                    if (!g_pending_logins[i].active) {
+                        overflow = &g_pending_logins[i];
+                        break;
+                    }
+                }
                 if (free_session) {
                     game_session_start(free_session, client, peer_ip);
+                } else if (overflow) {
+                    /* read its login packet, then answer with the
+                     * waiting list so the client retries by itself */
+                    pending_login_start(overflow, client, peer_ip);
+                    overflow->game_overflow = 1;
                 } else {
                     printf("[%s] game connection rejected: player pool full\n", peer_ip);
                     net_close(client);
@@ -411,6 +435,8 @@ static void server_task(void* param)
         for (int i = 0; i < MAX_GAME_SESSIONS; ++i) {
             game_session_tick(&g_sessions[i], now);
         }
+        game_world_flush(g_world);
+        perf_add(PERF_LOOP, perf_now_us() - perf_round_start);
         http_server_tick(&g_http_server, now);
 
         int serial_cmd = g_pending_serial_cmd;
@@ -418,6 +444,15 @@ static void server_task(void* param)
             g_pending_serial_cmd = 0;
             if (serial_cmd == 1) {
                 print_esp32_status();
+            } else if (serial_cmd == 3) {
+                char report[1400];
+                perf_report(report, (int)sizeof(report));
+                Serial.print(report);
+            } else if (serial_cmd == 4) {
+                perf_reset();
+                Serial.println("[PERF] counters reset");
+            } else if (serial_cmd == 5) {
+                start_load_test(g_load_bots, g_load_seconds);
             } else if (serial_cmd == 2) {
                 run_esp32_benchmark();
             }
@@ -438,6 +473,203 @@ static void server_task(void* param)
     http_server_shutdown(&g_http_server);
     net_shutdown();
     vTaskDelete(NULL);
+}
+
+/* ---- on-chip load test -----------------------------------------------------
+ *
+ * "load N S" logs N bot players in over lwIP loopback for S seconds. The bots
+ * run in their own task on core 0 (the server owns core 1), speak the real
+ * 7.70 protocol (RSA login block, XTEA frames), walk around Rookgaard, talk
+ * and keep a few monsters spawned, so "perf" shows the server under a
+ * realistic load without any Wi-Fi client. */
+
+#include <lwip/sockets.h>
+
+#define LOAD_MAX_BOTS 8
+
+struct LoadBot {
+    int sock;
+    uint32_t key[4];
+    uint32_t account;
+    char name[24];
+    uint32_t next_step_ms;
+    uint32_t next_talk_ms;
+    uint32_t next_spawn_ms;
+    uint32_t received;
+};
+
+static const char* const k_bot_names[LOAD_MAX_BOTS] = {
+    "Bot Alpha", "Bot Bravo", "Bot Charlie", "Bot Delta",
+    "Bot Echo", "Bot Foxtrot", "Bot Golf", "Bot Hotel"
+};
+
+static int bot_send(LoadBot* bot, const uint8_t* payload, int len)
+{
+    uint8_t frame[256];
+    if (len > (int)sizeof(frame) - FRAME_HEADER_BYTES - FRAME_PADDING_BYTES) {
+        return 0;
+    }
+    memcpy(frame + FRAME_HEADER_BYTES, payload, (size_t)len);
+    int n = frame_seal(frame, len, bot->key);
+    return lwip_send(bot->sock, frame, n, 0) == n;
+}
+
+static int bot_say(LoadBot* bot, const char* text)
+{
+    uint8_t p[128];
+    size_t len = strlen(text);
+    if (len > 100) len = 100;
+    p[0] = 0x96;
+    p[1] = 0x01;
+    p[2] = (uint8_t)len;
+    p[3] = (uint8_t)(len >> 8);
+    memcpy(p + 4, text, len);
+    return bot_send(bot, p, (int)len + 4);
+}
+
+static int bot_connect(LoadBot* bot)
+{
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(GAME_PORT);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    bot->sock = lwip_socket(AF_INET, SOCK_STREAM, 0);
+    if (bot->sock < 0 ||
+        lwip_connect(bot->sock, (struct sockaddr*)&addr, sizeof(addr)) != 0) {
+        return 0;
+    }
+    /* 7.72 game login: 0x0A, u16 OS, u16 version, RSA block */
+    uint8_t block[RSA_BLOCK_SIZE];
+    for (int i = 0; i < RSA_BLOCK_SIZE; ++i) block[i] = (uint8_t)esp_random();
+    int pos = 0;
+    block[pos++] = 0;
+    for (int i = 0; i < 4; ++i) {
+        bot->key[i] = esp_random();
+        memcpy(block + pos, &bot->key[i], 4);
+        pos += 4;
+    }
+    block[pos++] = 0;                                   /* gamemaster flag */
+    memcpy(block + pos, &bot->account, 4);
+    pos += 4;
+    const char* strings[2] = { bot->name, "botpass1" };
+    for (int s = 0; s < 2; ++s) {
+        uint16_t len = (uint16_t)strlen(strings[s]);
+        block[pos++] = (uint8_t)len;
+        block[pos++] = (uint8_t)(len >> 8);
+        memcpy(block + pos, strings[s], len);
+        pos += len;
+    }
+    if (!rsa_public_encrypt(block)) {
+        return 0;
+    }
+    uint8_t packet[2 + 5 + RSA_BLOCK_SIZE];
+    uint16_t body = 5 + RSA_BLOCK_SIZE;
+    packet[0] = (uint8_t)body;
+    packet[1] = (uint8_t)(body >> 8);
+    packet[2] = 0x0A;
+    packet[3] = 2; packet[4] = 0;                       /* OS */
+    packet[5] = (uint8_t)(772 & 0xFF); packet[6] = (uint8_t)(772 >> 8);
+    memcpy(packet + 7, block, RSA_BLOCK_SIZE);
+    if (lwip_send(bot->sock, packet, sizeof(packet), 0) != (int)sizeof(packet)) {
+        return 0;
+    }
+    int nonblocking = 1;
+    lwip_ioctl(bot->sock, FIONBIO, &nonblocking);
+    return 1;
+}
+
+struct LoadPlan {
+    int bots;
+    int seconds;
+};
+
+static void load_bot_task(void* param)
+{
+    LoadPlan plan = *(LoadPlan*)param;
+    free(param);
+    static LoadBot bots[LOAD_MAX_BOTS];
+    memset(bots, 0, sizeof(bots));
+    int connected = 0;
+    for (int i = 0; i < plan.bots; ++i) {
+        bots[i].account = 900001u + (uint32_t)i;
+        snprintf(bots[i].name, sizeof(bots[i].name), "%s", k_bot_names[i]);
+        if (bot_connect(&bots[i])) {
+            ++connected;
+        } else {
+            printf("[LOAD] bot %s could not connect\n", bots[i].name);
+            if (bots[i].sock >= 0) lwip_close(bots[i].sock);
+            bots[i].sock = -1;
+        }
+        vTaskDelay(pdMS_TO_TICKS(150));
+    }
+    printf("[LOAD] %d/%d bots connected, running %d s\n", connected, plan.bots, plan.seconds);
+    uint32_t start = millis();
+    uint32_t end = start + (uint32_t)plan.seconds * 1000u;
+    static const uint8_t walk_ops[4] = { 0x65, 0x66, 0x67, 0x68 };
+    uint8_t buf[2048];
+    while ((int32_t)(millis() - end) < 0) {
+        uint32_t now = millis();
+        for (int i = 0; i < plan.bots; ++i) {
+            LoadBot* bot = &bots[i];
+            if (bot->sock < 0) continue;
+            for (;;) {
+                int n = lwip_recv(bot->sock, buf, sizeof(buf), 0);
+                if (n > 0) { bot->received += (uint32_t)n; continue; }
+                if (n == 0) { lwip_close(bot->sock); bot->sock = -1; }
+                break;
+            }
+            if (bot->sock < 0 || now - start < 1500) continue;
+            if ((int32_t)(now - bot->next_step_ms) >= 0) {
+                uint8_t op = walk_ops[esp_random() & 3];
+                bot_send(bot, &op, 1);
+                bot->next_step_ms = now + 350 + (esp_random() % 300);
+            }
+            if ((int32_t)(now - bot->next_talk_ms) >= 0) {
+                bot_say(bot, (esp_random() & 1) ? "hello, anyone selling a sword?" : "exura");
+                bot->next_talk_ms = now + 2500 + (esp_random() % 2500);
+            }
+            if (i < 2 && (int32_t)(now - bot->next_spawn_ms) >= 0) {
+                bot_say(bot, (i == 0) ? "/spawn rat 3" : "/spawn snake 2");
+                bot->next_spawn_ms = now + 8000;
+            }
+        }
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+    uint32_t total = 0;
+    for (int i = 0; i < plan.bots; ++i) {
+        if (bots[i].sock >= 0) {
+            uint8_t logout = 0x14;
+            bot_send(&bots[i], &logout, 1);
+            vTaskDelay(pdMS_TO_TICKS(50));
+            lwip_close(bots[i].sock);
+        }
+        total += bots[i].received;
+    }
+    printf("[LOAD] finished: bots received %u KB in %d s; send \"perf\" for the profile\n",
+           (unsigned)(total / 1024), plan.seconds);
+    vTaskDelete(NULL);
+}
+
+/* Runs inside the server task: creates the bot accounts (the account table
+ * belongs to that task), resets the profiler and starts the bot task. */
+static void start_load_test(int bots, int seconds)
+{
+    if (bots < 1) bots = 1;
+    if (bots > LOAD_MAX_BOTS) bots = LOAD_MAX_BOTS;
+    if (seconds < 5) seconds = 5;
+    for (int i = 0; i < bots; ++i) {
+        char err[128];
+        if (!account_create(900001u + (uint32_t)i, "botpass1", k_bot_names[i],
+                            err, (int)sizeof(err))) {
+            printf("[LOAD] account for %s: %s\n", k_bot_names[i], err);
+        }
+    }
+    perf_reset();
+    LoadPlan* plan = (LoadPlan*)malloc(sizeof(LoadPlan));
+    plan->bots = bots;
+    plan->seconds = seconds;
+    xTaskCreatePinnedToCore(load_bot_task, "load_bots", 12288, plan, 4, NULL, 0);
 }
 
 void setup()
@@ -552,6 +784,22 @@ static void run_esp32_benchmark()
     }
     uint32_t dt_tile = micros() - t0;
 
+    /* RSA-1024 login block decryption (runs once per login, blocking) */
+    static uint8_t rsa_block[RSA_BLOCK_SIZE];
+    for (int i = 0; i < RSA_BLOCK_SIZE; ++i) rsa_block[i] = (uint8_t)(i * 7 + 3);
+    rsa_block[0] = 0;
+    rsa_public_encrypt(rsa_block);
+    static uint8_t rsa_work[RSA_BLOCK_SIZE];
+    t0 = micros();
+    int rsa_ok = 0;
+    for (int i = 0; i < 5; ++i) {
+        memcpy(rsa_work, rsa_block, RSA_BLOCK_SIZE);
+        rsa_ok += rsa_decrypt(rsa_work);
+    }
+    uint32_t dt_rsa = micros() - t0;
+    Serial.printf("[BENCH] RSA-1024 decrypt   : %u us / 5 ops (%.1f ms/op, ok=%d)\n",
+                  (unsigned)dt_rsa, (double)dt_rsa / 5000.0, rsa_ok);
+
     /* 5. Game World Tick Benchmark (1000 ticks) */
     uint32_t dt_tick = 0;
     if (g_world) {
@@ -585,6 +833,20 @@ void loop()
             g_pending_serial_cmd = 1;
         } else if (cmd.equalsIgnoreCase("bench")) {
             g_pending_serial_cmd = 2;
+        } else if (cmd.equalsIgnoreCase("verbose")) {
+            game_set_trace_logging(!game_trace_logging());
+            Serial.printf("[LOG] per-action trace %s\n", game_trace_logging() ? "on" : "off");
+        } else if (cmd.equalsIgnoreCase("perf")) {
+            g_pending_serial_cmd = 3;
+        } else if (cmd.equalsIgnoreCase("perfreset")) {
+            g_pending_serial_cmd = 4;
+        } else if (cmd.startsWith("load")) {
+            /* load <bots> <seconds>: loopback bot players on core 0 */
+            int bots = 4, seconds = 30;
+            sscanf(cmd.c_str() + 4, "%d %d", &bots, &seconds);
+            g_load_bots = bots;
+            g_load_seconds = seconds;
+            g_pending_serial_cmd = 5;
         }
     }
     vTaskDelay(pdMS_TO_TICKS(50));

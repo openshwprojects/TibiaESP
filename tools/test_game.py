@@ -183,6 +183,14 @@ def read_until_tile_refresh(sock, key, client):
         client.parse(read_frame(sock, key))
 
 
+def drain_pending(sock, key, client, quiet=0.15):
+    """Consume frames already queued by the previous step (e.g. the icons
+    frame a spell sends after its stats) so strict one-frame steps line up."""
+    import select
+    while select.select([sock], [], [], quiet)[0]:
+        client.parse(read_frame(sock, key))
+
+
 def read_until_light(sock, key, client, count=1):
     """Consume inventory updates until the requested creature-light event."""
     target = len(client.light_updates) + count
@@ -401,6 +409,11 @@ class Client:
                 self.light_updates.append((creature_id, level, color))
                 self.events.append("creature 0x%08X light %d/%d" % (
                     creature_id, level, color))
+            elif op == 0x8E:
+                creature_id, looktype = struct.unpack_from("<IH", body, pos)
+                pos += 6
+                pos += 4 if looktype else 2
+                self.events.append("creature 0x%08X outfit %d" % (creature_id, looktype))
             elif op == 0xA0:
                 hp, maxhp, cap, exp, level, lvlpct, mana, maxmana, ml, mlpct, soul = struct.unpack_from("<HHHIHBHHBBB", body, pos)
                 pos += 20
@@ -559,12 +572,15 @@ def main(argv):
     before_light = len(client.light_updates)
     before_stats = len(client.stats)
     sock.sendall(frame(b"\x96\x01" + pack_string("utevo gran lux"), key))
-    while len(client.stats) == before_stats:
+    # Earlier steps may leave a stats frame queued; wait for the cast's own
+    # mana deduction rather than for the first stats frame to arrive.
+    while len(client.stats) == before_stats or client.stats[-1][2] != 40:
         client.parse(read_frame(sock, key))
     if (len(client.light_updates) != before_light or
             client.creature_lights.get(client.player_id) != (8, 209) or
             client.stats[-1] != (185, 185, 40, 100)):
-        print("    spell incorrectly replaced equal-level item light")
+        print("    spell incorrectly replaced equal-level item light: lights %d->%d %r stats %r" % (
+              before_light, len(client.light_updates), client.creature_lights.get(client.player_id), client.stats[-1]))
         return 1
 
     sock.sendall(frame(use_item((0xFFFF, 10, 0), 3047, 0, 0), key))
@@ -582,6 +598,8 @@ def main(argv):
         print("    portable-light test did not restore starter equipment")
         return 1
 
+    drain_pending(sock, key, client)
+    client.flush()
     print("refresh nested bag:")
     sock.sendall(frame(b"\xCA\x01", key))
     client.parse(read_frame(sock, key))
@@ -819,12 +837,15 @@ def main(argv):
         print("%s:" % label)
         before = len(client.speech)
         sock.sendall(frame(b"\x96" + bytes([kind]) + pack_string(sent_text), key))
-        while len(client.speech) < before + 1:
+        # A nearby NPC may answer a greeting in the same coalesced frame, so
+        # look for the player's own echo among the new statements.
+        while not any(s[1] == character for s in client.speech[before:]):
             client.parse(read_frame(sock, key))
         client.flush()
-        statement_id, speaker, received_kind, received_text = client.speech[-1]
+        own = [s for s in client.speech[before:] if s[1] == character][0]
+        statement_id, speaker, received_kind, received_text = own
         if statement_id == 0 or speaker != character or received_kind != kind or received_text != expected_text:
-            print("    bad speech response: %r" % (client.speech[-1],))
+            print("    bad speech response: %r" % (own,))
             return 1
 
     print("effects test:")

@@ -351,7 +351,7 @@ def test_drunkenness_and_dwarven_ring(host):
     pump_sessions([s1, s2], 0.5)
 
     require(len(s2.speech) > speech_count_before, "S2 did not receive speech from S1")
-    last_speech = s2.speech[-1][3]
+    last_speech = [sp for sp in s2.speech if sp[1] == s1.name][-1][3]
     print(f"      S2 heard from S1: {last_speech!r}")
     require(last_speech.endswith(" ...hic!"), f"Expected speech to end with ' ...hic!', got {last_speech!r}")
     print("      OK: Drunk speech successfully appended ' ...hic!'")
@@ -379,7 +379,7 @@ def test_drunkenness_and_dwarven_ring(host):
     pump_sessions([s1, s2], 0.5)
 
     require(len(s2.speech) > speech_count_before, "S2 did not receive speech")
-    sober_speech = s2.speech[-1][3]
+    sober_speech = [sp for sp in s2.speech if sp[1] == s1.name][-1][3]
     print(f"      S2 heard from S1: {sober_speech!r}")
     require(not sober_speech.endswith("...hic!"), f"Dwarven ring equipped but speech still has hic: {sober_speech!r}")
     require(sober_speech == "I am sober", f"Expected exact speech 'I am sober', got {sober_speech!r}")

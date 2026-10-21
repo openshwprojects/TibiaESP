@@ -252,38 +252,38 @@ def run_batch8(host: str):
           any("A player with this name is not online." in m for m in recent_texts(c1)),
           f"msgs={recent_texts(c1)}")
 
-    # 13. Open Private Channel (CLIENT_OPEN_PRIVATELOG = 0x99) for offline player returns error
+    # 13. Open Private Channel (CipSoft CPrivateChannel = 0x9A) for offline player returns error
     c1.text_messages.clear()
-    open_pm_off = struct.pack('<BH', 0x99, len(b"OfflineGhost")) + b"OfflineGhost"
+    open_pm_off = struct.pack('<BH', 0x9A, len(b"OfflineGhost")) + b"OfflineGhost"
     c1.send(open_pm_off)
     drain_session(c1, 0.35)
-    check("Chat: Open private channel (0x99) for offline player returns error",
+    check("Chat: Open private channel (0x9A) for offline player returns error",
           any("A player with this name is not online." in m for m in recent_texts(c1)),
           f"msgs={recent_texts(c1)}")
 
-    # 14. Public Chat Channel: request list (0x9A), open Game-Chat (0x97, id=1), speak (0x96 type 0x05)
-    c1.send(struct.pack('<B', 0x9A))
-    c1.send(struct.pack('<BH', 0x97, 1))
-    c2.send(struct.pack('<BH', 0x97, 1))
+    # 14. Public Chat Channel: request list (0x97), join Game-Chat (0x98, id=4), speak (0x96 type 0x05)
+    c1.send(struct.pack('<B', 0x97))
+    c1.send(struct.pack('<BH', 0x98, 4))
+    c2.send(struct.pack('<BH', 0x98, 4))
     drain_session(c1, 0.25)
     drain_session(c2, 0.25)
     c2.speech.clear()
-    chan_msg = struct.pack('<BBH', 0x96, 0x05, 1) + struct.pack('<H', len(b"Hello Game-Chat!")) + b"Hello Game-Chat!"
+    chan_msg = struct.pack('<BBH', 0x96, 0x05, 4) + struct.pack('<H', len(b"Hello Game-Chat!")) + b"Hello Game-Chat!"
     c1.send(chan_msg)
     drain_session(c1, 0.2)
     drain_session(c2, 0.35)
-    check("Chat: Public Game-Chat channel (id=1) message broadcast",
+    check("Chat: Public Game-Chat channel (id=4) message broadcast",
           any("Hello Game-Chat!" in sp[3] for sp in c2.speech),
           f"c2_speech={c2.speech}")
 
-    # 15. Close Channel (0x98) stops receiving channel messages
-    c2.send(struct.pack('<BH', 0x98, 1))
+    # 15. Leave Channel (0x99) stops receiving channel messages
+    c2.send(struct.pack('<BH', 0x99, 4))
     drain_session(c2, 0.2)
     c2.speech.clear()
     c1.send(chan_msg)
     drain_session(c1, 0.2)
     drain_session(c2, 0.25)
-    check("Chat: Close channel (0x98) unsubscribes viewer",
+    check("Chat: Leave channel (0x99) unsubscribes viewer",
           len(c2.speech) == 0, f"c2_speech={c2.speech}")
 
     # 16. Party Invite (0xA3)

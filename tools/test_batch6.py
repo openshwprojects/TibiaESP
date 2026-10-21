@@ -22,6 +22,7 @@ import time
 import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from test_state import save_file_patterns
 from test_game import (
     GAME_PORT,
     move_thing,
@@ -610,7 +611,7 @@ def test_10_realots_parsers_and_spatial_structures(host, http_port, server_logs)
     print("  10.9 Testing Character & Account Creation (POST /api/register -> login as 'Hero')...")
     reg_req = urllib.request.Request(
         f"http://{host}:{http_port}/api/register",
-        data=json.dumps({"account": 111111, "password": "secret123", "name": "Hero"}).encode("utf-8"),
+        data=json.dumps({"account": 111111, "password": "secret123", "name": "Valiant"}).encode("utf-8"),
         headers={"Content-Type": "application/json", "Accept": "application/json"},
         method="POST",
     )
@@ -618,29 +619,43 @@ def test_10_realots_parsers_and_spatial_structures(host, http_port, server_logs)
         reg_res = json.loads(resp.read().decode("utf-8"))
     require(reg_res.get("created") is True, f"Expected character creation to succeed, got {reg_res}")
     hero_cid = reg_res.get("creature_id", 0x10000005)
-    s_hero = ProtocolClient(host, 111111, "secret123", "Hero", hero_cid)
+    s_hero = ProtocolClient(host, 111111, "secret123", "Valiant", hero_cid)
     s_hero.connect()
     wait_for_spawn(s_hero)
     require(s_hero.pos == (32097, 32219, 7), f"Expected new character 'Hero' at Rookgaard Temple, got {s_hero.pos}")
     print(f"      OK: Created account 111111 ('Hero', cid={hex(hero_cid)}) and logged in via Tibia 7.70 protocol!")
 
-    # 10.10 Test Multi-Character Account Registration & Independent Login
-    print("  10.10 Testing Multi-Character Account Registration ('PaladinHero' on same account 111111)...")
+    # 10.10 Multi-character accounts: a second character on 111111 shows up
+    # in the login server's list; PaladinHero gets its own account because
+    # CipSoft lets only one character per account into the world at once.
+    print("  10.10 Testing Multi-Character Account Registration ('Valiant Second' on account 111111)...")
+    reg_req_second = urllib.request.Request(
+        f"http://{host}:{http_port}/api/register",
+        data=json.dumps({"account": 111111, "password": "secret123", "name": "Valiant Second"}).encode("utf-8"),
+        headers={"Content-Type": "application/json", "Accept": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(reg_req_second, timeout=2.0) as resp:
+        reg_second = json.loads(resp.read().decode("utf-8"))
+    require(reg_second.get("created") is True, f"Expected 2nd character on account 111111 to succeed, got {reg_second}")
+    from test_multiplayer import read_login_character_list
+    hero_chars = read_login_character_list(host, 111111, "secret123")
+    require(sorted(hero_chars) == ["Valiant", "Valiant Second"], f"Expected both characters listed, got {hero_chars}")
     reg_req2 = urllib.request.Request(
         f"http://{host}:{http_port}/api/register",
-        data=json.dumps({"account": 111111, "password": "secret123", "name": "PaladinHero"}).encode("utf-8"),
+        data=json.dumps({"account": 111112, "password": "secret123", "name": "PaladinHero"}).encode("utf-8"),
         headers={"Content-Type": "application/json", "Accept": "application/json"},
         method="POST",
     )
     with urllib.request.urlopen(reg_req2, timeout=2.0) as resp:
         reg_res2 = json.loads(resp.read().decode("utf-8"))
-    require(reg_res2.get("created") is True, f"Expected 2nd character on account 111111 to succeed, got {reg_res2}")
+    require(reg_res2.get("created") is True, f"Expected 'PaladinHero' on account 111112 to succeed, got {reg_res2}")
     pal_cid = reg_res2.get("creature_id", 0x10000006)
     require(pal_cid != hero_cid, f"Expected distinct creature_id for 2nd character, got {hex(pal_cid)}")
-    s_pal = ProtocolClient(host, 111111, "secret123", "PaladinHero", pal_cid)
+    s_pal = ProtocolClient(host, 111112, "secret123", "PaladinHero", pal_cid)
     s_pal.connect()
     wait_for_spawn(s_pal)
-    print(f"      OK: Added 2nd character 'PaladinHero' (cid={hex(pal_cid)}) to account 111111 and logged in!")
+    print(f"      OK: Account 111111 lists {hero_chars}; 'PaladinHero' (cid={hex(pal_cid)}) logged in!")
 
     # 10.11 Test Guild System (!createguild, !inviteguild, !joinguild, !setguildrank) & !kills
     print("  10.11 Testing Guild System (!createguild, !inviteguild, !joinguild) & !kills...")
@@ -687,7 +702,7 @@ def test_10_realots_parsers_and_spatial_structures(host, http_port, server_logs)
 
     # 10.14 Test Follow Creature Mode (Client Opcode 0xA2)
     print("  10.14 Testing Follow Creature Mode (0xA2)...")
-    s_pal2 = ProtocolClient(host, 111111, "secret123", "PaladinHero", pal_cid)
+    s_pal2 = ProtocolClient(host, 111112, "secret123", "PaladinHero", pal_cid)
     s_pal2.connect()
     wait_for_spawn(s_pal2)
     send_words(s_pal2, "/tp 32095 32220 7")
@@ -724,7 +739,20 @@ def test_10_realots_parsers_and_spatial_structures(host, http_port, server_logs)
     )
     print("      OK: Scarab Coin (3042) sacrifice on Coal Basin [33293,32741,13] teleported player to Pharaoh Sanctum!")
 
-    # Test MoveTop(Obj1,[dx,dy,dz]) seal portal at [33263,32668,13] -> [33164,32694,14]
+    # Seal portal at [33263,32668,13]: moveuse.dat sends players without the
+    # seven seal quest values (271..277) to [33259,32707,13] ...
+    send_words(s_hero, "/tp 33263 32669 13")
+    drain_session(s_hero, 0.3)
+    s_hero.send(b"\x65")  # Step North onto [33263,32668,13]
+    drain_session(s_hero, 0.4)
+    require(
+        s_hero.pos == (33259, 32707, 13),
+        f"Expected seal portal without quest values to send to (33259, 32707, 13), got {s_hero.pos}",
+    )
+    # ... and players holding all seven into the tomb [33164,32694,14].
+    for quest_id in range(271, 278):
+        send_words(s_hero, "/setquest %d 1" % quest_id)
+    drain_session(s_hero, 0.3)
     send_words(s_hero, "/tp 33263 32669 13")
     drain_session(s_hero, 0.3)
     s_hero.send(b"\x65")  # Step North onto [33263,32668,13]
@@ -762,7 +790,7 @@ def main():
     print("   TIBIAESP BATCH 6 AUTOMATED VERIFICATION SUITE  ")
     print("==================================================")
 
-    for pattern in [
+    for pattern in save_file_patterns([
         os.path.join(REPO_ROOT, "data", "*", "players", "*.dat"),
         os.path.join(REPO_ROOT, "data", "*", "players", "*.tmp"),
         os.path.join(REPO_ROOT, "data", "realots-map", "players", "*.dat"),
@@ -771,7 +799,7 @@ def main():
         os.path.join(REPO_ROOT, "server", "data", "owners.dat"),
         os.path.join(REPO_ROOT, "data", "*", "accounts.dat"),
         os.path.join(REPO_ROOT, "data", "accounts.dat"),
-    ]:
+    ]):
         for p in glob.glob(pattern):
             try:
                 os.remove(p)
@@ -843,7 +871,7 @@ def main():
             except Exception:
                 pass
         t_reader.join(timeout=1.0)
-        for pattern in [
+        for pattern in save_file_patterns([
             os.path.join(REPO_ROOT, "data", "*", "players", "*.dat"),
             os.path.join(REPO_ROOT, "data", "*", "players", "*.tmp"),
             os.path.join(REPO_ROOT, "data", "realots-map", "players", "*.dat"),
@@ -852,7 +880,7 @@ def main():
             os.path.join(REPO_ROOT, "server", "data", "owners.dat"),
             os.path.join(REPO_ROOT, "data", "*", "accounts.dat"),
             os.path.join(REPO_ROOT, "data", "accounts.dat"),
-        ]:
+        ]):
             for p in glob.glob(pattern):
                 try:
                     os.remove(p)

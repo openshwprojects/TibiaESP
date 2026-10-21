@@ -131,12 +131,14 @@ static void bn_double_mod(BigNum* a, const BigNum* n)
 struct MontCtx {
     const BigNum* n;                /* odd modulus */
     uint32_t      n0inv;            /* -n^-1 mod 2^32 */
-    BigNum        rr;               /* R^2 mod n, with R = 2^1024 */
+    int           nl;               /* limbs the modulus uses */
+    BigNum        rr;               /* R^2 mod n, with R = 2^(32*nl) */
 };
 
 static void mont_init(MontCtx* ctx, const BigNum* n)
 {
     ctx->n = n;
+    ctx->nl = (bn_bit_length(n) + 31) / 32;
 
     /* Newton iteration for the inverse of n mod 2^32: each step doubles the
      * number of correct bits, starting from 3 (n*n == 1 mod 8 for odd n). */
@@ -147,9 +149,9 @@ static void mont_init(MontCtx* ctx, const BigNum* n)
     }
     ctx->n0inv = 0u - inv;
 
-    /* rr = 2^(2*1024) mod n, computed by doubling 1 2048 times. */
+    /* rr = R^2 mod n, computed by doubling 1 2*32*nl times. */
     bn_set_u32(&ctx->rr, 1);
-    for (int i = 0; i < 2 * BN_LIMBS * 32; ++i) {
+    for (int i = 0; i < 2 * ctx->nl * 32; ++i) {
         bn_double_mod(&ctx->rr, n);
     }
 }
@@ -158,41 +160,119 @@ static void mont_init(MontCtx* ctx, const BigNum* n)
 static void mont_mul(const MontCtx* ctx, BigNum* r, const BigNum* a, const BigNum* b)
 {
     const uint32_t* n = ctx->n->limb;
+    const int nl = ctx->nl;
     uint32_t t[BN_LIMBS + 2];
     memset(t, 0, sizeof(t));
 
-    for (int i = 0; i < BN_LIMBS; ++i) {
+    for (int i = 0; i < nl; ++i) {
         uint32_t bi = b->limb[i];
         uint64_t c = 0;
         uint64_t s;
 
-        for (int j = 0; j < BN_LIMBS; ++j) {
+        for (int j = 0; j < nl; ++j) {
             s = (uint64_t)t[j] + (uint64_t)a->limb[j] * bi + c;
             t[j] = (uint32_t)s;
             c = s >> 32;
         }
-        s = (uint64_t)t[BN_LIMBS] + c;
-        t[BN_LIMBS] = (uint32_t)s;
-        t[BN_LIMBS + 1] = (uint32_t)(s >> 32);
+        s = (uint64_t)t[nl] + c;
+        t[nl] = (uint32_t)s;
+        t[nl + 1] = (uint32_t)(s >> 32);
 
         uint32_t m = t[0] * ctx->n0inv;
         s = (uint64_t)t[0] + (uint64_t)m * n[0];
         c = s >> 32;
-        for (int j = 1; j < BN_LIMBS; ++j) {
+        for (int j = 1; j < nl; ++j) {
             s = (uint64_t)t[j] + (uint64_t)m * n[j] + c;
             t[j - 1] = (uint32_t)s;
             c = s >> 32;
         }
-        s = (uint64_t)t[BN_LIMBS] + c;
-        t[BN_LIMBS - 1] = (uint32_t)s;
-        t[BN_LIMBS] = t[BN_LIMBS + 1] + (uint32_t)(s >> 32);
+        s = (uint64_t)t[nl] + c;
+        t[nl - 1] = (uint32_t)s;
+        t[nl] = t[nl + 1] + (uint32_t)(s >> 32);
     }
 
     /* t < 2n here; one conditional subtraction finishes the reduction. */
-    memcpy(r->limb, t, BN_BYTES);
-    if (t[BN_LIMBS] != 0 || bn_cmp(r, ctx->n) >= 0) {
+    uint32_t top = t[nl];
+    memset(r->limb, 0, BN_BYTES);
+    memcpy(r->limb, t, (size_t)nl * 4u);
+    if (top != 0 || bn_cmp(r, ctx->n) >= 0) {
         bn_sub(r, r, ctx->n);
     }
+}
+
+/* CRT alternates between p and q, so a few moduli stay prepared. */
+static const MontCtx* mont_context(const BigNum* m)
+{
+    enum { SLOTS = 4 };
+    static MontCtx s_ctx[SLOTS];
+    static BigNum  s_mod[SLOTS];
+    static int     s_used = 0;
+    static int     s_next = 0;
+    for (int i = 0; i < s_used; ++i) {
+        if (bn_cmp(&s_mod[i], m) == 0) {
+            return &s_ctx[i];
+        }
+    }
+    int slot = s_used < SLOTS ? s_used++ : s_next;
+    s_next = (slot + 1) % SLOTS;
+    s_mod[slot] = *m;
+    mont_init(&s_ctx[slot], &s_mod[slot]);
+    return &s_ctx[slot];
+}
+
+int bn_mod_mul(BigNum* r, const BigNum* a, const BigNum* b, const BigNum* m)
+{
+    if ((m->limb[0] & 1u) == 0) {
+        return 0;
+    }
+    const MontCtx* ctx = mont_context(m);
+    BigNum t;
+    mont_mul(ctx, &t, a, b);            /* a*b*R^-1 */
+    mont_mul(ctx, r, &t, &ctx->rr);     /* *R^2*R^-1 = a*b */
+    return 1;
+}
+
+void bn_mul_add_half(BigNum* r, const BigNum* a, const BigNum* b, const BigNum* c)
+{
+    uint32_t t[BN_LIMBS];
+    memcpy(t, a->limb, sizeof(t));
+    for (int i = 0; i < BN_LIMBS / 2; ++i) {
+        uint64_t carry = 0;
+        for (int j = 0; j < BN_LIMBS / 2; ++j) {
+            uint64_t s = (uint64_t)t[i + j] + (uint64_t)b->limb[i] * c->limb[j] + carry;
+            t[i + j] = (uint32_t)s;
+            carry = s >> 32;
+        }
+        for (int k = i + BN_LIMBS / 2; carry != 0 && k < BN_LIMBS; ++k) {
+            uint64_t s = (uint64_t)t[k] + carry;
+            t[k] = (uint32_t)s;
+            carry = s >> 32;
+        }
+    }
+    memcpy(r->limb, t, sizeof(t));
+}
+
+void bn_mod(BigNum* r, const BigNum* a, const BigNum* m)
+{
+    BigNum rem = *a;
+    int shift = bn_bit_length(a) - bn_bit_length(m);
+    for (; shift >= 0; --shift) {
+        /* t = m << shift */
+        BigNum t;
+        bn_zero(&t);
+        int words = shift / 32, bits = shift % 32;
+        for (int i = BN_LIMBS - 1; i >= words; --i) {
+            uint32_t v = m->limb[i - words] << bits;
+            if (bits && i - words - 1 >= 0) {
+                v |= m->limb[i - words - 1] >> (32 - bits);
+            }
+            t.limb[i] = v;
+        }
+        if (bn_cmp(&rem, &t) >= 0) {
+            bn_sub(&rem, &rem, &t);
+        }
+    }
+    *r = rem;
 }
 
 int bn_mod_exp(BigNum* r, const BigNum* base, const BigNum* exp, const BigNum* m)
@@ -201,16 +281,7 @@ int bn_mod_exp(BigNum* r, const BigNum* base, const BigNum* exp, const BigNum* m
         return 0;                   /* Montgomery needs an odd modulus */
     }
 
-    static MontCtx s_cached_ctx;
-    static BigNum  s_cached_mod;
-    static int     s_cached_valid = 0;
-
-    if (!s_cached_valid || bn_cmp(&s_cached_mod, m) != 0) {
-        s_cached_mod = *m;
-        mont_init(&s_cached_ctx, &s_cached_mod);
-        s_cached_valid = 1;
-    }
-    const MontCtx* ctx = &s_cached_ctx;
+    const MontCtx* ctx = mont_context(m);
 
     BigNum a = *base;
     if (bn_cmp(&a, m) >= 0) {

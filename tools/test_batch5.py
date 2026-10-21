@@ -28,6 +28,7 @@ import threading
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from test_state import save_file_patterns
 from test_game import (
     GAME_PORT,
     move_thing,
@@ -575,10 +576,16 @@ def test_field_runes_and_magic_walls(host):
     require(fb_src is not None, f"Fire bomb rune not found (inv: {s1.inventory}, cont: {s1.containers})")
     s1.send(use_item_ex(fb_src, 3192, fb_src[2], bomb_pos, 0, 0))
     drain_session(s1, 0.5)
-    bomb_items = s1.tile_things.get(bomb_pos, [])
-    has_fire = any(t[0] == "item" and (t[1] == 2118 or t[1] == 2119) for t in bomb_items)
-    require(has_fire, f"Expected Fire Field (2118) at {bomb_pos}, got {bomb_items}")
-    print(f"      OK: Fire Bomb successfully created fire field at {bomb_pos}!")
+    # The 3x3 area skips tiles that refuse fields (e.g. an Unlay fir tree),
+    # so look for fire anywhere in the bomb's area.
+    area = [(bomb_pos[0] + dx, bomb_pos[1] + dy, bomb_pos[2])
+            for dx in (-1, 0, 1) for dy in (-1, 0, 1)]
+    fire_tiles = [p for p in area
+                  if any(t[0] == "item" and t[1] in (2118, 2119)
+                         for t in s1.tile_things.get(p, []))]
+    require(len(fire_tiles) >= 2,
+            f"Expected Fire Fields (2118) around {bomb_pos}, got {[(p, s1.tile_things.get(p)) for p in area]}")
+    print(f"      OK: Fire Bomb created {len(fire_tiles)} fire fields around {bomb_pos}!")
 
     send_words(s1, "/tp 32097 32219 7")
     drain_session(s1, 0.2)
@@ -651,11 +658,11 @@ def main():
     print("==================================================")
 
     # Clean up test accounts data so each test run starts fresh
-    for pattern in [
+    for pattern in save_file_patterns([
         os.path.join(REPO_ROOT, "data", "*", "players", "*.dat"),
         os.path.join(REPO_ROOT, "data", "*", "players", "*.tmp"),
         os.path.join(REPO_ROOT, "data", "realots-map", "players", "*.dat"),
-    ]:
+    ]):
         for p in glob.glob(pattern):
             try:
                 os.remove(p)

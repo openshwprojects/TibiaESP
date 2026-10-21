@@ -17,6 +17,7 @@ import threading
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from test_state import save_file_patterns
 from test_multiplayer import (
     ProtocolClient,
     require,
@@ -531,11 +532,11 @@ def main():
     server_logs = []
 
     if not external_server:
-        for pattern in [
+        for pattern in save_file_patterns([
             os.path.join(REPO_ROOT, "data", "*", "players", "*.dat"),
             os.path.join(REPO_ROOT, "data", "*", "players", "*.tmp"),
             os.path.join(REPO_ROOT, "data", "realots-map", "players", "*.dat"),
-        ]:
+        ]):
             for p in glob.glob(pattern):
                 try:
                     os.remove(p)

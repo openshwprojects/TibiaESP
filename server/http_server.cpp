@@ -6,6 +6,7 @@
 #include "http_server.h"
 #include "player_store.h"
 #include "houses.h"
+#include "perf.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -574,6 +575,24 @@ static void handle_get_root(HttpClient* client)
     net_send_all(client->sock, (const uint8_t*)s_dashboard_html, (int)html_len, CLIENT_SEND_TIMEOUT_MS);
 }
 
+/* GET /api/perf: the section profiler as plain text; ?reset=1 restarts it. */
+static void handle_get_perf(HttpClient* client, int reset)
+{
+    static char report[2048];
+    int n = perf_report(report, (int)sizeof(report));
+    if (n < 0) n = 0;
+    if (n >= (int)sizeof(report)) n = (int)sizeof(report) - 1;
+    if (reset) {
+        perf_reset();
+    }
+    char header[160];
+    int hn = snprintf(header, sizeof(header),
+                      "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\n"
+                      "Content-Length: %d\r\nConnection: close\r\n\r\n", n);
+    net_send_all(client->sock, (const uint8_t*)header, hn, CLIENT_SEND_TIMEOUT_MS);
+    net_send_all(client->sock, (const uint8_t*)report, n, CLIENT_SEND_TIMEOUT_MS);
+}
+
 static void handle_get_status(HttpServer* srv, HttpClient* client)
 {
 #if defined(ESP_PLATFORM) || defined(ARDUINO) || defined(ESP32)
@@ -869,7 +888,15 @@ static void handle_post_register(HttpServer* srv, HttpClient* client, const char
 
     char err[128];
     err[0] = '\0';
-    const AccountRecord* rec = account_create((uint32_t)acc_num, password, name, err, sizeof(err));
+    const AccountRecord* rec = 0;
+    if (acc_num < 1 || acc_num > (int64_t)0xFFFFFFFFu) {
+        /* never let an out-of-range number wrap onto an existing account */
+        snprintf(err, sizeof(err), "Account number must be between 1 and 4294967295.");
+    } else if (npc_catalog_find_name(name) || monster_catalog_find_name(name)) {
+        snprintf(err, sizeof(err), "This name belongs to a creature of the world.");
+    } else {
+        rec = account_create((uint32_t)acc_num, password, name, err, sizeof(err));
+    }
     if (rec && srv && srv->world) {
         initialize_character(srv->world, rec->player_index);
         player_store_save(srv->world, rec->player_index);
@@ -981,6 +1008,8 @@ void http_server_client_readable(HttpServer* srv, int client_idx)
             handle_get_root(client);
         } else if (strcmp(path, "/api/status") == 0 || strcmp(path, "/status") == 0) {
             handle_get_status(srv, client);
+        } else if (strncmp(path, "/api/perf", 9) == 0 && (path[9] == 0 || path[9] == '?')) {
+            handle_get_perf(client, strstr(path, "reset=1") != 0);
         } else if (strcmp(path, "/favicon.ico") == 0) {
             handle_no_content(client);
         } else {

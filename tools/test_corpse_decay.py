@@ -509,12 +509,13 @@ class CorpseDecayTests(unittest.TestCase):
                 SERVER_ROOT / "netmsg.cpp",
                 SERVER_ROOT / "fluids.cpp",
                 SERVER_ROOT / "miniz.c",
+                SERVER_ROOT / "net.cpp",
             )
             command = [
                 str(compiler), "-std=c++98", "-O2", "-Wall", "-Wextra",
                 "-pedantic", "-I", str(SERVER_ROOT), str(harness),
                 *(str(source) for source in sources), "-o", str(executable),
-            ]
+            ] + (["-lws2_32"] if os.name == "nt" else [])
             compiled = subprocess.run(
                 command, check=False, env=environment,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
@@ -579,15 +580,15 @@ class CorpseDecayTests(unittest.TestCase):
         )
         self.assertEqual(
             self.values["rat_first"],
-            (1, 3995, 255, second, 0, 0, 0),
+            (1, 3995, 0xFFFF, second, 0, 0, 0),
         )
         self.assertEqual(
             self.values["rat_second"],
-            (1, 3996, 255, third, 0),
+            (1, 3996, 0xFFFF, third, 0),
         )
         self.assertEqual(
             self.values["rat_removed"],
-            (2, 0, 255, 0, 0),
+            (2, 0, 0xFFFF, 0, 0),
         )
 
     def test_equal_capacity_dragon_stages_preserve_complete_tree(self):
@@ -604,7 +605,7 @@ class CorpseDecayTests(unittest.TestCase):
         )
         self.assertEqual(
             self.values["dragon_removed"],
-            (2, 0, 255, 0, 0, 0, 0),
+            (2, 0, 0xFFFF, 0, 0, 0, 0),
         )
 
     def test_smaller_target_capacity_releases_truncated_tail(self):
@@ -619,7 +620,7 @@ class CorpseDecayTests(unittest.TestCase):
         third = second + 1200 * 1000
         self.assertEqual(
             self.values["carried_first"],
-            (first, 1, 1, 1, 3995, 255, second, 0, 1),
+            (first, 1, 1, 1, 3995, 0xFFFF, second, 0, 1),
         )
         self.assertEqual(
             self.values["carried_second"],
@@ -635,13 +636,13 @@ class CorpseDecayTests(unittest.TestCase):
         # must be the transformed plain corpse, never stale sprite 3994.
         self.assertEqual(
             self.values["carried_wire_first"],
-            (1, 2854, 1, 3995, 0, 1, 254),
+            (1, 2854, 1, 3995, 0, 1, 0xFFFE),
         )
         # Final removal compacts the backing container. A full state refresh
         # consequently writes the same open parent with zero children.
         self.assertEqual(
             self.values["carried_wire_removed"],
-            (1, 2854, 0, 0, 0, 1, 254),
+            (1, 2854, 0, 0, 0, 1, 0xFFFE),
         )
 
     def test_deadline_comparison_survives_uint32_wraparound(self):

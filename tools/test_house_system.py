@@ -48,6 +48,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from test_state import save_file_patterns
 from test_game import (
     GAME_PORT,
     use_item,
@@ -313,22 +314,17 @@ def main():
     print("    TIBIAESP HOUSE SYSTEM VERIFICATION TEST       ")
     print("==================================================")
 
-    for p in [
+    for pattern in save_file_patterns([
         os.path.join(REPO_ROOT, "data", "owners.dat"),
         os.path.join(REPO_ROOT, "data", "realots-map", "owners.dat"),
         os.path.join(REPO_ROOT, "data", "realots-map", "dat", "owners.dat"),
-    ]:
-        if os.path.exists(p):
+        os.path.join(REPO_ROOT, "data", "*", "players", "*.dat"),
+    ]):
+        for p in glob.glob(pattern):
             try:
                 os.remove(p)
             except OSError:
                 pass
-
-    for p in glob.glob(os.path.join(REPO_ROOT, "data", "*", "players", "*.dat")):
-        try:
-            os.remove(p)
-        except OSError:
-            pass
 
     proc = subprocess.Popen(
         [SERVER_EXE],

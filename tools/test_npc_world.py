@@ -19,7 +19,6 @@ from test_multiplayer import (  # pylint: disable=wrong-import-position
 )
 
 
-CIPFRIED_ID = 0x40010004
 CIPFRIED_HOME = (32097, 32217, 7)
 
 
@@ -48,7 +47,10 @@ def main():
         require(stats_are(client, MAX_HEALTH, MAX_MANA),
                 "unexpected initial player stats")
 
-        cipfried = client.creatures.get(CIPFRIED_ID)
+        # NPC ids follow the spatially sorted world-wide NPC index, so the
+        # NPC is identified by its source name rather than a fixed id.
+        cipfried = next((c for cid, c in client.creatures.items()
+                         if c.get("name") == "Cipfried" and cid >= 0x40000000), None)
         require(cipfried is not None,
                 "Cipfried is absent from the initial map description")
         require(cipfried["name"] == "Cipfried",

@@ -624,6 +624,11 @@ int monster_home_catalog_init(const char* map_root)
                       line_number);
             return 0;
         }
+        /* Homes outside the 16-bit world cannot exist on any map; skip
+         * them before their other fields are judged. */
+        if (x > 65535u || y > 65535u) {
+            continue;
+        }
         if (race > 65535u || z > 15u || maximum == 0 || regeneration == 0) {
             fclose(file);
             invalidate_home_catalog();

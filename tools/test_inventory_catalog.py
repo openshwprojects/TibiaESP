@@ -387,8 +387,9 @@ class InventoryCatalogTests(unittest.TestCase):
             str(SERVER_ROOT / "world_map.cpp"),
             str(SERVER_ROOT / "netmsg.cpp"),
             str(SERVER_ROOT / "fluids.cpp"),
-            str(SERVER_ROOT / "miniz.c"), "-o", str(executable),
-        ]
+            str(SERVER_ROOT / "miniz.c"), str(SERVER_ROOT / "net.cpp"),
+            "-o", str(executable),
+        ] + (["-lws2_32"] if os.name == "nt" else [])
         subprocess.run(command, check=True, env=environment,
                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         completed = subprocess.run(

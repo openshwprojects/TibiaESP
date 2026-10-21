@@ -242,6 +242,9 @@ struct GameSession {
     char     peer_ip[32];
     uint32_t key[4];
     uint8_t  recv_buffer[MAX_PACKET_IN + 2];
+    /* Pending output: payload at out_pending + 4, sealed in place. */
+    uint8_t  out_pending[GAME_OUT_COALESCE_BYTES + 4 + 8];
+    uint16_t out_pending_len;
     uint16_t recv_used;              /* partial TCP frame bytes retained */
     uint16_t recv_expected;          /* outer header + body, or zero */
 
@@ -315,6 +318,9 @@ struct GameSession {
     uint8_t  trade_from_stackpos;
     uint8_t  trade_count;
 
+    uint8_t  icons_sent;             /* last 0xA2 byte this client got */
+    uint8_t  icons_sent_valid;
+    uint8_t  outfit_invisible_shown; /* spectators last saw invisibility */
     uint8_t  joined_channels_mask;   /* public channels 0..7 (CHANNEL_*) */
     uint8_t  owns_private_channel;   /* "<name>'s Channel" is open */
     uint64_t private_invited_mask;   /* owner: session slots invited */
@@ -446,6 +452,15 @@ void game_session_tick(GameSession* s, uint32_t now_ms);
 /* World-owned timers (monster AI/combat and map transformations) run once
  * per main-loop iteration, never once per connected session. */
 void game_world_tick(GameWorld* world, uint32_t now_ms);
+/* Answer a game login that found every session slot taken with CipSoft's
+ * waiting-list packet (0x16). Returns the sealed frame length or 0. */
+int game_login_waiting_list(const uint8_t* in, int inlen, uint8_t* out,
+                            int outcap, const char* peer_ip);
+/* Send every player's coalesced output; call once per main-loop round. */
+void game_world_flush(GameWorld* world);
+/* Per-action trace lines (steps, speech, containers, spawns). */
+void game_set_trace_logging(int enabled);
+int  game_trace_logging(void);
 int  game_world_timeout_ms(const GameWorld* world, uint32_t now_ms);
 
 /* Milliseconds until the next timer needs service, for select(). */
