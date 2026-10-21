@@ -27,7 +27,8 @@ import heapq
 import json
 import math
 import random
-from collections import defaultdict
+import zlib
+from collections import defaultdict, deque
 from pathlib import Path
 
 import gen_world as gw
@@ -168,12 +169,15 @@ class TerrainRules:
         self.single = data["single_rules"]
         self.class_of = {int(k): v for k, v in data["class_of"].items()}
         self.variants = {}
+        names = {i: t.name for i, t in load_objects(ROOT / "data" / "espgard" / "dat" / "objects.srv").items()}
         for cls, pairs in data["variants"].items():
             total = float(sum(n for _, n in pairs))
             # only grounds that really are common inside the terrain count as
             # plain variants; rare ones (a lone cave-wall ground inside rock)
-            # must not wash out the learned edge grounds
-            pairs = [(g, n) for g, n in pairs if n / total >= 0.012]
+            # must not wash out the learned edge grounds, and only those that
+            # are the same ground (sand, not the sandstone floor of a tomb)
+            main = names.get(pairs[0][0])
+            pairs = [(g, n) for g, n in pairs if n / total >= 0.012 and names.get(g) == main]
             ids = [g for g, _ in pairs]
             weights = [n for _, n in pairs]
             self.variants[cls] = (ids, weights, set(ids))
@@ -186,7 +190,7 @@ class TerrainRules:
             return None
         ids, weights, _ = entry
         # deterministic per tile, so re-rendering a region is stable
-        r = random.Random((x * 73856093) ^ (y * 19349663) ^ hash(cls))
+        r = random.Random((x * 73856093) ^ (y * 19349663) ^ zlib.crc32(cls.encode()))
         return r.choices(ids, weights)[0]
 
     def cap(self, cls, neigh):
@@ -290,6 +294,7 @@ class World:
         self.caves = {z: Grid() for z in range(8, 15)}
         self.cave_style = {z: {} for z in range(8, 15)}
         self.area_nodes = []
+        self.spawn_marks = set()         # reserved only to keep trees off spawn points
         self.stair_links = []            # (x, y, z_top): stairs down, stairs up below
         self.ladder_links = []           # (x, y, z_bot): ladder up, grate above
         style_path = Path(__file__).with_name("style_rules.json")
@@ -430,8 +435,8 @@ class World:
                     self.surface.set(x, y, cls)
                     self.forest[(x, y)] = 0.3
                     continue
-                if e < sea + 0.025 and biome != SNOW:
-                    cls = SAND                                   # beaches
+                if e < sea + 0.025 and biome == SAND:
+                    cls = SAND                                   # desert beaches
                 if biome == SWAMP and n.fbm(x / 9.0 + 700, y / 9.0 + 700, 3) > 0.58 and e > sea + 0.03:
                     cls = SWAMP                                  # bog pools
                 ridge = 1.0 - abs(2.0 * n.fbm(x / 46.0 + 200, y / 46.0 + 200, 4) - 1.0)
@@ -445,12 +450,60 @@ class World:
                     cls = ICE if biome == SNOW else WATER
                 self.surface.set(x, y, cls)
                 self.forest[(x, y)] = n.fbm(x / 24.0 + 500, y / 24.0 + 500, 4)
+        self.shape_coast()
         # swamp never touches a mountain: the CipSoft map has no edge pieces
         # for that seam, so keep a grass margin between them
         for (x, y), cls in list(self.surface.cells.items()):
             if cls == SWAMP and any(self.surface.get(x + dx, y + dy) == MOUNTAIN
                                     for dx in range(-2, 3) for dy in range(-2, 3)):
                 self.surface.set(x, y, GRASS)
+
+    def shape_coast(self):
+        """Smooth the sea's edge (lone teeth of land and notches of water
+        make neighbourhoods CipSoft never drew, which render as hard
+        squares) and give the sea a beach at least two tiles wide."""
+        g = self.surface
+        sea = set()
+        queue = deque([(X_MIN, Y_MIN)])
+        sea.add((X_MIN, Y_MIN))
+        while queue:
+            x, y = queue.popleft()
+            for dx, dy in DIRS4:
+                n = (x + dx, y + dy)
+                if n not in sea and X_MIN <= n[0] <= X_MAX and Y_MIN <= n[1] <= Y_MAX and g.get(*n) == WATER:
+                    sea.add(n)
+                    queue.append(n)
+        for _ in range(3):
+            to_sea, to_land = [], []
+            edge = set()
+            for (x, y) in sea:
+                for dx, dy in DIRS8:
+                    n = (x + dx, y + dy)
+                    if n not in sea and X_MIN < n[0] < X_MAX and Y_MIN < n[1] < Y_MAX:
+                        edge.add(n)
+                        edge.add((x, y))
+            for p in edge:
+                wet = sum(1 for dx, dy in DIRS8 if (p[0] + dx, p[1] + dy) in sea)
+                if p not in sea and wet >= 5 and g.get(*p) != MOUNTAIN:
+                    to_sea.append(p)
+                elif p in sea and wet <= 3:
+                    land = [g.get(p[0] + dx, p[1] + dy) for dx, dy in DIRS8 if (p[0] + dx, p[1] + dy) not in sea]
+                    land = [c for c in land if c not in (MOUNTAIN, None)] or [SAND]
+                    to_land.append((p, max(set(land), key=land.count)))
+            for p in to_sea:
+                g.set(p[0], p[1], WATER)
+                sea.add(p)
+            for p, cls in to_land:
+                g.set(p[0], p[1], cls)
+                sea.discard(p)
+        # desert beaches at least two tiles wide (elsewhere grass meets the
+        # sea with an earthy shore, as on Rookgaard)
+        for (x, y) in list(g.cells):
+            c = g.get(x, y)
+            if c in (GRASS, SNOW) and self.biome.get((x, y)) == SAND and \
+                    any((x + dx, y + dy) in sea for dx in range(-2, 3) for dy in range(-2, 3)):
+                g.set(x, y, SAND)
+        self.sea = sea
 
     def carve_river(self, start, rng):
         """Walk downhill from start to the sea, meandering."""
@@ -524,9 +577,12 @@ class World:
             for tx, ty in tiles:
                 c = self.surface.get(tx, ty)
                 if c in (WATER, ICE, SWAMP):
+                    if (tx, ty) != (x, y):
+                        continue                # only the road itself bridges water
                     self.bridges.add((tx, ty))
                 elif c != MOUNTAIN and (tx, ty) not in self.reserved and \
-                        priority.get(c, 0) < priority[cls]:
+                        priority.get(c, 0) < priority[cls] and not (c == SAND and cls == DIRT):
+                    # (desert tracks stay sand: no dirt road crosses a desert)
                     self.surface.set(tx, ty, cls)
                 self.roads.add((tx, ty))
         return path
@@ -1225,11 +1281,18 @@ class World:
     def connect_trail(self, top, goal=None):
         """A dirt trail from top to the nearest road (or to goal)."""
         if goal is None:
-            candidates = [r for r in self.roads if abs(r[0] - top[0]) + abs(r[1] - top[1]) < 90]
-            if not candidates:
-                return
-            goal = min(candidates, key=lambda r: abs(r[0] - top[0]) + abs(r[1] - top[1]))
-        path = astar(top, goal, self.road_cost, limit=40000)
+            # road tiles a trail can actually step onto, nearest first
+            candidates = sorted((r for r in self.roads if abs(r[0] - top[0]) + abs(r[1] - top[1]) < 90
+                                 and self.road_cost(*r) is not None),
+                                key=lambda r: abs(r[0] - top[0]) + abs(r[1] - top[1]))
+            goals = candidates[:1] + candidates[8:9] + candidates[30:31]
+        else:
+            goals = [goal]
+        path = None
+        for goal in goals:
+            path = astar(top, goal, self.road_cost, limit=40000)
+            if path:
+                break
         if not path:
             print("    trail from %s: no route" % (top,))
             return
@@ -1243,9 +1306,9 @@ class World:
                         self.bridges.add((x, y))
                     else:
                         continue
-                elif c in (GRASS, SAND, SNOW, "rock soil"):
+                elif c in (GRASS, SNOW, "rock soil"):
                     self.surface.set(x, y, DIRT)
-                elif c not in (DIRT, COBBLE):
+                elif c not in (DIRT, COBBLE, SAND):
                     continue
                 self.roads.add((x, y))
 
@@ -1318,6 +1381,7 @@ class World:
                     self.wb.add_spawn(self.race(mname), x, y, z, radius=4,
                                       count=min(3, max(1, count // 2)), regen=rng.randint(60, 120))
                     self.reserved.add((x, y))
+                    self.spawn_marks.add((x, y))
                     break
 
     def land_point(self, near, want=(GRASS, SAND, SNOW, DIRT), max_r=40):
@@ -1364,6 +1428,9 @@ class World:
             wb.set_ground(x, y, 7, 1771)
             wb.items[7].pop((x, y), None)
             wb.protected[7].add((x, y))
+        for (x, y), gid in list(wb.grounds[7].items()):
+            if gid == 622:
+                wb.set_ground(x, y, 7, rules.variant(WATER, x, y) or 4608)
         # mountain body at an edge the learned rules never saw (next to a
         # swamp, say) has nothing to paint it and no cap above: it would show
         # as a black hole in the client, so it gets the plain 1x1 rock
@@ -1530,6 +1597,8 @@ class World:
         }
         for k, p in places.items():
             places[k] = self.land_point(p, want=(GRASS, SAND, SNOW))
+        # the elves live in green woods, not on the edge of the snow
+        places["elves"] = self.land_point((32130, 32150), want=(GRASS,))
         self.places = places
         print("  [world2] rivers & roads ...")
         for start in ((31975, 32080), (31915, 32235)):
@@ -1547,6 +1616,7 @@ class World:
         self.build_sewers()
         self.build_areas()
         self.build_underground()
+        self.fill_empty_land()
         print("  [world2] rendering ...")
         self.render_surface()
         self.render_caves()
@@ -1696,7 +1766,7 @@ class World:
             ang = k * math.pi / 4
             t = (int(round(ex_ + math.cos(ang) * 4)), int(round(ey_ + math.sin(ang) * 4)))
             if self.surface.get(*t) in (GRASS, DIRT) and t not in self.reserved:
-                self.later_items.append((t[0], t[1], 7, 1996))
+                self.later_items.append((t[0], t[1], 7, (1791, 1772, 1773)[k % 3]))
                 self.reserved.add(t)
         # -- ruins scattered in the wilds
         landmarks = {name: [x, y, 7] for name, (x, y) in p.items()}
@@ -1751,6 +1821,200 @@ class World:
                     self.later_items.append((x, y, 7, rng.choice([3696, 3696, 3639, 2547, 3640])))
                     self.reserved.add((x, y))
 
+    # ------------------------------------------------------------ points of interest
+
+    TREES = [3614, 3617, 3616, 3621, 3619, 3615, 3622, 3620, 3618, 3626]
+    FLOWERS = [3654, 3657, 3656, 3654, 3699]
+    STONES = [1772, 1773, 1774, 1775, 1776, 1777, 1791]
+    CACTI = [3637, 3638, 3641, 3642, 3643, 3644, 3697]
+    REEDS = [3688, 3689, 3690, 3693, 3685]
+
+    def emptiness(self):
+        """Chebyshev distance of every open land tile to the nearest thing
+        of interest: a structure, road, fence, shore, mountain or POI."""
+        land = (GRASS, SAND, SNOW)
+        far = {}
+        queue = deque()
+        for p, cls in self.surface.cells.items():
+            if cls not in land or (p in self.reserved and p not in self.spawn_marks) or \
+                    p in self.roads or p in self.wb.fences[7]:
+                far[p] = 0
+                queue.append(p)
+            else:
+                far[p] = 10 ** 6
+        self._relax(far, queue)
+        return far
+
+    def _relax(self, far, queue):
+        while queue:
+            x, y = queue.popleft()
+            d = far[(x, y)] + 1
+            for dx, dy in DIRS8:
+                n = (x + dx, y + dy)
+                if far.get(n, 0) > d:
+                    far[n] = d
+                    queue.append(n)
+
+    def fill_empty_land(self, radius=7, max_pois=160):
+        """Wide stretches of bare land get something to find: groves,
+        ponds, boulders, camps, wells, knolls, graves and meadows on grass;
+        cactus fields, ruins and bones in the desert; snowy groves and frozen
+        ponds in the north. The emptiest spot is filled first until no open
+        disc wider than about two screens is left - some open plain stays."""
+        rng = self.rng
+        far = self.emptiness()
+        land = [d for d in far.values() if 0 < d < 10 ** 6]
+        print("    emptiness before: widest open disc radius %d, %d tiles farther than %d" % (
+            max(land), sum(1 for d in land if d > radius), radius))
+        counts = defaultdict(int)
+        landmarks = self.layout.setdefault("landmarks", {})
+        for _ in range(max_pois):
+            p, d = max(far.items(), key=lambda kv: kv[1] if kv[1] < 10 ** 6 else -1)
+            if d <= radius:
+                break
+            biome = self.biome.get(p, GRASS)
+            cls = self.surface.get(*p)
+            if cls == SAND:
+                kinds = ["cactus field", "sandstone ruin", "bone field", "oasis pond"]
+            elif cls == SNOW:
+                kinds = ["snowy grove", "frozen pond", "boulders", "frost camp"]
+            elif biome == SWAMP:
+                kinds = ["pond", "grove", "boulders", "witch hut"]
+            else:
+                kinds = ["grove", "pond", "boulders", "stone circle", "camp", "well", "knoll",
+                         "graves", "meadow", "wolf den", "grove", "meadow"]
+            kind = rng.choice(kinds)
+            cells = self.place_poi(kind, p)
+            if not cells:
+                cells = {p}
+            counts[kind] += 1
+            landmarks["%s %d" % (kind, counts[kind])] = [p[0], p[1], 7]
+            queue = deque()
+            for c in cells:
+                self.reserved.add(c)
+                if far.get(c, 0) != 0:
+                    far[c] = 0
+                    queue.append(c)
+            self._relax(far, queue)
+        land = [d for d in far.values() if 0 < d < 10 ** 6]
+        print("    points of interest: %s; widest open disc now radius %d" % (
+            ", ".join("%d %s" % (n, k) for k, n in sorted(counts.items())), max(land) if land else 0))
+
+    def place_poi(self, kind, p):
+        """Lay out one point of interest around p; returns the tiles it
+        took. Items go in after rendering (later_items)."""
+        rng, later = self.rng, self.later_items
+        x0, y0 = p
+        took = set()
+
+        def free(c):
+            return self.surface.get(*c) in (GRASS, SAND, SNOW) and c not in self.reserved and \
+                c not in self.roads and c not in took
+
+        def put(c, item):
+            if free(c):
+                later.append((c[0], c[1], 7, item))
+                took.add(c)
+                return True
+            return False
+
+        def ring(r):
+            return [(x0 + dx, y0 + dy) for dy in range(-r, r + 1) for dx in range(-r, r + 1)
+                    if dist((x0 + dx, y0 + dy), p) <= r + 0.3]
+
+        def spawn(name, count, r=4):
+            self.wb.add_spawn(self.race(name), x0, y0, 7, radius=r, count=count, regen=rng.randint(90, 200))
+
+        if kind in ("grove", "snowy grove"):
+            trees = [3609, 3609, 3608, 3682] if kind == "snowy grove" else self.TREES
+            for c in ring(4):
+                if rng.random() < 0.38 and all(free(n) for n in ((c[0] - 1, c[1]), (c[0], c[1] - 1))):
+                    put(c, rng.choice(trees))
+                elif rng.random() < 0.12:
+                    put(c, rng.choice([3681, 3699] if kind == "grove" else [3682]))
+        elif kind in ("pond", "frozen pond", "oasis pond"):
+            water = ICE if kind == "frozen pond" else WATER
+            r = rng.randint(2, 3)
+            for c in ring(r + 1):
+                if not free(c):
+                    continue
+                if dist(c, p) <= r - 0.2 + self.noise.value(c[0] / 2.0, c[1] / 2.0):
+                    self.surface.set(c[0], c[1], water)
+                    took.add(c)
+            for c in ring(r + 2):
+                if free(c) and any(self.surface.get(c[0] + dx, c[1] + dy) == water for dx, dy in DIRS4):
+                    if kind == "oasis pond" and rng.random() < 0.3:
+                        put(c, rng.choice([3639, 3640, 2547]))
+                    elif kind == "pond" and rng.random() < 0.3:
+                        put(c, rng.choice(self.REEDS))
+        elif kind == "boulders":
+            for c in ring(3):
+                if rng.random() < 0.3:
+                    put(c, rng.choice(self.STONES))
+            put((x0 + 1, y0 + 1), 3623)
+        elif kind == "stone circle":
+            for k in range(8):
+                ang = k * math.pi / 4
+                put((int(round(x0 + math.cos(ang) * 3)), int(round(y0 + math.sin(ang) * 3))), (1791, 1772, 1773)[k % 3])
+            put(p, 2031)
+        elif kind in ("camp", "frost camp"):
+            put(p, 1998)
+            for dx, dy in ((-2, 0), (2, 0), (0, -2), (0, 2)):
+                put((x0 + dx, y0 + dy), rng.choice(self.STONES))
+            put((x0 + 2, y0 + 2), 2563)
+            if kind == "camp":
+                spawn(rng.choice(["bandit", "smuggler", "wild warrior", "hunter"]), 3)
+            else:
+                spawn("frost troll", 3)
+        elif kind == "well":
+            put(p, 1931)
+            put((x0 + 2, y0), 2524)
+            for c in ring(3):
+                if rng.random() < 0.15:
+                    put(c, rng.choice(self.FLOWERS))
+        elif kind == "knoll":
+            # a little rocky hill, rendered with the learned mountain edges
+            for c in ring(5):
+                if free(c) and dist(c, p) <= 2.2 + self.noise.value(c[0] / 2.5 + 9, c[1] / 2.5) * 2.2:
+                    self.surface.set(c[0], c[1], MOUNTAIN)
+                    took.add(c)
+            for c in ring(7):
+                if free(c) and not self.near_mountain(c) and rng.random() < 0.08:
+                    put(c, rng.choice(self.STONES))
+        elif kind == "graves":
+            for k in range(rng.randint(3, 5)):
+                put((x0 - 2 + 2 * (k % 3), y0 - 1 + 2 * (k // 3)), 1988 if k % 2 else 1989)
+            put((x0 + 3, y0 - 2), 3623)
+        elif kind == "meadow":
+            for c in ring(4):
+                if rng.random() < 0.28:
+                    put(c, rng.choice(self.FLOWERS))
+        elif kind == "wolf den":
+            for c in ring(2):
+                if c != p and rng.random() < 0.35:
+                    put(c, rng.choice(self.STONES + [2563]))
+            spawn(rng.choice(["wolf", "wolf", "bear", "war wolf"]), 3)
+        elif kind == "witch hut":
+            lot = self.hut(p, 5, 4, gw.W_FRAME, gw.G_WOOD, "tiled", search=6)
+            if lot:
+                took.update((x, y) for y in range(lot[1] - 1, lot[3] + 2) for x in range(lot[0] - 1, lot[2] + 2))
+                spawn("witch", 2)
+        elif kind == "cactus field":
+            for c in ring(4):
+                if rng.random() < 0.22:
+                    put(c, rng.choice(self.CACTI))
+            spawn(rng.choice(["scorpion", "cobra", "hyena"]), 2)
+        elif kind == "sandstone ruin":
+            for c in ring(3):
+                if rng.random() < 0.25:
+                    put(c, rng.choice([2188, 2190, 1796, 1796, 2563]))
+        elif kind == "bone field":
+            for c in ring(3):
+                if rng.random() < 0.2:
+                    put(c, rng.choice([2563, 3698, 1772]))
+            spawn(rng.choice(["scorpion", "larva"]), 3)
+        return took
+
     def wildlife(self):
         """Animals and wanderers on a loose grid over every biome."""
         rng = self.rng
@@ -1782,6 +2046,7 @@ class World:
                 self.wb.add_spawn(self.race(name), x, y, 7, radius=5, count=count,
                                   regen=rng.randint(60, 150))
                 self.reserved.add((x, y))           # no tree on the spawn point
+                self.spawn_marks.add((x, y))
                 placed += 1
         print("    wildlife: %d spawn points" % placed)
 

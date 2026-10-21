@@ -27,10 +27,12 @@ MAP_DIR = ROOT / "data" / "realots-map" / "origmap"
 OUT = Path(__file__).with_name("terrain_rules.json")
 
 # (min sx, max sx, min sy, max sy) regions to learn from: Rookgaard, Thais,
-# Carlin, Kazordoon, Ab'Dendriel, the plains between them and their caves.
+# Carlin, Kazordoon, Ab'Dendriel, the plains between them and their caves,
+# and the desert coasts of Darashia and Ankrahmun.
 REGIONS = [
     (997, 1006, 1001, 1010),
     (1000, 1022, 978, 1008),
+    (1030, 1041, 1011, 1028),
 ]
 FLOORS = (7, 8, 9, 10, 11)
 DIRS = ((0, -1), (1, 0), (0, 1), (-1, 0), (-1, -1), (1, -1), (1, 1), (-1, 1))
@@ -81,9 +83,15 @@ def main():
             return False
         flags = item.flags
         # natural fixed scenery: trees, bushes, stones, flowers, stalagmites...
-        return "Unmove" in flags and not ({"Container", "Chest", "Door", "Bed"} & flags) and \
+        # nothing that moves you between floors, burns, triggers or is used
+        # (ramps, stairs, fields, cots), and no furniture or puddles
+        return "Unmove" in flags and \
+            not ({"Container", "Chest", "Door", "Bed", "CollisionEvent", "UseEvent"} & flags) and \
             not any(w in item.name for w in ("wall", "door", "window", "counter", "table",
-                                             "chair", "lamp", "sign", "fence", "railing"))
+                                             "chair", "lamp", "sign", "fence", "railing", "ramp",
+                                             "stair", "ladder", "hole", "grate", "cot", "pool",
+                                             "fire", "field", "gas", "blackboard", "dustbin",
+                                             "altar", "basin", "lever", "switch"))
 
     # the dungeons style_learn.py studies are learned too, so their floors
     # (stone tiles, black marble, lava...) get proper edges against rock
