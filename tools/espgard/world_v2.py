@@ -796,16 +796,22 @@ class World:
                 y += 1 if gy > y else -1
             steps += 1
 
+    UPPER_FLOOR_ROLES = ("tavern", "knight_guild", "paladin_guild", "sorcerer_guild", "druid_guild",
+                         "archive", "bank")
+
     def build_house(self, lot, wall, floor, roof, role):
         wb = self.wb
         x1, y1, x2, y2, side = lot
         door = self.door_pos(lot)
         door_item = 1633 if side in ("N", "S") else 1630
+        upper = role in self.UPPER_FLOOR_ROLES and y2 - y1 >= 4 and x2 - x1 >= 4
         wb.build_room(x1, y1, x2, y2, 7, wall_base=wall, floor_id=floor,
-                      doors=[(door[0], door[1], door_item)], windows=True, roof=roof)
+                      doors=[(door[0], door[1], door_item)], windows=True, roof=None if upper else roof)
         out = self.outside_of(lot, door)
         self.path_to_street(out)
         self.furnish(lot, role)
+        if upper:
+            self.upper_floor(lot, wall, floor, roof, role)
         # a fenced garden behind some homes
         if role == "home" and self.rng.random() < 0.45:
             gy1, gy2 = (y2 + 2, y2 + 5) if side == "N" else (y1 - 5, y1 - 2)
@@ -821,6 +827,39 @@ class World:
                 for y in range(gy1, gy2 + 1):
                     for x in range(x1, x2 + 1):
                         self.reserved.add((x, y))
+
+    def upper_floor(self, lot, wall, floor, roof, role):
+        """A second storey on z6 under its own roof, reached by stairs in the
+        corner away from the door: guest rooms over the tavern, libraries
+        over the guilds and the archive, the strongroom over the bank."""
+        wb = self.wb
+        x1, y1, x2, y2, side = lot
+        wb.build_room(x1, y1, x2, y2, 6, wall_base=wall, floor_id=floor, doors=None,
+                      windows=True, roof=roof)
+        # stairs up at (sx, sy) on z7 lead to (sx, sy - 1) on z6
+        # (east/west doors: the middle column, clear of the NPC and the doorway)
+        sx = x2 - 1 if side in ("N", "S") else (x1 + x2) // 2
+        sy = y2 - 2 if side == "N" else y1 + 2
+        self.stair_links.append((sx, sy, 6))
+        keep = {(sx, sy + d) for d in (-1, 0, 1)}
+        inner = [(x, y) for y in range(y1 + 1, y2) for x in range(x1 + 1, x2)
+                 if all((x + dx, y + dy) not in keep for dx in (-1, 0, 1) for dy in (-1, 0, 1))]
+        north = [(x, y) for (x, y) in inner if y == y1 + 1]
+        if role == "tavern":
+            for (x, y) in north[::2]:
+                if (x, y + 1) in inner:
+                    self.later_items.append((x, y, 6, 2487))
+                    self.later_items.append((x, y + 1, 6, 2488))
+        elif role == "bank":
+            for (x, y) in north[::2]:
+                self.later_items.append((x, y, 6, 2431))
+        else:
+            for k, (x, y) in enumerate(north):
+                self.later_items.append((x, y, 6, (2435, 2436, 2437)[k % 3]))
+            mid = ((x1 + x2) // 2, (y1 + y2) // 2 + 1)
+            if mid in inner:
+                self.later_items.append((mid[0], mid[1], 6, 2322))
+        self.layout.setdefault("landmarks", {})["upstairs %s" % role] = [sx, sy - 1, 6]
 
     def furnish(self, lot, role, z=7):
         wb, rng = self.wb, self.rng
@@ -1924,7 +1963,7 @@ class World:
                     self.ruin(c)
                     landmarks["ruin %d" % (k + 1)] = [c[0], c[1], 7]
                     break
-        self.layout["landmarks"] = landmarks
+        self.layout.setdefault("landmarks", {}).update(landmarks)
         # -- named places for the travel NPCs
         isl = {kind: centre for centre, r, kind in ISLETS}
         dest = {"frostpeak": p["frostpeak"], "oasis": p["oasis"], "jungle": isl["jungle"],

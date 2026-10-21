@@ -150,7 +150,7 @@ def main():
         if t.get("area") and t["pos"][2] == 7 and not near(tuple(t["pos"]), 1):
             failures.append("entrance to %s at %s cannot be reached" % (t["area"], t["pos"]))
     for name, pos in layout.get("landmarks", {}).items():
-        if name.startswith("plateau") and not near(tuple(pos), 2):
+        if name.startswith(("plateau", "upstairs")) and not near(tuple(pos), 2):
             failures.append("%s at %s cannot be reached" % (name, pos))
 
     spawn_bad = 0

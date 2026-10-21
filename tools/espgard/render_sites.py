@@ -98,7 +98,7 @@ def main():
         # roofs); a site on a plateau is seen from the ground below it
         floor = 7 if z == 6 else z
         img = mv.render_map_region(assets, cache, args.dataset, x - half, y - half,
-                                   args.size, args.size, floor, 6 if floor == 7 else None)
+                                   args.size, args.size, floor, 5 if floor == 7 else None)
         save(img, out / ("site-%s.png" % slug(name)), args.scale)
 
     for area in layout["spawn_areas"]:
