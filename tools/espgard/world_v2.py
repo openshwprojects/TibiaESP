@@ -296,6 +296,7 @@ class World:
         self.area_nodes = []
         self.spawn_marks = set()         # reserved only to keep trees off spawn points
         self.stair_links = []            # (x, y, z_top): stairs down, stairs up below
+        self.ramp_links = []             # (x, y): ramp up a plateau's south face at (x, y)
         self.ladder_links = []           # (x, y, z_bot): ladder up, grate above
         style_path = Path(__file__).with_name("style_rules.json")
         self.style_rules = json.loads(style_path.read_text(encoding="utf-8")) if style_path.exists() else {}
@@ -1222,7 +1223,7 @@ class World:
 
     # ------------------------------------------------------------ themed areas
 
-    def flood_reachable(self):
+    def flood_reachable(self, quiet=False):
         """Surface tiles a player can walk to from the temple or from a
         travel destination, judged on terrain classes (scenery is placed
         later and kept off entrances)."""
@@ -1244,7 +1245,69 @@ class World:
                     seen.add(p)
                     queue.append(p)
         self.reachable = seen
-        print("    reachable surface: %d tiles" % len(seen))
+        if not quiet:
+            print("    reachable surface: %d tiles" % len(seen))
+
+    def open_valleys(self, min_size=25):
+        """Land walled in by mountain ridges gets a canyon cut through the
+        rock to the rest of the world. The canyon is three tiles wide: the
+        tiles next to a mountain carry its unpassable edge pieces, so only
+        the middle lane is walkable - a proper mountain pass."""
+        g = self.surface
+        self.flood_reachable(quiet=True)
+        reach = self.reachable
+        passable = {GRASS, SAND, SNOW, DIRT, COBBLE, SOIL, "rock soil"}
+        seen, pockets = set(reach), []
+        for p, c in g.cells.items():
+            if p in seen or c not in passable or p in self.reserved or self.near_mountain(p):
+                continue
+            comp, queue = [], [p]
+            seen.add(p)
+            while queue:
+                x, y = queue.pop()
+                comp.append((x, y))
+                for dx, dy in DIRS4:
+                    n = (x + dx, y + dy)
+                    if n not in seen and g.get(*n) in passable and n not in self.reserved and \
+                            not self.near_mountain(n):
+                        seen.add(n)
+                        queue.append(n)
+            if len(comp) >= min_size:
+                pockets.append(comp)
+        cut = 0
+        for comp in pockets:
+            # breadth-first through rock and land until the reachable world
+            came = {p: None for p in comp}
+            queue = deque(comp)
+            goal = None
+            while queue and goal is None:
+                x, y = queue.popleft()
+                for dx, dy in DIRS4:
+                    n = (x + dx, y + dy)
+                    if n in came or not (X_MIN + 3 <= n[0] <= X_MAX - 3 and Y_MIN + 3 <= n[1] <= Y_MAX - 3):
+                        continue
+                    if g.get(*n) not in passable and g.get(*n) != MOUNTAIN or n in self.reserved:
+                        continue
+                    came[n] = (x, y)
+                    if n in reach:
+                        goal = n
+                        break
+                    queue.append(n)
+            if goal is None:
+                continue
+            path = []
+            p = goal
+            while p is not None:
+                path.append(p)
+                p = came[p]
+            for (x, y) in path:
+                for dy in (-1, 0, 1):
+                    for dx in (-1, 0, 1):
+                        c = (x + dx, y + dy)
+                        if g.get(*c) == MOUNTAIN and c not in self.reserved:
+                            g.set(c[0], c[1], "rock soil")
+            cut += 1
+        print("    valleys: %d walled-in pockets, %d mountain passes cut" % (len(pockets), cut))
 
     def near_mountain(self, p):
         """Mountain edge pieces (unpassable) stand on every tile around a
@@ -1447,6 +1510,85 @@ class World:
             patched += len(holes)
         print("    mountain holes patched: %d" % patched)
 
+    def build_plateaus(self, count=7):
+        """Some mountains get a walkable top, as on Rookgaard: rock soil on
+        z6 over the whole mountain, the rocky rim pieces kept, the tall peak
+        pieces dropped, and a ramp cut into the south face (two for long
+        ridges). The edge of the plateau is simply where its tiles end."""
+        g, wb, rng = self.surface, self.wb, self.rng
+        seen, comps = set(), []
+        for p, c in g.cells.items():
+            if c != MOUNTAIN or p in seen:
+                continue
+            comp, queue = [], [p]
+            seen.add(p)
+            while queue:
+                x, y = queue.pop()
+                comp.append((x, y))
+                for dx, dy in DIRS4:
+                    n = (x + dx, y + dy)
+                    if n not in seen and g.get(*n) == MOUNTAIN:
+                        seen.add(n)
+                        queue.append(n)
+            comps.append(comp)
+        land = (GRASS, SAND, SNOW, DIRT, "rock soil")
+
+        def ramp_sites(comp):
+            cells = set(comp)
+            sites = []
+            for (x, y) in comp:
+                if (x, y + 1) in cells or (x, y - 1) not in cells or (x, y - 2) not in cells:
+                    continue
+                if (x - 1, y) not in cells or (x + 1, y) not in cells:
+                    continue
+                front = [(x + dx, y + dy) for dx in (-1, 0, 1) for dy in (1, 2)] + [(x, y + 3)]
+                if all(g.get(*f) in land and f not in self.reserved and f not in wb.fences[7]
+                       and (f[0], f[1]) not in wb.walls[7] for f in front) and (x, y + 2) in self.reachable:
+                    sites.append((x, y))
+            return sites
+
+        candidates = [c for c in comps if 30 <= len(c) <= 900 and not self.islet_at(*c[0])
+                      and min(dist(p, TOWN) for p in c[::5]) > 50]
+        rng.shuffle(candidates)
+        made = 0
+        top_cls = "rock soil"
+        for comp in candidates:
+            if made >= count:
+                break
+            sites = ramp_sites(comp)
+            if not sites:
+                continue
+            first = rng.choice(sites)
+            chosen = [first]
+            far = max(sites, key=lambda s: dist(s, first))
+            if len(comp) > 160 and dist(far, first) > 20:
+                chosen.append(far)
+            for (x, y) in comp:
+                rim = [i for i in wb.items[6].get((x, y), [])
+                       if "Clip" in getattr(self.objects.get(int(str(i).split()[0])), "flags", ())]
+                wb.items[6][(x, y)] = rim
+                wb.set_ground(x, y, 6, self.rules.variant(top_cls, x, y) or gw.G_ROCK_SOIL)
+            for (x, y) in chosen:
+                self.ramp_links.append((x, y))
+                self.reserved.update((x + dx, y + dy) for dx in (-1, 0, 1) for dy in (1, 2, 3))
+            # something up there: a lookout fire, stones, and whoever lives on the heights
+            # (never on or next to where a ramp lands)
+            top = [p for p in comp if all((p[0] + dx, p[1] + dy) in set(comp) for dx, dy in DIRS8)
+                   and all(dist(p, (rx, ry - 1)) > 2.5 for rx, ry in chosen)]
+            if top:
+                cx, cy = rng.choice(top)
+                self.later_items.append((cx, cy, 6, 1998))
+                for p in rng.sample(top, min(len(top), 6)):
+                    if p != (cx, cy):
+                        self.later_items.append((p[0], p[1], 6, rng.choice([1772, 1773, 1791, 3698])))
+                biome = self.biome.get((cx, cy), GRASS)
+                mname = {SNOW: "frost troll", SAND: "scorpion", SWAMP: "troll"}.get(biome, rng.choice(
+                    ["stone golem", "troll", "wolf", "orc spearman"]))
+                wb.add_spawn(self.race(mname), cx, cy, 6, radius=4, count=2, regen=rng.randint(120, 240))
+                self.layout["landmarks"]["plateau %d" % (made + 1)] = [cx, cy, 6]
+            made += 1
+        print("    plateaus: %d mountains with a walkable top, %d ramps" % (made, len(self.ramp_links)))
+
     def render_caves(self):
         wb, rules = self.wb, self.rules
         for z, grid in self.caves.items():
@@ -1612,6 +1754,7 @@ class World:
         self.build_town()
         self.build_landmarks()
         print("  [world2] underground ...")
+        self.open_valleys()
         self.flood_reachable()
         self.build_sewers()
         self.build_areas()
@@ -1619,6 +1762,7 @@ class World:
         self.fill_empty_land()
         print("  [world2] rendering ...")
         self.render_surface()
+        self.build_plateaus()
         self.render_caves()
         self.place_transitions()
         self.scatter_decor()
@@ -2459,6 +2603,12 @@ class World:
 
     def place_transitions(self):
         wb = self.wb
+        for (x, y) in self.ramp_links:
+            # the event ramp on the mountain's edge tile, the visual ramp in
+            # front of it, the way down (451) on the plateau above
+            wb.set_ground(x, y, 7, self.rules.variant("rock soil", x, y) or gw.G_ROCK_SOIL)
+            wb.link_mountain_ramp(x, y + 1, 7, "N", grassy_top=False)
+            self.layout["transitions"].append({"kind": "ramp", "pos": [x, y, 7], "below": [x, y - 1, 6]})
         for (x, y, z) in self.stair_links:
             wb.link_stairs(x, y, z, top_floor=gw.G_STONE_FLOOR, bot_floor=gw.G_STONE_FLOOR)
             self.layout["transitions"].append({"kind": "stairs", "pos": [x, y, z], "below": [x, y, z + 1]})

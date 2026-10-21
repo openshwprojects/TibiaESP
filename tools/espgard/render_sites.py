@@ -94,9 +94,11 @@ def main():
         if not want(name) or (x, y, z) in seen:
             continue
         seen.add((x, y, z))
-        # outdoors the client also draws the floor above (mountain tops, roofs)
+        # outdoors the client also draws the floor above (mountain tops,
+        # roofs); a site on a plateau is seen from the ground below it
+        floor = 7 if z == 6 else z
         img = mv.render_map_region(assets, cache, args.dataset, x - half, y - half,
-                                   args.size, args.size, z, z - 1 if z == 7 else None)
+                                   args.size, args.size, floor, 6 if floor == 7 else None)
         save(img, out / ("site-%s.png" % slug(name)), args.scale)
 
     for area in layout["spawn_areas"]:

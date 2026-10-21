@@ -28,6 +28,10 @@ LADDERS = {1948, 1968}                          # use: climb to (x, y+1, z-1)
 GRATES = {435}                                  # use: drop to (x, y, z+1)
 STAIRS_DOWN = {428}
 STAIRS_UP = {1947}
+# moveuse.dat: stepping on a ramp lifts you one floor in its direction, the
+# grounds at a plateau's edge bring you back down
+RAMPS_UP = {1950: (1, 0), 1952: (-1, 0), 1954: (0, 1), 1956: (0, -1)}
+RAMPS_DOWN = {451: (0, 1), 465: (0, -1), 466: (-1, 0), 467: (1, 0)}
 
 
 def load_world(dataset):
@@ -85,6 +89,11 @@ def main():
             nexts.append(land(x, y, z + 1))
         if idset & STAIRS_UP:
             nexts.append(land(x, y - 1, z - 1))
+        for i in idset:
+            if i in RAMPS_UP:
+                nexts.append(land(x + RAMPS_UP[i][0], y + RAMPS_UP[i][1], z - 1))
+            elif i in RAMPS_DOWN:
+                nexts.append(land(x + RAMPS_DOWN[i][0], y + RAMPS_DOWN[i][1], z + 1))
         # usable things on this or a neighbouring tile
         for nx, ny in ((x, y), (x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)):
             nid = set(tiles.get((nx, ny, z), []))
@@ -140,6 +149,9 @@ def main():
     for t in layout["transitions"]:
         if t.get("area") and t["pos"][2] == 7 and not near(tuple(t["pos"]), 1):
             failures.append("entrance to %s at %s cannot be reached" % (t["area"], t["pos"]))
+    for name, pos in layout.get("landmarks", {}).items():
+        if name.startswith("plateau") and not near(tuple(pos), 2):
+            failures.append("%s at %s cannot be reached" % (name, pos))
 
     spawn_bad = 0
     spawn_unreached = 0
