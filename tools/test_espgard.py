@@ -26,6 +26,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 from test_game import use_item
 from test_multiplayer import ProtocolClient, require, send_words
 from test_batch7 import drain_session, safe_logout, wait_for_spawn
+from test_map_interactions import item_stack, use_item_ex
 
 
 def wait_for_npc_speech(client, start_idx, npc_name, substring, timeout=2.5):
@@ -247,6 +248,44 @@ def run_espgard_suite():
                 drain_session(c, 0.05)
             require(c.pos[2] == sz + 1, f"Gatehouse stairs at {stairs[0]['pos']} should lead down, at {c.pos}")
             print(f"  [PASS 13/16] Great Stair from the gatehouse leads down to {c.pos}")
+
+        def wait_floor(z, what):
+            deadline = time.time() + 3.0
+            while time.time() < deadline and c.pos[2] != z:
+                drain_session(c, 0.05)
+            require(c.pos[2] == z, f"{what}: expected floor {z}, at {c.pos}")
+
+        # the deep shafts: down the mines' grate to the deep road, up its ladder
+        ladders = [t for t in layout["transitions"] if t.get("kind") == "ladder" and t["pos"][2] == 10]
+        if ladders:
+            gx, gy, gz = ladders[0]["pos"]
+            send_words(c, f"/tp {gx} {gy + 1} {gz}")
+            drain_session(c, 0.4)
+            c.send(use_item((gx, gy, gz), 435, item_stack(c, (gx, gy, gz), 435), 0))
+            wait_floor(gz + 1, "grate down to the deep road")
+            drain_session(c, 0.3)
+            c.send(use_item((gx, gy, gz + 1), 1948, item_stack(c, (gx, gy, gz + 1), 1948), 0))
+            wait_floor(gz, "ladder up from the deep road")
+            print(f"  [PASS 13/16] Mine shaft {ladders[0]['pos']} down to z{gz + 1} and back up")
+
+        # into the Abyss through the hole under Deepforge, out with a rope
+        deep_holes = [t for t in layout["transitions"]
+                      if t.get("kind") == "hole" and t["pos"][2] == 11 and t.get("below", [0, 0, 0])[2] == 12]
+        if deep_holes:
+            hx, hy, hz = deep_holes[0]["pos"]
+            send_words(c, "!clearinv")
+            send_words(c, "/give 3003")
+            send_words(c, f"/tp {hx} {hy - 1} {hz}")
+            drain_session(c, 0.4)
+            c.send(b"\x67")                  # one step south, into the hole
+            wait_floor(hz + 1, "hole into the Abyss")
+            drain_session(c, 0.3)
+            spot = (hx, hy, hz + 1)
+            slot = next((s for s, item in c.inventory.items() if item and item[0] == 3003), None)
+            require(slot is not None, f"no rope in the inventory: {c.inventory}")
+            c.send(use_item_ex((0xFFFF, slot, 0), 3003, 0, spot, 386, item_stack(c, spot, 386)))
+            wait_floor(hz, "rope out of the Abyss")
+            print(f"  [PASS 13/16] Hole {deep_holes[0]['pos']} into the Abyss and the rope back up")
 
         # 14. Sewer grate on the plaza leads down to the sewers
         gx, gy, gz = layout["places"]["sewer_grate"]

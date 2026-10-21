@@ -1808,8 +1808,9 @@ class World:
         for x in range(x1 + 1, x1 + w - 1):
             for y in range(y1 + 1, y1 + h - 1):
                 if rng.random() < 0.6:
-                    wb.set_ground(x, y, 7, rng.choice([573, 574, 575, 576]))
-                    wb.protected[7].add((x, y))
+                    # broken stone tiles lie on the terrain (they are not a
+                    # ground of their own: alone they would show black)
+                    self.later_items.append((x, y, 7, rng.choice([573, 574, 575, 576])))
 
     def build_islet_life(self):
         rng = self.rng

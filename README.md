@@ -45,6 +45,13 @@ tools/
   test_patch_client_mc.py  isolated MC patcher regression tests
   extract_origmap.ps1   extracts only the map files needed by this server
   gen_rsa_keys.py       regenerates server/rsa_keys.h from the primes
+  run_tests.py          every suite against a fresh server and fresh state
+  load_test.py          bot load test with the server's section profile
+  esp32_serial.py       ESP32 serial console (status, perf, load bots)
+  map_viewer.py         Tibia.dat/.spr map renderer, minimap and web viewer
+  espgard/              the Espgard world: learners, generator, validator,
+                        site renderer (see "Espgard" below)
+esp32/                  PlatformIO firmware for the ESP32-S3
 Tibia 7.7/              Tibia 7.70 client, patched for this server and MC
 ```
 
@@ -101,8 +108,22 @@ its account number:
 | 1236 / 1236        | Test3     |
 | 1237 / 1237        | Test4     |
 
-Anything else is answered with the usual "Please enter a valid account number
-and password." dialog.
+More accounts are made on the web dashboard (`http://<server>:8080/`, port 80
+on the ESP32) or with `POST /api/register`. Character names follow the Tibia
+rules (letters and spaces, every word capitalised, no GM/CM/God/Tutor-style
+prefixes, no NPC or monster names) and each account holds one character.
+Passwords are stored as salted SHA-256 (`$5$salt$hash`) in `accounts.dat`, which
+is rewritten atomically; old plain-text entries are upgraded on load, and
+registering an existing account never resets its password. A wrong password
+gets the client's "Accountnumber or password is not correct." dialog. Five
+failures disable an account for five minutes, fifteen from one address block
+that address for thirty minutes, both with the original CipSoft messages, and
+when the world is full the client is put on the waiting list.
+
+Mutable state (`accounts.dat`, `players/`, `owners.dat`) lives next to the map
+unless `TIBIAESP_STATE_ROOT` points elsewhere; the test runner gives every
+suite its own fresh directory this way. `TIBIAESP_TRACE=1` (or `0`) switches
+the per-action log lines on or off.
 
 ## Playing
 
@@ -245,7 +266,27 @@ place and keeps a `Tibia.exe.bak` the first time. Change `GAME_IP` in
 
 ## Testing without the real client
 
-Start the server first, then run any of these from the repository root:
+The whole regression set runs with one command. Every suite gets a freshly
+started server and its own empty state directory, so leftovers from a play
+session can never make it fail; the real save files are backed up and
+restored around the run:
+
+```bash
+python tools/run_tests.py                  # all 39 suites
+python tools/run_tests.py test_espgard -v  # selected suites, full output on failure
+python tools/run_tests.py --list
+python tools/load_test.py --bots 32 --seconds 60   # bot load + /api/perf profile
+```
+
+`test_protocol_coverage.py` sends every client opcode of the 7.7 dispatch
+table (decoded from CipSoft's game binary) and checks the answers;
+`test_login_hardening.py` covers wrong passwords, the account and address
+lockouts, name rules and the waiting list. `GET /api/perf` (`?reset=1`)
+returns the server's section profiler: loop, packets per opcode, world tick,
+monster AI, pathfinding, map descriptions and the output flush.
+
+The individual suites can still be run against a server started by hand,
+from the repository root:
 
 ```bash
 python tools/test_login.py                  # character list from 192.168.0.213
@@ -360,48 +401,87 @@ immutable override table carries only starter-item presentation and food
 behavior. This keeps movement validation out of item-id switches in the
 session handler.
 
-## ESP32-S3 target status
+## Espgard: a generated world
 
-The architecture is still intended for an ESP32-S3 with 16 MB PSRAM, but the
-current repository is a PC prototype, not an ESP-IDF firmware image. There is
-no component build, partition table, Wi-Fi startup, LittleFS mount, or
-`app_main()` yet. In particular, an 8 MB flash part cannot hold the complete
-original map.
+`data/espgard` is an original island world built from rules learned from the
+7.7 map instead of copying it, so it can ship on the ESP32's flash. One command
+rebuilds it (objects, monsters, world, NPCs, map metadata and the packed
+`world.pak`); the server plays it with `TIBIAESP_MAP_ROOT=data/espgard`:
 
-- `bignum`, `rsa`, `xtea`, `frame`, `netmsg`, `login_protocol` and
-  `game_session` use nothing but `<stdint.h>`, `<string.h>` and
-  `printf`/`snprintf`/`sscanf`; they compile as-is in an ESP-IDF component.
-- `net.cpp` already has an `ESP_PLATFORM` branch that uses `lwip/sockets.h`
-  and `esp_timer` (lwIP implements the same BSD socket calls and select).
-- `main.cpp` becomes `app_main()`: bring up Wi-Fi, then run the same loop
-  in a FreeRTOS task. Start with a measured 12-16 KB task stack; the RSA path,
-  newlib parsing/formatting and filesystem calls all contribute. Container
-  tree cleanup is iterative and bounded rather than recursive.
-- RSA-1024 with a full 1024-bit private exponent is roughly 1500 Montgomery
-  products of 32 limbs. That is milliseconds on a PC and well under a
-  second on a 240 MHz ESP32. If that ever matters, use CRT with the two
-  primes (4x faster) or `mbedtls_rsa` which ships with ESP-IDF.
-- The current MinGW link reports **618,112 bytes (603.63 KiB) of `.bss`**.
-  The largest users are the fixed monster-definition cache, two map-sector
-  caches, item metadata/offsets, shared inventory/world state, and packet/file
-  buffers. This is deliberately bounded and application code performs no
-  explicit heap allocation, but it does **not** fit usable internal SRAM once
-  ESP-IDF, Wi-Fi and lwIP are present. The large catalog, map cache and world
-  arrays must be explicitly placed in the 16 MB PSRAM (for example with
-  `EXT_RAM_BSS_ATTR` and the matching ESP-IDF configuration); PSRAM does not
-  receive ordinary C++ static storage automatically. Keep latency-sensitive
-  network buffers internal. libc, VFS/LittleFS and lwIP may still allocate.
-- The extracted runtime tree is **181,148,118 bytes (172.76 MiB)** across
-  10,071 files; `origmap/` alone is 179,665,578 bytes. It cannot fit an 8 MB
-  LittleFS partition, even before firmware and filesystem overhead. A full
-  world therefore needs SD or larger external storage and preferably a packed,
-  indexed sector format. An internal-flash demo can instead ship a cropped
-  3x3 or 5x5 sector area plus `objects.srv` and the 159 `.mon` definitions.
-  the selected 19 Rookgaard `.npc` scripts add 135,111 bytes on disk and about
-  3 KiB of resident header metadata, with dialogue read into a 512-byte bounded
-  line buffer on demand;
-  absent sectors are already treated as impassable. The endless-grass fallback
-  needs no map storage.
+```bash
+python tools/espgard/build_espgard.py
+python tools/espgard/validate_world.py          # walk it like a player
+python tools/espgard/render_sites.py            # look at it with the real sprites
+```
+
+How it is made (`tools/espgard/world_v2.py`):
+
+- **Learned terrain.** `terrain_learn.py` records, for every tile of
+  Rookgaard, the plains between Thais and Carlin, Kazordoon, Ab'Dendriel and
+  the Darashia/Ankrahmun coasts, which ground and edge pieces CipSoft drew for
+  each 8-neighbourhood of terrain classes, plus the ground variants and the
+  scenery that grows inside each terrain. The generator paints its terrain
+  classes with those rules, so shores, mountain sides and caps, cave walls and
+  flora are the ones a 7.7 player knows.
+- **Learned dungeon styles.** `style_learn.py` studies dungeons found by where
+  their monsters live (the Kazordoon mines, Ulderek's orc tunnels, the Thais
+  smuggler caves, Folda's frost troll caves, the Ankrahmun tombs, the fire devil
+  pits and more): each style's floor mix, floor scenery and wall hangings, keyed
+  by the wall's ground id so torches face the right way. Every hunting area's
+  caves take after one of them; crypts and tombs are built as walled halls.
+- **The surface.** A noise island with snow in the north and desert in the
+  south, mountain ridges, rivers, lakes and swamps, a town of streets, shops,
+  guilds, a depot and rentable houses around a temple, hamlets, an orc camp, a
+  graveyard, an elven glade, ruins and two islets. Wide stretches of open land
+  are measured and filled with groves, ponds, boulders, stone circles, camps,
+  wells, knolls, graves, meadows and dens until no open area is wider than about
+  two screens. Roads are 2-3 tiles wide like Rookgaard's.
+- **Underground.** Seventeen hunting areas of one to five floors. On z8
+  winding tunnels with caverns and side pockets join neighbouring areas (not
+  all of them). Deepforge, a dwarven city in a lava-crossed cavern on z11, has
+  a forge, stores, a warden, a shrine and two halls for rent; the Great Stair
+  leads down to it from a gatehouse in the wilds, an ore lift from the western
+  outpost. Deep roads on z11 tie the city to the dragon pits and the orc and
+  dwarf tunnels, a z12 road links the catacombs with the Abyss, and the Abyss
+  goes down to z14.
+- **A manifest.** `layout.json` lists NPC homes, houses, places, landmarks,
+  bosses, quest chests, transitions, tunnels and spawn areas; the NPC, house
+  and test generators read it instead of hard-coding coordinates.
+
+`validate_world.py` floods the world from the surface the way a player moves
+(diagonal steps, holes, rope spots, ladders, grates and stairs) and fails when
+an NPC, boss lair, quest chest or area entrance cannot be reached;
+`--show Z X1 Y1 X2 Y2` prints a floor region with the reachable tiles marked.
+`render_sites.py` renders an overview of every floor and every landmark,
+travel place and hunting-area floor to `data/espgard/renders`, drawing the
+floor above outdoors as the client does. `tools/map_viewer.py` renders any
+region (`render`), an automap-style overview (`minimap`) or serves an
+interactive viewer (`serve`) from `Tibia.dat`/`Tibia.spr`.
+
+## ESP32-S3 firmware
+
+`esp32/` is a PlatformIO project (Arduino framework) for an ESP32-S3 with
+16 MB flash and 8 MB PSRAM. It compiles the same `server/` sources with
+`ESP_PLATFORM`, opens a Wi-Fi access point (`192.168.4.1`, login 7171, game
+7172, dashboard on port 80) and reads its world from LittleFS (a 13 MB
+partition). Large tables live in PSRAM; saves are written by a background task
+on the other core, so a player's save never stalls the game loop.
+
+```bash
+cd esp32
+pio run -t upload                                  # firmware
+PLATFORMIO_DATA_DIR=data_espgard pio run -t uploadfs   # the Espgard world
+```
+
+`esp32/data_espgard` is a copy of `data/espgard/{dat,mon,npc,world.pak}`
+(without `owners.dat`). `tools/esp32_serial.py` talks to the board's serial
+console without resetting it (`--reset` does): `status`, `bench` (RSA timing),
+`perf`/`perfreset` (the section profiler), `verbose`, and `load N S`, which
+runs N loopback bots for S seconds on the chip itself. Measured with Espgard:
+boot 3.7 s, an RSA login decryption 9.8 ms (mbedTLS hardware MPI), 5 bots walking,
+talking and fighting use about 3% of the loop with 129 KB of internal heap and
+4.2 MB of PSRAM free. lwIP has 16 sockets: the listeners, the HTTP server and
+the loopback bots share them, so `load` uses at most 5-8 bots.
 
 ## References
 
