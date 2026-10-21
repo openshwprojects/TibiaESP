@@ -297,6 +297,8 @@ class World:
         self.spawn_marks = set()         # reserved only to keep trees off spawn points
         self.stair_links = []            # (x, y, z_top): stairs down, stairs up below
         self.ramp_links = []             # (x, y): ramp up a plateau's south face at (x, y)
+        self.area_hints = {}             # area name -> who lives on its first floor
+        self.gate_roads = defaultdict(list)
         self.ladder_links = []           # (x, y, z_bot): ladder up, grate above
         style_path = Path(__file__).with_name("style_rules.json")
         self.style_rules = json.loads(style_path.read_text(encoding="utf-8")) if style_path.exists() else {}
@@ -1422,6 +1424,7 @@ class World:
         rng = self.rng
         if cave_style is None:
             cave_style = AREA_STYLES.get(name)
+        self.area_hints[name] = [m for m, _ in monsters.get(z_levels[0], [])][:3]
         info = {"name": name, "center": list(center), "floors": list(z_levels)}
         if surface_monsters:
             for mname, count in surface_monsters:
@@ -1789,6 +1792,7 @@ class World:
                              ("south", "minotaurs"), ("east", "harbour"), ("east", "mire"),
                              ("north", "elves"), ("west", "orcs"), ("west", "corsair")):
             self.lay_road(self.gates[gate], places[target], width=2)
+            self.gate_roads[gate].append(target)
         print("  [world2] buildings ...")
         self.build_town()
         self.build_landmarks()
@@ -2640,8 +2644,46 @@ class World:
         self.tunnel_net(12, nodes12, max_len=170, extra=0, style="dragon",
                         spawns=[("behemoth", 1), ("dragon lord", 1), ("demon skeleton", 2)])
 
+    PLACE_NAMES = {
+        "forest": "the Whispering Woods", "frostpeak": "Frostpeak", "graveyard": "the Ghostlands",
+        "west": "the Western Outpost", "rookhaven": "Rookhaven", "oasis": "the Sunscorch Oasis",
+        "minotaurs": "Mintwallin", "harbour": "the Harbour", "mire": "the Green Mire",
+        "elves": "the Elven Glade", "orcs": "the Orc Camp", "corsair": "Corsair Cove",
+    }
+
+    def sign_near(self, p, text, reach=3):
+        """A sign on free land beside p, never on a road or in a doorway."""
+        wb = self.wb
+        for r in range(2, reach + 1):
+            for dx, dy in ((r, 0), (-r, 0), (r, -1), (-r, -1), (0, -r), (r, 1), (-r, 1), (0, r)):
+                c = (p[0] + dx, p[1] + dy)
+                if self.surface.get(*c) in (GRASS, SAND, SNOW, "rock soil") and c not in self.roads and \
+                        c not in self.reserved and c not in self.bridges and not wb.items[7].get(c) and \
+                        not self.near_mountain(c) and c not in wb.fences[7]:
+                    wb.add_sign(c[0], c[1], 7, text)
+                    self.reserved.add(c)
+                    return c
+        return None
+
+    def place_signs(self):
+        signs = 0
+        for (x, y), z, kind, name, top in self.cave_entrances:
+            hint = self.area_hints.get(name)
+            text = name + "." + (" Beware: %s." % ", ".join(hint) if hint else "")
+            signs += self.sign_near(top, text) is not None
+        for gate, targets in self.gate_roads.items():
+            names = [self.PLACE_NAMES.get(t, t) for t in targets]
+            text = "%s gate. This way to %s." % (gate.capitalize(), ", ".join(names))
+            signs += self.sign_near(self.gates[gate], text) is not None
+        gate_house = self.layout.get("landmarks", {}).get("deepforge gatehouse")
+        if gate_house:
+            signs += self.sign_near(tuple(gate_house[:2]), "The Great Stair. Deepforge lies four floors below.",
+                                    reach=5) is not None
+        print("    signs: %d" % signs)
+
     def place_transitions(self):
         wb = self.wb
+        self.place_signs()
         for (x, y) in self.ramp_links:
             # the event ramp on the mountain's edge tile, the visual ramp in
             # front of it, the way down (451) on the plateau above
