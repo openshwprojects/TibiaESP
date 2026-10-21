@@ -268,6 +268,21 @@ def run_espgard_suite():
             wait_floor(gz, "ladder up from the deep road")
             print(f"  [PASS 13/16] Mine shaft {ladders[0]['pos']} down to z{gz + 1} and back up")
 
+        # up a ramp onto a plateau and back down over its edge
+        ramps = [t for t in layout["transitions"] if t.get("kind") == "ramp"]
+        if ramps:
+            rx, ry, rz = ramps[0]["pos"]
+            send_words(c, f"/tp {rx} {ry + 2} {rz}")
+            drain_session(c, 0.4)
+            c.send(b"\x65")                  # north onto the foot of the ramp
+            drain_session(c, 0.5)
+            c.send(b"\x65")                  # north onto the ramp itself
+            wait_floor(rz - 1, "ramp up the plateau")
+            drain_session(c, 0.5)
+            c.send(b"\x67")                  # south over the plateau's edge
+            wait_floor(rz, "way down from the plateau")
+            print(f"  [PASS 13/16] Ramp {ramps[0]['pos']} up onto a plateau and back down")
+
         # into the Abyss through the hole under Deepforge, out with a rope
         deep_holes = [t for t in layout["transitions"]
                       if t.get("kind") == "hole" and t["pos"][2] == 11 and t.get("below", [0, 0, 0])[2] == 12]

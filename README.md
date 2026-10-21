@@ -435,7 +435,9 @@ How it is made (`tools/espgard/world_v2.py`):
   graveyard, an elven glade, ruins and two islets. Wide stretches of open land
   are measured and filled with groves, ponds, boulders, stone circles, camps,
   wells, knolls, graves, meadows and dens until no open area is wider than about
-  two screens. Roads are 2-3 tiles wide like Rookgaard's.
+  two screens. Roads are 2-3 tiles wide like Rookgaard's. Some mountains
+  have a walkable top reached by a ramp in their south face, and valleys
+  walled in by ridges get a canyon cut through to the rest of the world.
 - **Underground.** Seventeen hunting areas of one to five floors. On z8
   winding tunnels with caverns and side pockets join neighbouring areas (not
   all of them). Deepforge, a dwarven city in a lava-crossed cavern on z11, has
