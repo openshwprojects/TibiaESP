@@ -278,8 +278,10 @@ python tools/run_tests.py --list
 python tools/load_test.py --bots 32 --seconds 60   # bot load + /api/perf profile
 ```
 
-`test_protocol_coverage.py` sends every client opcode of the 7.7 dispatch
-table (decoded from CipSoft's game binary) and checks the answers;
+All 59 client commands in the 7.7 dispatch table of CipSoft's game binary
+are handled and sent by at least one suite; `test_protocol_coverage.py`
+covers the ones no older suite sent (chat channels, use-on-creature, turning
+furniture, tile refresh, reports) and checks the answers;
 `test_login_hardening.py` covers wrong passwords, the account and address
 lockouts, name rules and the waiting list. `GET /api/perf` (`?reset=1`)
 returns the server's section profiler: loop, packets per opcode, world tick,
