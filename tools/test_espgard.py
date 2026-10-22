@@ -236,24 +236,48 @@ def run_espgard_suite():
                 drain_session(c, 0.05)
             require(c.pos[2] == 7, f"Magnus should send you up to Espgard, got {c.pos}")
             print(f"  [PASS 13/16] Ore lift down to Deepforge {want} and back up verified")
-        # the Great Stair: step onto the gatehouse stairs and go down a floor
-        stairs = [t for t in layout["transitions"] if t.get("kind") == "stairs" and t.get("area") == "Deepforge"]
-        if stairs:
-            sx, sy, sz = stairs[0]["pos"]
-            send_words(c, f"/tp {sx} {sy + 1} {sz}")
-            drain_session(c, 0.35)
-            c.send(b"\x65")                  # one step north, onto the stairs
-            deadline = time.time() + 2.0
-            while time.time() < deadline and c.pos[2] == sz:
-                drain_session(c, 0.05)
-            require(c.pos[2] == sz + 1, f"Gatehouse stairs at {stairs[0]['pos']} should lead down, at {c.pos}")
-            print(f"  [PASS 13/16] Great Stair from the gatehouse leads down to {c.pos}")
-
         def wait_floor(z, what):
             deadline = time.time() + 3.0
             while time.time() < deadline and c.pos[2] != z:
                 drain_session(c, 0.05)
             require(c.pos[2] == z, f"{what}: expected floor {z}, at {c.pos}")
+
+        def step_onto(target):
+            """Teleport next to target and take one step onto it."""
+            tx, ty, tz = target
+            send_words(c, f"/tp {tx} {ty - 1} {tz}")
+            drain_session(c, 0.4)
+            moves = {(0, -1): 0x65, (1, 0): 0x66, (0, 1): 0x67, (-1, 0): 0x68,
+                     (1, -1): 0x6A, (1, 1): 0x6B, (-1, 1): 0x6C, (-1, -1): 0x6D}
+            step = (tx - c.pos[0], ty - c.pos[1])
+            require(c.pos[2] == tz and step in moves, f"/tp did not land next to {target}: at {c.pos}")
+            c.send(bytes([moves[step]]))
+
+        # the Great Stair: all four flights from the gatehouse down to Deepforge
+        gate = [t for t in layout["transitions"] if t.get("kind") == "stairs" and t.get("area") == "Deepforge"]
+        if gate:
+            gx, gy, _ = gate[0]["pos"]
+            flights = sorted((t for t in layout["transitions"] if t.get("kind") == "stairs" and "below" in t and
+                              t["pos"][2] >= 7 and abs(t["pos"][0] - gx) <= 12 and abs(t["pos"][1] - gy) <= 12),
+                             key=lambda t: t["pos"][2])
+            require([t["pos"][2] for t in flights] == [7, 8, 9, 10],
+                    f"the Great Stair should have flights on z7-z10: {flights}")
+            for t in flights:
+                step_onto(tuple(t["pos"]))
+                wait_floor(t["pos"][2] + 1, f"Great Stair flight {t['pos']}")
+                drain_session(c, 0.3)
+            print(f"  [PASS 13/16] Great Stair: four flights from the gatehouse down to {c.pos}")
+
+        # up the stairs of a two-storey town hall and back down
+        upstairs = [t for t in layout["transitions"] if t.get("kind") == "stairs" and t["pos"][2] == 6]
+        if upstairs:
+            ux, uy, uz = upstairs[0]["pos"]
+            step_onto((ux, uy, uz + 1))
+            wait_floor(uz, f"stairs up at {upstairs[0]['below']}")
+            drain_session(c, 0.3)
+            step_onto((ux, uy, uz))
+            wait_floor(uz + 1, f"stairs down at {upstairs[0]['pos']}")
+            print(f"  [PASS 13/16] Town hall stairs {upstairs[0]['below']} up to the second storey and down")
 
         # the deep shafts: down the mines' grate to the deep road, up its ladder
         ladders = [t for t in layout["transitions"] if t.get("kind") == "ladder" and t["pos"][2] == 10]
@@ -283,24 +307,31 @@ def run_espgard_suite():
             wait_floor(rz, "way down from the plateau")
             print(f"  [PASS 13/16] Ramp {ramps[0]['pos']} up onto a plateau and back down")
 
-        # into the Abyss through the hole under Deepforge, out with a rope
-        deep_holes = [t for t in layout["transitions"]
-                      if t.get("kind") == "hole" and t["pos"][2] == 11 and t.get("below", [0, 0, 0])[2] == 12]
-        if deep_holes:
-            hx, hy, hz = deep_holes[0]["pos"]
+        # down through the Abyss under Deepforge, hole by hole to z14, and
+        # back out of its bottom with a rope
+        city = layout["places"].get("deepforge")
+        holes = [t for t in layout["transitions"] if t.get("kind") == "hole" and t["pos"][2] >= 11]
+        if city and holes:
             send_words(c, "!clearinv")
             send_words(c, "/give 3003")
-            send_words(c, f"/tp {hx} {hy - 1} {hz}")
-            drain_session(c, 0.4)
-            c.send(b"\x67")                  # one step south, into the hole
-            wait_floor(hz + 1, "hole into the Abyss")
-            drain_session(c, 0.3)
+            here = tuple(city)
+            chain = []
+            for z in (11, 12, 13):
+                on_floor = [t for t in holes if t["pos"][2] == z]
+                require(on_floor, f"no hole down from z{z} on the way to the Abyss's bottom")
+                hole = min(on_floor, key=lambda t: abs(t["pos"][0] - here[0]) + abs(t["pos"][1] - here[1]))
+                step_onto(tuple(hole["pos"]))
+                wait_floor(z + 1, f"hole {hole['pos']} down into the Abyss")
+                drain_session(c, 0.3)
+                chain.append(hole["pos"])
+                here = c.pos
+            hx, hy, hz = chain[-1]
             spot = (hx, hy, hz + 1)
             slot = next((s for s, item in c.inventory.items() if item and item[0] == 3003), None)
             require(slot is not None, f"no rope in the inventory: {c.inventory}")
             c.send(use_item_ex((0xFFFF, slot, 0), 3003, 0, spot, 386, item_stack(c, spot, 386)))
-            wait_floor(hz, "rope out of the Abyss")
-            print(f"  [PASS 13/16] Hole {deep_holes[0]['pos']} into the Abyss and the rope back up")
+            wait_floor(hz, "rope up from the Abyss's bottom")
+            print(f"  [PASS 13/16] Holes {chain} down through the Abyss to z14 and the rope back up")
 
         # 14. Sewer grate on the plaza leads down to the sewers
         gx, gy, gz = layout["places"]["sewer_grate"]

@@ -443,16 +443,19 @@ How it is made (`tools/espgard/world_v2.py`):
   all of them). Deepforge, a dwarven city in a lava-crossed cavern on z11, has
   a forge, stores, a warden, a shrine and two halls for rent; the Great Stair
   leads down to it from a gatehouse in the wilds, an ore lift from the western
-  outpost. Deep roads on z11 tie the city to the dragon pits and the orc and
-  dwarf tunnels, a z12 road links the catacombs with the Abyss, and the Abyss
-  goes down to z14.
+  outpost. Deep roads on z11 tie the city to the dwarf mines and the dragon
+  pits, and through the pits to the orc tunnels; a z12 road links the
+  catacombs with the Abyss under the city, which goes down to z14.
 - **A manifest.** `layout.json` lists NPC homes, houses, places, landmarks,
   bosses, quest chests, transitions, tunnels and spawn areas; the NPC, house
   and test generators read it instead of hard-coding coordinates.
 
 `validate_world.py` floods the world from the surface the way a player moves
-(diagonal steps, holes, rope spots, ladders, grates and stairs) and fails when
-an NPC, boss lair, quest chest or area entrance cannot be reached;
+(diagonal steps, holes, rope spots, ladders, grates, stairs and ramps) and
+fails when an NPC, boss lair, quest chest, area entrance, plateau or upper
+storey cannot be reached; `test_espgard.py` walks every kind of transition on
+the real server (the Great Stair, a town hall's stairs, the mine shaft, a
+plateau ramp, the Abyss down to z14 and the rope back up);
 `--show Z X1 Y1 X2 Y2` prints a floor region with the reachable tiles marked.
 `seed_check.py 1 2 3` builds the world with other seeds into scratch datasets
 and validates each, so rules that only break on some terrain show up.
@@ -468,8 +471,10 @@ interactive viewer (`serve`) from `Tibia.dat`/`Tibia.spr`.
 16 MB flash and 8 MB PSRAM. It compiles the same `server/` sources with
 `ESP_PLATFORM`, opens a Wi-Fi access point (`192.168.4.1`, login 7171, game
 7172, dashboard on port 80) and reads its world from LittleFS (a 13 MB
-partition). Large tables live in PSRAM; saves are written by a background task
-on the other core, so a player's save never stalls the game loop.
+partition). The large catalogues (monsters, NPC scripts, houses, the player
+save buffer) live in PSRAM. Saves go to a background task on the other core
+through a 16-slot queue, so the game loop does not wait for the flash; only
+when that queue is full is a save written directly.
 
 ```bash
 cd esp32
@@ -482,9 +487,9 @@ PLATFORMIO_DATA_DIR=data_espgard pio run -t uploadfs   # the Espgard world
 console without resetting it (`--reset` does): `status`, `bench` (RSA timing),
 `perf`/`perfreset` (the section profiler), `verbose`, and `load N S`, which
 runs N loopback bots for S seconds on the chip itself. Measured with Espgard:
-boot 3.7 s, an RSA login decryption 9.8 ms (mbedTLS hardware MPI), 5 bots walking,
-talking and fighting use about 3% of the loop with 129 KB of internal heap and
-4.2 MB of PSRAM free. lwIP has 16 sockets: the listeners, the HTTP server and
+boot 3.7 s, an RSA login decryption 9.3 ms (mbedTLS hardware MPI), a walk step
+about 0.16 ms, and 5 bots walking, talking and fighting use about 3% of the loop
+with 129 KB of internal heap and 4.2 MB of PSRAM free. lwIP has 16 sockets: the listeners, the HTTP server and
 the loopback bots share them, so `load` uses at most 5-8 bots.
 
 ## References

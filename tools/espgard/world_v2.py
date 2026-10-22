@@ -2910,12 +2910,17 @@ class World:
         for k, (race, x, y, z, radius, count, regen) in enumerate(self.wb.spawns):
             if self.walkable(x, y, z):
                 continue
-            for r in range(1, 9):
-                ring = [(x + dx, y + dy) for dy in range(-r, r + 1) for dx in range(-r, r + 1)
-                        if max(abs(dx), abs(dy)) == r]
-                # on the surface only where people can walk to (no pocket in the rock)
-                spot = next((p for p in ring if self.walkable(p[0], p[1], z)
-                             and (z != 7 or p in self.reachable)), None)
+            # on the surface preferably where people can walk to (no pocket in
+            # the rock); failing that any walkable tile, so the home spawns at all
+            for need_reach in ((True, False) if z == 7 else (False,)):
+                spot = None
+                for r in range(1, 9):
+                    ring = [(x + dx, y + dy) for dy in range(-r, r + 1) for dx in range(-r, r + 1)
+                            if max(abs(dx), abs(dy)) == r]
+                    spot = next((p for p in ring if self.walkable(p[0], p[1], z)
+                                 and (not need_reach or p in self.reachable)), None)
+                    if spot:
+                        break
                 if spot:
                     self.wb.spawns[k] = (race, spot[0], spot[1], z, radius, count, regen)
                     moved += 1
