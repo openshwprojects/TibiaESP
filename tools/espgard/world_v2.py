@@ -569,7 +569,8 @@ class World:
         priority = {DIRT: 1, COBBLE: 2}
         for i, (x, y) in enumerate(path):
             tiles = [(x, y)]
-            if cls == DIRT and width > 1:
+            if cls == DIRT and width > 1 and dist((x, y), TOWN) > 48:
+                # (inside the town the road follows its streets as they are)
                 wide = dist((x, y), TOWN) > 56 and self.noise.value(x / 13.0 + 1300, y / 13.0 + 1300) > 0.62
                 r = (-1, 0, 1) if wide else (0, 1)
                 tiles = [(x + dx, y + dy) for dx in r for dy in r]
@@ -788,10 +789,12 @@ class World:
             return
         x, y = start
         gx, gy = best[1]
+        # a door onto a cobbled street gets a cobbled step, not a dirt one
+        cls = COBBLE if self.surface.get(gx, gy) == COBBLE else DIRT
         steps = 0
         while (x, y) != (gx, gy) and steps < 30:
             if (x, y) not in self.reserved and self.surface.get(x, y) in (GRASS, SAND, SNOW):
-                self.surface.set(x, y, DIRT)
+                self.surface.set(x, y, cls)
             if x != gx and (abs(gx - x) >= abs(gy - y) or y == gy):
                 x += 1 if gx > x else -1
             else:
@@ -1289,7 +1292,7 @@ class World:
         if not quiet:
             print("    reachable surface: %d tiles" % len(seen))
 
-    def open_valleys(self, min_size=25):
+    def open_valleys(self, min_size=10):
         """Land walled in by mountain ridges gets a canyon cut through the
         rock to the rest of the world. The canyon is three tiles wide: the
         tiles next to a mountain carry its unpassable edge pieces, so only
@@ -1299,8 +1302,9 @@ class World:
         reach = self.reachable
         passable = {GRASS, SAND, SNOW, DIRT, COBBLE, SOIL, "rock soil"}
         seen, pockets = set(reach), []
+        fences = self.wb.fences[7]
         for p, c in g.cells.items():
-            if p in seen or c not in passable or p in self.reserved or self.near_mountain(p):
+            if p in seen or c not in passable or p in self.reserved or self.near_mountain(p) or p in fences:
                 continue
             comp, queue = [], [p]
             seen.add(p)
@@ -1310,7 +1314,7 @@ class World:
                 for dx, dy in DIRS4:
                     n = (x + dx, y + dy)
                     if n not in seen and g.get(*n) in passable and n not in self.reserved and \
-                            not self.near_mountain(n):
+                            not self.near_mountain(n) and n not in fences:
                         seen.add(n)
                         queue.append(n)
             if len(comp) >= min_size:
@@ -1327,7 +1331,9 @@ class World:
                     n = (x + dx, y + dy)
                     if n in came or not (X_MIN + 3 <= n[0] <= X_MAX - 3 and Y_MIN + 3 <= n[1] <= Y_MAX - 3):
                         continue
-                    if g.get(*n) not in passable and g.get(*n) != MOUNTAIN or n in self.reserved:
+                    # (fences and palisades are walls too: go round, not through)
+                    if g.get(*n) not in passable and g.get(*n) != MOUNTAIN or n in self.reserved or \
+                            n in self.wb.fences[7]:
                         continue
                     came[n] = (x, y)
                     if n in reach:
@@ -1803,6 +1809,9 @@ class World:
         self.build_areas()
         self.build_underground()
         self.fill_empty_land()
+        # points of interest may have closed a gap: open any new pocket
+        self.open_valleys()
+        self.flood_reachable(quiet=True)
         print("  [world2] rendering ...")
         self.render_surface()
         self.build_plateaus()
@@ -1811,6 +1820,7 @@ class World:
         self.scatter_decor()
         for x, y, z, item in self.later_items:
             self.wb.add_item(x, y, z, item, protect=True)
+        self.clear_decor_pockets()
         self.finish_walls()
         self.write()
 
@@ -2161,7 +2171,10 @@ class World:
                 if rng.random() < 0.15:
                     put(c, rng.choice(self.FLOWERS))
         elif kind == "knoll":
-            # a little rocky hill, rendered with the learned mountain edges
+            # a little rocky hill, rendered with the learned mountain edges;
+            # it keeps its distance from ridges so it never seals a gap
+            if any(self.surface.get(x0 + dx, y0 + dy) == MOUNTAIN for dx in range(-8, 9) for dy in range(-8, 9)):
+                return self.place_poi("boulders", p)
             for c in ring(5):
                 if free(c) and dist(c, p) <= 2.2 + self.noise.value(c[0] / 2.5 + 9, c[1] / 2.5) * 2.2:
                     self.surface.set(c[0], c[1], MOUNTAIN)
@@ -2813,6 +2826,82 @@ class World:
             if o and ("Unpass" in o.flags or "CollisionEvent" in o.flags):
                 return False
         return True
+
+    def clear_decor_pockets(self, min_size=6):
+        """Scattered trees and stones can wall in a patch of open ground.
+        Flood the surface tile by tile as a player walks and cut a trail
+        through the scenery (never through structures, walls, water or rock)
+        from every sealed pocket to the rest of the world."""
+        wb = self.wb
+        z = 7
+        starts = [TEMPLE_SPAWN] + [tuple(p[:2]) for p in self.layout["places"].values() if p[2] == 7]
+        tiles = set(wb.grounds[z])
+
+        def blocking(c):
+            return [t for t in wb.items[z].get(c, []) if self.objects.get(int(str(t).split()[0])) and
+                    ("Unpass" in self.objects[int(str(t).split()[0])].flags)]
+
+        def clearable(c):
+            # open terrain under scenery the scatter pass put there
+            return c in tiles and c not in wb.protected[z] and c not in wb.walls[z] and \
+                self.surface.get(*c) in (GRASS, SAND, SNOW, DIRT, "rock soil", SOIL) and \
+                not self.near_mountain(c) and self.walkable_ground(c)
+
+        reach = set(s for s in starts if self.walkable(s[0], s[1], z))
+        queue = deque(reach)
+        while queue:
+            x, y = queue.popleft()
+            for dx, dy in DIRS8:
+                n = (x + dx, y + dy)
+                if n not in reach and self.walkable(n[0], n[1], z):
+                    reach.add(n)
+                    queue.append(n)
+        seen = set(reach)
+        cut = 0
+        for p in list(tiles):
+            if p in seen or not self.walkable(p[0], p[1], z):
+                continue
+            comp, queue = [p], deque([p])
+            seen.add(p)
+            while queue:
+                x, y = queue.popleft()
+                for dx, dy in DIRS8:
+                    n = (x + dx, y + dy)
+                    if n not in seen and self.walkable(n[0], n[1], z):
+                        seen.add(n)
+                        comp.append(n)
+                        queue.append(n)
+            if len(comp) < min_size:
+                continue
+            came = {c: None for c in comp}
+            queue = deque(comp)
+            goal = None
+            while queue and goal is None:
+                c = queue.popleft()
+                for dx, dy in DIRS4:
+                    n = (c[0] + dx, c[1] + dy)
+                    if n in came or not (n in reach or self.walkable(n[0], n[1], z) or clearable(n)):
+                        continue
+                    came[n] = c
+                    if n in reach:
+                        goal = n
+                        break
+                    queue.append(n)
+            if goal is None:
+                continue
+            c = goal
+            while c is not None:
+                for t in blocking(c):
+                    if c not in wb.protected[z]:
+                        wb.items[z][c].remove(t)
+                c = came[c]
+            cut += 1
+            reach.update(comp)
+        print("    trails cut through scenery into sealed pockets: %d" % cut)
+
+    def walkable_ground(self, c):
+        o = self.objects.get(self.wb.get_ground(c[0], c[1], 7))
+        return o is not None and "Unpass" not in o.flags
 
     def settle_spawn_homes(self):
         """A spawn home whose centre ended up under scenery or a wall moves

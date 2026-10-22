@@ -25,3 +25,4 @@ esp32/data/origmap/
 # (its objects.srv is derived from the CipSoft catalogue)
 data/espgard/
 esp32/data_espgard/
+data/espgard-seed*/

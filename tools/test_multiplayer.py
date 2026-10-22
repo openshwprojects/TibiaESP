@@ -2270,7 +2270,19 @@ def test_targeting_and_combat(clients):
     # The Rat starts facing south regardless of its spawn tile.  This setup
     # deliberately puts its sole adjacent target in another direction.  A
     # remote observer must therefore decode a 0x6B turn before the first
-    # melee result (0x8C health or the blocked-hit 0x83 puff).
+    # melee result (0x8C health or the blocked-hit 0x83 puff).  The target
+    # may decode the hit before the observer's copy has been read, so wait
+    # for the observer as well.
+    def observer_saw_result():
+        return any(
+            (event[0] == "health" and event[1] == rat_attacker.player_id) or
+            (event[0] == "effect" and event[1] == rat_attacker.pos)
+            for event in rat_observer.protocol_events[facing_event_starts[rat_observer]:])
+
+    try:
+        pump_until(clients, observer_saw_result, "observer decoding the Rat's first hit", timeout=5.0)
+    except TestFailure:
+        pass                                   # reported precisely below
     observed_combat = rat_observer.protocol_events[
         facing_event_starts[rat_observer]:
     ]
