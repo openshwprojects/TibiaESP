@@ -18,6 +18,7 @@ static HouseFieldEntry g_house_fields[MAX_HOUSE_FIELDS];
 static char g_house_line_buf[12288];
 #endif
 static int      g_house_count = 0;
+static int      g_houses_from_cache = 0;
 static uint32_t g_house_field_count = 0;
 static uint32_t g_house_field_z_start[16];
 static uint32_t g_house_field_z_end[16];
@@ -120,10 +121,24 @@ static void build_house_spatial_index(void)
     }
 }
 
+static int house_id_used(uint32_t id)
+{
+    for (int i = 0; i < g_house_count; ++i) {
+        if (g_houses[i].id == id) return 1;
+    }
+    return 0;
+}
+
+/* Three small demo houses by the Rookgaard temple, used by the house tests.
+ * They are added after the map's own houses and only when the map does not
+ * already use their ids: a generated world such as Espgard has houses 1001+
+ * of its own, and its temple courtyard is where these would stand. */
 static void setup_default_houses(void)
 {
-    g_house_count = 0;
-    g_house_field_count = 0;
+    if (house_id_used(1001) || house_id_used(1002) || house_id_used(1003) ||
+        g_house_count + 3 > MAX_HOUSES) {
+        return;
+    }
 
     /* House 1: Seaside Cottage (Rookgaard) */
     uint16_t idx1 = (uint16_t)g_house_count;
@@ -417,7 +432,7 @@ void houses_init_with_state(const char* data_dir, const char* state_dir)
             setvbuf(cf, g_house_line_buf, _IOFBF, 12288);
             char magic[8];
             uint32_t h_count = 0, f_count = 0;
-            if (fread(magic, 1, 8, cf) == 8 && memcmp(magic, "HSEIDX02", 8) == 0 &&
+            if (fread(magic, 1, 8, cf) == 8 && memcmp(magic, "HSEIDX03", 8) == 0 &&
                 fread(&h_count, sizeof(uint32_t), 1, cf) == 1 && h_count > 0 && h_count <= MAX_HOUSES &&
                 fread(&f_count, sizeof(uint32_t), 1, cf) == 1 && f_count <= MAX_HOUSE_FIELDS &&
                 fread(g_house_field_z_start, sizeof(uint32_t), 16, cf) == 16 &&
@@ -459,13 +474,16 @@ void houses_init_with_state(const char* data_dir, const char* state_dir)
                     g_house_field_count = f_count;
                     loaded_from_cache = 1;
                 }
+                g_houses_from_cache = loaded_from_cache;
             }
             fclose(cf);
         }
     }
     if (!loaded_from_cache) {
-        setup_default_houses();
+        g_house_count = 0;
+        g_house_field_count = 0;
         load_realots_houses(data_dir);
+        setup_default_houses();
         build_house_spatial_index();
         if (cache_path[0] && g_house_count > 0) {
             FILE* cf = fopen(cache_path, "wb");
@@ -473,7 +491,7 @@ void houses_init_with_state(const char* data_dir, const char* state_dir)
                 setvbuf(cf, g_house_line_buf, _IOFBF, 12288);
                 uint32_t h_count = (uint32_t)g_house_count;
                 uint32_t f_count = g_house_field_count;
-                fwrite("HSEIDX02", 1, 8, cf);
+                fwrite("HSEIDX03", 1, 8, cf);
                 fwrite(&h_count, sizeof(uint32_t), 1, cf);
                 fwrite(&f_count, sizeof(uint32_t), 1, cf);
                 fwrite(g_house_field_z_start, sizeof(uint32_t), 16, cf);
@@ -512,8 +530,10 @@ void houses_init_with_state(const char* data_dir, const char* state_dir)
         }
     }
 #else
-    setup_default_houses();
+    g_house_count = 0;
+    g_house_field_count = 0;
     load_realots_houses(data_dir);
+    setup_default_houses();
     build_house_spatial_index();
 #endif
     if (state_dir && state_dir[0]) {
@@ -527,6 +547,11 @@ void houses_init_with_state(const char* data_dir, const char* state_dir)
 int houses_count(void)
 {
     return g_house_count;
+}
+
+int houses_loaded_from_cache(void)
+{
+    return g_houses_from_cache;
 }
 
 House* house_get_by_index(int index)

@@ -119,7 +119,14 @@ def run_espgard_suite():
             except OSError:
                 time.sleep(0.1)
         require(connected, "Timed out waiting for tibiaesp.exe to listen on 127.0.0.1:7171")
-        print("  [PASS 03/16] tibiaesp.exe booted cleanly with TIBIAESP_MAP_ROOT=data/espgard")
+        # exactly the generated world's houses: no Rookgaard demo houses on top
+        import urllib.request
+        status = json.loads(urllib.request.urlopen("http://127.0.0.1:8080/api/status", timeout=5).read())
+        layout_houses = json.loads((espgard_dir / "layout.json").read_text(encoding="utf-8"))["houses"]
+        require(status["houses_total"] == len(layout_houses),
+                f"server indexed {status['houses_total']} houses, the layout has {len(layout_houses)}")
+        print("  [PASS 03/16] tibiaesp.exe booted cleanly with TIBIAESP_MAP_ROOT=data/espgard "
+              f"({status['houses_total']} houses)")
         wait_for_spawn(c)
         if c.pos != (32097, 32219, 7):
             send_words(c, "/tp 32097 32219 7")

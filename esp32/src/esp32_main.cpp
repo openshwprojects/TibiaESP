@@ -717,9 +717,10 @@ static void print_esp32_status()
                   (unsigned)(LittleFS.totalBytes() / 1024));
     Serial.printf("SoftAP IP     : %s (Login=%d, Game=%d, HTTP=%d)\n",
                   WiFi.softAPIP().toString().c_str(), LOGIN_PORT, GAME_PORT, HTTP_PORT);
-    Serial.printf("Catalogs      : Monsters=%u, Homes=%u, NPCs=%u, Houses=%d\n",
+    Serial.printf("Catalogs      : Monsters=%u, Homes=%u, NPCs=%u, Houses=%d%s\n",
                   monster_catalog_count(), monster_home_catalog_count(),
-                  npc_catalog_count(), houses_count());
+                  npc_catalog_count(), houses_count(),
+                  houses_loaded_from_cache() ? " (cached)" : "");
     Serial.printf("MoveUse Rules : Portals=%d, CoordRules=%d, PAK=%d\n",
                   world_map_portal_count(), world_map_coord_rule_count(),
                   world_map_pak_enabled());

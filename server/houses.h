@@ -69,6 +69,8 @@ void houses_init_with_state(const char* data_dir, const char* state_dir);
 int  houses_save(void);
 int  houses_load(void);
 int  houses_count(void);
+/* 1 when the static house table came from houses_idx.bin (ESP32 boot cache) */
+int  houses_loaded_from_cache(void);
 House* house_get_by_index(int index);
 
 /* House querying */

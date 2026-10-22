@@ -487,7 +487,9 @@ PLATFORMIO_DATA_DIR=data_espgard pio run -t uploadfs   # the Espgard world
 console without resetting it (`--reset` does): `status`, `bench` (RSA timing),
 `perf`/`perfreset` (the section profiler), `verbose`, and `load N S`, which
 runs N loopback bots for S seconds on the chip itself. Measured with Espgard:
-boot 3.7 s, an RSA login decryption 9.3 ms (mbedTLS hardware MPI), a walk step
+boot 3.7 s on the first start after flashing a world (it builds its index
+caches) and about 0.5 s after that, an RSA login decryption 9.3 ms (mbedTLS
+hardware MPI), a walk step
 about 0.16 ms, and 5 bots walking, talking and fighting use about 3% of the loop
 with 129 KB of internal heap and 4.2 MB of PSRAM free. lwIP has 16 sockets: the listeners, the HTTP server and
 the loopback bots share them, so `load` uses at most 5-8 bots.
