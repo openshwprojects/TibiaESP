@@ -454,6 +454,8 @@ How it is made (`tools/espgard/world_v2.py`):
 (diagonal steps, holes, rope spots, ladders, grates and stairs) and fails when
 an NPC, boss lair, quest chest or area entrance cannot be reached;
 `--show Z X1 Y1 X2 Y2` prints a floor region with the reachable tiles marked.
+`seed_check.py 1 2 3` builds the world with other seeds into scratch datasets
+and validates each, so rules that only break on some terrain show up.
 `render_sites.py` renders an overview of every floor and every landmark,
 travel place and hunting-area floor to `data/espgard/renders`, drawing the
 floor above outdoors as the client does. `tools/map_viewer.py` renders any
