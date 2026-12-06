@@ -1,10 +1,19 @@
 # TibiaESP
 
-A Tibia 7.7 server written in plain, old-style C++ (C++98, no STL, no heap,
-no exceptions) so that it can later run on an ESP32. Today it is one small
-PC binary that a stock Tibia 7.7 / 7.72 client can log into and walk around
-in. It reads the original Tibia 7.7 text-sector map directly and starts the
-test character in Rookgaard.
+A Tibia 7.7 game server (OTS) written in plain, old-style C++ (C++98, no
+STL, no exceptions; every large table is a fixed-size pool allocated once at
+start-up). The same sources build a PC server and a firmware for an ESP32-S3
+with 16 MB flash and 8 MB PSRAM, which runs the original Rookgaard map for up
+to 36 players while drawing about 0.6 W from a 5 V supply. A stock Tibia
+7.70 - 7.72 client logs in; only the server address in its executable has to
+be changed.
+
+Write-up with measurements and a video (Polish):
+https://www.elektroda.pl/rtvforum/topic4189098.html
+
+The original CipSoft data files (map, monsters, NPCs, item catalogue) are not
+part of this repository; see "Build and run" for extracting them locally, or
+build the generated Espgard world instead.
 
 ```
 server/                 login + game server in one process
@@ -15,7 +24,7 @@ server/                 login + game server in one process
   combat_model.*        deterministic classic combat + skill/XP curves
   monster_catalog.*     lazy .mon definitions + fixed Rook spawn-home index
   npc_catalog.*         fixed Rook index + on-demand original dialogue
-  main.cpp              select() loop over both listeners and four players
+  main.cpp              PC entry point: select() loop over listeners, players, web dashboard
   login_protocol.*      login handshake: MOTD + character list
   game_session.*        game world: login, map, walking, turning, talking
   world_map.*           cached original .sec map + objects.srv metadata
@@ -25,6 +34,15 @@ server/                 login + game server in one process
   rsa.* rsa_keys.h      RSA-1024 decryption of the login block
   bignum.*              1024-bit integer with Montgomery mod-exp
   xtea.*                XTEA block cipher
+  inventory.*           equipment and world-owned container pool
+  player_store.*        character save files
+  houses.*              houses, doors, rent
+  http_server.*         web dashboard and JSON API
+  save_queue.*          crash-safe file writes (background task on the ESP32)
+  perf.*                section profiler behind /api/perf and the serial "perf"
+  rookgaard_ai.*        persistent AI players and their director (ENABLE_AI)
+  rookgaard_ai_stubs.inc  ENABLE_AI 0 replacement (ESP32 build)
+  static_tile_cache.inc cached walk/hazard flags of static map tiles
   Makefile, build.bat   build with g++
 tools/
   patch_client_ip.py    point a Tibia.exe at another login server address
@@ -47,12 +65,13 @@ tools/
   gen_rsa_keys.py       regenerates server/rsa_keys.h from the primes
   run_tests.py          every suite against a fresh server and fresh state
   load_test.py          bot load test with the server's section profile
+  profile_player_bots.py  isolated socketless player-AI profiler
   esp32_serial.py       ESP32 serial console (status, perf, load bots)
   map_viewer.py         Tibia.dat/.spr map renderer, minimap and web viewer
   espgard/              the Espgard world: learners, generator, validator,
                         site renderer (see "Espgard" below)
 esp32/                  PlatformIO firmware for the ESP32-S3
-Tibia 7.7/              Tibia 7.70 client, patched for this server and MC
+Tibia 7.7/              your Tibia 7.70 client (not included, git-ignored)
 ```
 
 ## Build and run (Windows, MSYS2/MinGW g++)
@@ -64,7 +83,8 @@ roughly 180 MB of proprietary data never enters the repository:
 powershell -ExecutionPolicy Bypass -File tools\extract_origmap.ps1
 ```
 
-By default the script reads `W:\Tibia\tibia-game.tarball.tar.gz` and creates
+Pass the path of `tibia-game.tarball.tar.gz` (the leaked 7.7 server files,
+not included here) with `-Archive <path>`. The script creates
 `data\realots-map\origmap`, `data\realots-map\mon`, the 19 Rookgaard
 `.npc` scripts in `data\realots-map\npc`,
 `data\realots-map\dat\map.dat`, `data\realots-map\dat\monster.db`,
@@ -87,15 +107,20 @@ tibiaesp.exe --selftest
 tibiaesp.exe
 ```
 
+From the repository root, `run_tibia_server.bat` starts the original Tibia
+world and `run_espgard_server.bat` starts Espgard. Both launchers install a
+staged `server/tibiaesp-next.exe` on the next start; close the existing server
+first so Windows can replace its executable.
+
 On Linux/macOS use `make` and `make test` instead. The server listens on
 7171 (login) and 7172 (game) on every interface and logs what happens:
 
 ```
-[192.168.0.213] login request: version 772, os 2, account 1234
-[192.168.0.213] -> accepted, sending character list (Test @ TibiaESP, game server 192.168.0.213:7172)
-[192.168.0.213] game login: version 772, os 2, account 1234, character "Test"
+[127.0.0.1] login request: version 772, os 2, account 1234
+[127.0.0.1] -> accepted, sending character list (Test @ TibiaESP, game server 127.0.0.1:7172)
+[127.0.0.1] game login: version 772, os 2, account 1234, character "Test"
 Original map loaded from ../data/realots-map
-[192.168.0.213] -> Test enters the world at 32097,32219,7
+[127.0.0.1] -> Test enters the world at 32097,32219,7
 ```
 
 Four local test accounts are defined in `accounts.cpp`; each password matches
@@ -139,8 +164,10 @@ the per-action log lines on or off.
    hands and the arrow slot retain the classic permissive behavior and accept
    any carried item. Slot compatibility, attack, defense, armor, range,
    container capacity and item weight come from the original `objects.srv`
-   catalogue. The character's base combat values and 400 oz base capacity
-   come from `mon/human.mon`; capacity grows by 10 oz per level. Floor pickup
+   catalogue. Base combat values come from `mon/human.mon`. Vocations have
+   470 oz capacity at level 8, then gain 25 oz per level for knights, 20 for
+   paladins, and 10 for mages; promotions retain that growth. Characters with
+   no vocation use the loaded race's capacity progression. Floor pickup
    enforces remaining capacity using the complete weight of nested containers.
    Carried items can also be dropped on an adjacent floor
    tile and picked up again; this small mutable floor overlay lasts for the
@@ -163,13 +190,52 @@ the per-action log lines on or off.
    containers and the floor. The strongest equipped source is combined with
    (rather than overwritten by) an active light spell.
 
-   All four players can be online together. Nearby players see each other
+   Several players can be online together. Nearby players see each other
    appear, move, turn and leave, and receive local say/whisper/yell speech.
    Starter mana is 100. For now every character can cast, without vocation or
    level requirements: `utevo lux` (20 mana), `utevo gran lux` (60), `exura`
    (25), `exura gran` (40), and `exori vis` (20). Successful casts have a
    one-second exhaustion; light decays over its 7.7 duration. `!hurt N` remains
    a test helper for exercising healing and health broadcasts.
+
+   `/play <level> <vocation>` prepares a new hunting setup, for example
+   `/play 25 ek` or `/play 60 elder druid`. Levels are 8–500; vocations accept
+   `k`, `ek`, `p`, `rp`, `s`, `ms`, `d`, `ed`, full names, or IDs 1–8.
+   This **replaces your carried equipment and backpack contents** with randomized,
+   level-appropriate gear, charged runes, mana fluids, food, tools, and equipped
+   and spare rings. Supply backpacks fill about 95% of calculated capacity,
+   including equipment and backpack weight. Knights mainly receive IH below
+   level 25 and UH from level 25; mages mainly receive offensive runes and
+   mana fluids; paladins receive matching ammunition, healing, and mana.
+   Everyone also gets supporting runes. Knights and mages carry an activated
+   magic light wand in the arrow slot; paladins keep ammunition there and
+   carry their wand in the tools backpack. It sets vocation-specific health and mana,
+   trains the relevant combat skills, restores your condition, and teleports you
+   near a suitable natural monster spawn on the loaded map. The destination is
+   checked for a walkable route to the hunt. Repeating the command rerolls the
+   setup. Invalid arguments or unavailable gear/hunts leave the character alone.
+
+   Player-like AI actors use `/spawnbot <vocation> <level> [name]`, for example
+   `/spawnbot ek 32 MyBot` or `/spawnbot ed 30`. They receive vocation- and
+   level-appropriate equipment, supplies, skills, health, and mana, and use the
+   normal player movement, combat, spells, damage, corpse, and creature packets.
+   Say `follow me MyBot`, `attackme MyBot`, `roam MyBot`, or `stay MyBot`; the
+   same orders are available as `/followbot`, `/attackbot`, `/roam`, and
+   `/staybot`. A `*` target applies an order or greeting to every owned bot.
+   Following bots assist the owner's target, ranged vocations keep distance,
+   reload compatible ammunition from carried backpacks, abandon temporarily
+   unreachable targets, and navigate nearby ladders and floor transitions
+   without teleporting through a blocked route. Idle sorcerers and druids turn
+   blank runes into vocation-appropriate runes. `/bots` lists them,
+   `/dismissbot <name|*>` removes owned bots, and `/botauto <count>` maintains
+   an autonomous roaming population while reserving slots for real clients.
+   Owned-bot PvP is attributed to the controlling player, including fight
+   lock, skulls, and frags; disconnecting the owner immediately clears assisted
+   PvP. Autonomous targets are bounded by current bot/session capacity instead
+   of retrying an impossible population. AI bodies are visual but non-lootable, preventing
+   generated hunting kits from becoming an item or container-pool exploit.
+   Nearby greetings and topics such as `job`, `level`, `vocation`, `gear`,
+   `runes`, `help`, and `bye` receive contextual spoken replies.
 
    Slash commands use the same strict command form throughout: `/fx` displays
    six sample effects, `/fx all` shows all 25, `/fx 0-24` broadcasts one,
@@ -208,8 +274,9 @@ the per-action log lines on or off.
    dead-session state. The zero-health player-data update drives the stock
    client's classic death flow; protocol 7.7 has no separate death opcode.
    Reconnecting respawns the character at the temple with
-   full recalculated health and mana. Character state persists across reconnects
-   for the current server run, but it is not written to disk yet.
+   full recalculated health and mana. Character state is written to `players/` in the
+   state directory on logout and by the periodic autosave, so it survives a
+   restart.
 
    Original-map actions now include sewer grates, ladders, stairs, rope spots,
    sign text through the classic LOOK action, FontSize-1 book text windows,
@@ -232,8 +299,8 @@ changed only the second-instance branch and saved the pre-MC client as
 python tools/patch_client_mc.py "Tibia 7.7/Tibia.exe"
 ```
 
-The fixed-pool event loop supports four simultaneous game sessions plus four
-pending login connections. Login and game sockets accumulate fragmented TCP
+The fixed-pool event loop supports up to 1040 game sessions on the PC (36
+on the ESP32, see below) plus 32 pending login connections (4 on the ESP32). Login and game sockets accumulate fragmented TCP
 frames independently, so a client that sends only part of a packet cannot
 hold walking, combat, map expiry or monster timers. Pending handshakes expire
 after five seconds and every outgoing write has a short total deadline. This
@@ -272,10 +339,14 @@ session can never make it fail; the real save files are backed up and
 restored around the run:
 
 ```bash
-python tools/run_tests.py                  # all 39 suites
+python tools/run_tests.py                  # all 47 suites
 python tools/run_tests.py test_espgard -v  # selected suites, full output on failure
 python tools/run_tests.py --list
 python tools/load_test.py --bots 32 --seconds 60   # bot load + /api/perf profile
+python tools/profile_player_bots.py --bots 8 --seconds 30  # socketless /spawnbot AI
+python tools/profile_player_bots.py --mode auto --bots 16 --seconds 60 \
+    --combat-monsters 16 --combat-every 5 \
+    --max-loop-cpu 5 --max-bot-ai-cpu 1           # profiled AI + CPU gate
 ```
 
 All 59 client commands in the 7.7 dispatch table of CipSoft's game binary
@@ -285,13 +356,17 @@ furniture, tile refresh, reports) and checks the answers;
 `test_login_hardening.py` covers wrong passwords, the account and address
 lockouts, name rules and the waiting list. `GET /api/perf` (`?reset=1`)
 returns the server's section profiler: loop, packets per opcode, world tick,
-monster AI, pathfinding, map descriptions and the output flush.
+monster AI, player-bot AI/pathfinding, map descriptions and the output flush.
+`profile_player_bots.py` starts its own server and temporary state, resets the
+profile after actor setup, validates that AI work was measured, and removes the
+server and state afterward. Optional `--max-*-cpu` budgets make it exit nonzero
+on a performance regression. Stop any manually running local server first.
 
 The individual suites can still be run against a server started by hand,
 from the repository root:
 
 ```bash
-python tools/test_login.py                  # character list from 192.168.0.213
+python tools/test_login.py                  # character list from 127.0.0.1
 python tools/test_login.py 127.0.0.1 1234 wrong
 python tools/test_game.py                   # enter the world, walk, talk, log out
 python tools/test_game.py 127.0.0.1 --v770 # attached stock 7.70 layout
@@ -299,6 +374,10 @@ python tools/test_multiplayer.py 127.0.0.1  # four simultaneous 7.70 clients
 python tools/test_map_interactions.py       # real map actions and text windows
 python tools/test_combat_model.py           # pure deterministic combat vectors
 python tools/test_inventory_catalog.py      # original item/equipment/capacity data
+python tools/test_player_store.py           # large inventories and rune charge persistence
+python tools/test_player_bots.py 127.0.0.1  # dialogue, follow/ladders, runes, auto bots, attackme
+python tools/test_house_catalog.py          # real houses, clean temple, and ESP cache migration
+python tools/test_play_isolated.py          # build and test /play on both maps using private ports
 python tools/test_monster_catalog.py        # all .mon files and lazy caching
 python tools/test_npc_catalog.py            # Rook NPC metadata and dialogue
 python tools/test_npc_world.py              # live Cipfried map + speech test
@@ -469,32 +548,81 @@ interactive viewer (`serve`) from `Tibia.dat`/`Tibia.spr`.
 
 ## ESP32-S3 firmware
 
-`esp32/` is a PlatformIO project (Arduino framework) for an ESP32-S3 with
-16 MB flash and 8 MB PSRAM. It compiles the same `server/` sources with
-`ESP_PLATFORM`, opens a Wi-Fi access point (`192.168.4.1`, login 7171, game
-7172, dashboard on port 80) and reads its world from LittleFS (a 13 MB
-partition). The large catalogues (monsters, NPC scripts, houses, the player
-save buffer) live in PSRAM. Saves go to a background task on the other core
-through a 16-slot queue, so the game loop does not wait for the flash; only
-when that queue is full is a save written directly.
+`esp32/` is a PlatformIO project for an ESP32-S3 with 16 MB flash and 8 MB
+PSRAM (N16R8). It compiles the same `server/` sources with `ESP_PLATFORM`,
+opens a Wi-Fi access point (`TibiaESP`, password `tibia1234`, `192.168.4.1`;
+login 7171, game 7172, dashboard on port 80) and reads its world from LittleFS
+(a 12.9 MB partition). The large tables (map sector cache, container pool,
+monsters, NPC scripts, houses, sessions) live in PSRAM. Saves go to a
+background task on the other core through a 16-slot queue, so the game loop
+does not wait for the flash.
 
-```bash
-cd esp32
-pio run -t upload                                  # firmware
-PLATFORMIO_DATA_DIR=data_espgard pio run -t uploadfs   # the Espgard world
+Two environments build the same firmware:
+
+| env | framework | lwIP sockets | players | first build |
+|-----|-----------|--------------|---------|-------------|
+| `esp32s3` (default) | Arduino, prebuilt libraries | 16 | 12 | a few minutes |
+| `esp32s3_idf` | Arduino as an ESP-IDF 5.3 component (pioarduino) | 40 (`sdkconfig.tibiaesp`) | 36 | about 20 minutes, downloads ESP-IDF |
+
+Every player holds one socket; the three listeners and one dashboard client
+take four, so `MAX_GAME_SESSIONS` is `CONFIG_LWIP_MAX_SOCKETS - 4`. The ESP32
+build sets `ENABLE_AI 0` (`server/config.h`): the AI players' navigation
+tables need about 1.4 MB of static RAM, more than the internal SRAM, so
+`rookgaard_ai_stubs.inc` replaces them. 128 monster records are available
+(12 for natural spawns, the rest for `/spawn`).
+
+Put local settings (COM port, a local ESP-IDF checkout) into the git-ignored
+`esp32/platformio_local.ini`, for example:
+
+```ini
+[env:esp32s3_idf]
+upload_port = COM5
+platform_packages =
+    framework-espidf @ symlink://../../esp-idf-v5.3.6
 ```
 
-`esp32/data_espgard` is a copy of `data/espgard/{dat,mon,npc,world.pak}`
-(without `owners.dat`). `tools/esp32_serial.py` talks to the board's serial
-console without resetting it (`--reset` does): `status`, `bench` (RSA timing),
-`perf`/`perfreset` (the section profiler), `verbose`, and `load N S`, which
-runs N loopback bots for S seconds on the chip itself. Measured with Espgard:
-boot 3.7 s on the first start after flashing a world (it builds its index
-caches) and about 0.5 s after that, an RSA login decryption 9.3 ms (mbedTLS
-hardware MPI), a walk step
-about 0.16 ms, and 5 bots walking, talking and fighting use about 3% of the loop
-with 129 KB of internal heap and 4.2 MB of PSRAM free. lwIP has 16 sockets: the listeners, the HTTP server and
-the loopback bots share them, so `load` uses at most 5-8 bots.
+The LittleFS image is built from a data directory with `dat/`, `mon/`, `npc/`
+and `world.pak`. Neither world ships with the repository:
+
+```bash
+# original Rookgaard, from the extracted data (see "Build and run")
+python tools/prepare_rookgaard_dataset.py data/rookgaard data/realots-map
+python tools/pack_map.py                  # data/rookgaard/origmap -> world.pak
+mkdir esp32/data && cp -r data/rookgaard/{dat,mon,npc,world.pak} esp32/data/
+# or the generated Espgard world (see "Espgard")
+mkdir esp32/data_espgard && cp -r data/espgard/{dat,mon,npc,world.pak} esp32/data_espgard/
+
+cd esp32
+pio run -e esp32s3_idf -t upload                          # firmware
+pio run -e esp32s3_idf -t uploadfs                        # esp32/data
+PLATFORMIO_DATA_DIR=data_espgard pio run -e esp32s3_idf -t uploadfs   # Espgard
+```
+
+`tools/esp32_serial.py` talks to the board's serial console without resetting
+it: `status`, `bench` (RSA timing), `perf`/`perfreset` (the section profiler),
+`verbose`, and `load N S`, which runs N loopback bots for S seconds on the chip
+itself.
+
+Measured on Rookgaard:
+
+- boot 6.9 s on the first start after flashing a world (it builds its index
+  caches), about 0.7 s after that;
+- RSA login decryption 9.8 ms (CRT + the hardware RSA accelerator via
+  mbedTLS), a walk step 0.17 - 0.21 ms;
+- 36 real-protocol clients connected over Wi-Fi from a PC
+  (`esp32s3_idf`), each walking one step at a time and talking:
+
+  | players | spread over the island: loop CPU / step p95 | all on one screen: loop CPU / step p95 |
+  |---------|---------------------------------------------|----------------------------------------|
+  | 12 | 4.8% / 55 ms | 7.4% / 38 ms |
+  | 24 | 8.6% / 35 ms | 18.3% / 306 ms |
+  | 36 | 14.4% / 42 ms | 37.2% / 1746 ms |
+
+  The 37th client gets the waiting list. Power from the 5 V supply stays at
+  0.6 - 0.7 W with 35 players (about 0.6 W idle).
+
+Internal SRAM is the tight resource: under full load about 15-20 KB of heap
+remain free, so the 32 KB server task is created before Wi-Fi starts.
 
 ## References
 
@@ -516,3 +644,10 @@ the loopback bots share them, so `load` uses at most 5-8 bots.
   [OTHire](https://github.com/Ezzz-dev/OTHire), public GPL OpenTibia-family
   reimplementations used as clean-room references for classic combat,
   experience and skill progression. No proprietary server source is copied.
+
+## License
+
+TibiaESP is licensed under the GNU General Public License v3.0, see `LICENSE`.
+`server/miniz.c` keeps its own MIT license. The Tibia client and the original
+CipSoft data files are not part of this repository and are not covered by
+this license.

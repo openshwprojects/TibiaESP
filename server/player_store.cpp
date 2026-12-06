@@ -5,6 +5,8 @@
 #include "accounts.h"
 #include "inventory.h"
 #include "houses.h"
+#include "world_map.h"
+#include "net.h"
 #include "save_queue.h"
 
 #include <stdio.h>
@@ -13,21 +15,64 @@
 
 #ifdef _WIN32
 #include <direct.h>
+#include <io.h>
 #define MKDIR(p) _mkdir(p)
 #else
+#include <dirent.h>
 #include <sys/stat.h>
 #define MKDIR(p) mkdir(p, 0777)
 #endif
 
 static const char PLAYER_STORE_MAGIC[8] = {'T', 'I', 'B', 'P', 'L', 'Y', '0', '1'};
 static const char HOUSE_ITEMS_MAGIC[8]  = {'T', 'I', 'B', 'H', 'S', 'E', '0', '1'};
-#define PLAYER_STORE_VERSION 4
+static const char WORLD_FLOOR_MAGIC[8]  = {'T', 'I', 'B', 'F', 'L', 'R', '0', '1'};
+#define PLAYER_STORE_VERSION 6
 #define PATH_CAPACITY        512
 
 static char g_players_dir[PATH_CAPACITY] = {0};
 static int g_enabled = 0;
+static int g_assume_empty = 0;
 static uint64_t g_last_house_items_hash = 0;
 static int g_house_items_saved_once = 0;
+static int g_house_items_load_incomplete = 0;
+static uint64_t g_last_world_floor_hash = 0;
+static int g_world_floor_saved_once = 0;
+static uint64_t g_last_player_save_hash[ACCOUNT_COUNT];
+static uint8_t g_player_saved_once[ACCOUNT_COUNT];
+
+/* Keep ordinary belongings recovered from old saves even when a removed
+ * test house no longer owns their tile. Only saved item locations qualify. */
+struct RestoredFloorPosition {
+    uint16_t x, y;
+    uint8_t z;
+};
+static RestoredFloorPosition g_restored_floor_positions[FLOOR_ITEM_CAPACITY];
+static uint16_t g_restored_floor_position_count = 0;
+
+static int synthetic_house_door(uint16_t type)
+{
+    return type == ITEM_HOUSE_DOOR_CLOSED || type == ITEM_HOUSE_DOOR_OPEN;
+}
+
+static int restored_floor_position(uint16_t x, uint16_t y, uint8_t z)
+{
+    for (uint16_t i = 0; i < g_restored_floor_position_count; ++i) {
+        const RestoredFloorPosition* position = &g_restored_floor_positions[i];
+        if (position->x == x && position->y == y && position->z == z) return 1;
+    }
+    return 0;
+}
+
+static void remember_restored_floor_position(uint16_t x, uint16_t y, uint8_t z)
+{
+    if (restored_floor_position(x, y, z) ||
+        g_restored_floor_position_count >= FLOOR_ITEM_CAPACITY) return;
+    RestoredFloorPosition* position =
+        &g_restored_floor_positions[g_restored_floor_position_count++];
+    position->x = x;
+    position->y = y;
+    position->z = z;
+}
 
 static int make_account_path(char* out, size_t out_cap, uint32_t account_number, const char* ext)
 {
@@ -63,8 +108,15 @@ static int make_path(char* out, size_t out_cap, uint32_t account_number)
 int player_store_init(const char* base_dir)
 {
     g_enabled = 0;
+    g_assume_empty = 0;
     g_last_house_items_hash = 0;
     g_house_items_saved_once = 0;
+    g_house_items_load_incomplete = 0;
+    g_last_world_floor_hash = 0;
+    g_world_floor_saved_once = 0;
+    g_restored_floor_position_count = 0;
+    memset(g_last_player_save_hash, 0, sizeof(g_last_player_save_hash));
+    memset(g_player_saved_once, 0, sizeof(g_player_saved_once));
     memset(g_players_dir, 0, sizeof(g_players_dir));
 
     if (!base_dir || !base_dir[0]) {
@@ -111,6 +163,13 @@ int player_store_delete(uint32_t account_number)
     if (!g_enabled) {
         return 0;
     }
+    for (uint16_t i = 0; i < ACCOUNT_COUNT; ++i) {
+        const AccountRecord* acc = account_by_index(i);
+        if (acc && acc->number == account_number) {
+            g_last_player_save_hash[i] = 0;
+            g_player_saved_once[i] = 0;
+        }
+    }
     char path[PATH_CAPACITY];
     if (!make_path(path, sizeof(path), account_number)) {
         return 0;
@@ -118,11 +177,72 @@ int player_store_delete(uint32_t account_number)
     return remove(path) == 0;
 }
 
+void player_store_set_assume_empty(int empty)
+{
+    g_assume_empty = empty ? 1 : 0;
+}
+
+void player_store_wipe_all(void)
+{
+    save_queue_drain();
+    g_restored_floor_position_count = 0;
+    g_last_house_items_hash = 0;
+    g_house_items_saved_once = 0;
+    g_house_items_load_incomplete = 0;
+    g_last_world_floor_hash = 0;
+    g_world_floor_saved_once = 0;
+    memset(g_last_player_save_hash, 0, sizeof(g_last_player_save_hash));
+    memset(g_player_saved_once, 0, sizeof(g_player_saved_once));
+    if (!g_enabled || !g_players_dir[0]) {
+        return;
+    }
+#ifdef _WIN32
+    char pattern[PATH_CAPACITY + 16];
+    snprintf(pattern, sizeof(pattern), "%s/*", g_players_dir);
+    struct _finddata_t fd;
+    intptr_t handle = _findfirst(pattern, &fd);
+    if (handle != -1) {
+        do {
+            if (strcmp(fd.name, ".") == 0 || strcmp(fd.name, "..") == 0) {
+                continue;
+            }
+            const char* dot = strrchr(fd.name, '.');
+            if (dot && (strcmp(dot, ".dat") == 0 || strcmp(dot, ".tmp") == 0)) {
+                char full[PATH_CAPACITY + 64];
+                snprintf(full, sizeof(full), "%s/%s", g_players_dir, fd.name);
+                remove(full);
+            }
+        } while (_findnext(handle, &fd) == 0);
+        _findclose(handle);
+    }
+#else
+    DIR* dir = opendir(g_players_dir);
+    if (dir) {
+        struct dirent* ent;
+        while ((ent = readdir(dir)) != 0) {
+            if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) {
+                continue;
+            }
+            const char* dot = strrchr(ent->d_name, '.');
+            if (dot && (strcmp(dot, ".dat") == 0 || strcmp(dot, ".tmp") == 0)) {
+                char full[PATH_CAPACITY + 64];
+                snprintf(full, sizeof(full), "%s/%s", g_players_dir, ent->d_name);
+                remove(full);
+            }
+        }
+        closedir(dir);
+    }
+#endif
+}
+
 #if defined(ESP_PLATFORM)
 #include <esp_heap_caps.h>
 #endif
 
-#define PLAYER_IO_BUF_SIZE 16384
+/* A full high-level hunting kit can contain roughly 6,000 runes/vials in
+ * several hundred backpacks. Its recursive save exceeds the former 16 KiB
+ * limit; keep this bounded buffer in PSRAM on the ESP32, off its task stack. */
+#define PLAYER_IO_BUF_SIZE 65536
 
 static uint8_t* get_io_buf(void)
 {
@@ -229,9 +349,7 @@ static int deserialize_item_mem(MemReader* mr, InventoryStore* store, InventoryI
     if (is_container) {
         uint8_t count = 0;
         if (!mr_read(mr, &count, sizeof(uint8_t))) return 0;
-        if (count > INVENTORY_CONTAINER_MAX) {
-            count = INVENTORY_CONTAINER_MAX;
-        }
+        if (count > INVENTORY_CONTAINER_MAX) return 0;
         InventoryItem contents[INVENTORY_CONTAINER_MAX];
         memset(contents, 0, sizeof(contents));
         for (uint8_t i = 0; i < count; ++i) {
@@ -245,13 +363,42 @@ static int deserialize_item_mem(MemReader* mr, InventoryStore* store, InventoryI
         out_item->subtype = subtype;
         out_item->action_id = action_id;
     } else {
-        inventory_make_item(type, subtype, out_item);
+        if (!inventory_make_item(type, subtype, out_item)) return 0;
+        /* Rune charges are server-side subtype data on plain client items.
+         * inventory_make_item intentionally clears plain item subtypes. */
+        if (type >= 3148 && type <= 3203) out_item->subtype = subtype;
         out_item->action_id = action_id;
     }
+    /* Old save versions record the item's active type but no remaining
+     * lifetime. Resume active lights/other Expire stages with a fresh
+     * catalogue duration instead of leaving them permanently un-timed. */
+    inventory_start_decay(out_item, net_now_ms());
     return 1;
 }
 
-int player_store_save(GameWorld* world, uint8_t player_index)
+static inline uint64_t fnv1a_init(void)
+{
+    return (static_cast<uint64_t>(0xCBF29CE4u) << 32) | 0x84222325u;
+}
+
+static inline uint64_t fnv1a_step(uint64_t h, uint32_t v)
+{
+    const uint64_t prime = (static_cast<uint64_t>(0x00000100u) << 32) | 0x000001B3u;
+    return (h ^ v) * prime;
+}
+
+static inline uint64_t fnv1a_bytes(const uint8_t* data, size_t len)
+{
+    uint64_t h = fnv1a_init();
+    const uint64_t prime = (static_cast<uint64_t>(0x00000100u) << 32) | 0x000001B3u;
+    for (size_t i = 0; i < len; ++i) {
+        h ^= static_cast<uint64_t>(data[i]);
+        h *= prime;
+    }
+    return h;
+}
+
+int player_store_save(GameWorld* world, uint16_t player_index)
 {
     if (!world || player_index >= ACCOUNT_COUNT) {
         return 0;
@@ -369,7 +516,24 @@ int player_store_save(GameWorld* world, uint8_t player_index)
     if (!mw_write(&mw, ch->guild_rank, 32)) return 0;
     if (!mw_write(&mw, ch->guild_nick, 32)) return 0;
 
-    return save_queue_write(final_path, mw.buf, mw.pos);
+    /* 11. Player Nationality (v5+: pl/br/esp/en/swe) */
+    if (!mw_write(&mw, &ch->nationality, sizeof(uint8_t))) return 0;
+
+    /* 12. Multi-stage Quest Progress (v6+; skull_deadline_ms is remaining ms) */
+    if (!mw_write(&mw, ch->quest_stage_ids, sizeof(ch->quest_stage_ids))) return 0;
+    if (!mw_write(&mw, ch->quest_stage_vals, sizeof(ch->quest_stage_vals))) return 0;
+
+    const uint64_t cur_hash = fnv1a_bytes(mw.buf, mw.pos);
+    if (g_player_saved_once[player_index] && g_last_player_save_hash[player_index] == cur_hash) {
+        return 1;
+    }
+    if (!save_queue_write(final_path, mw.buf, mw.pos)) {
+        return 0;
+    }
+    g_assume_empty = 0;
+    g_last_player_save_hash[player_index] = cur_hash;
+    g_player_saved_once[player_index] = 1;
+    return 1;
 }
 
 /* Open a save for reading after pending background writes have landed; a
@@ -386,9 +550,14 @@ static FILE* open_save_for_reading(const char* path)
     return f;
 }
 
-int player_store_load(GameWorld* world, uint8_t player_index)
+int player_store_load(GameWorld* world, uint16_t player_index)
 {
     if (!world || player_index >= ACCOUNT_COUNT) {
+        return 0;
+    }
+    g_last_player_save_hash[player_index] = 0;
+    g_player_saved_once[player_index] = 0;
+    if (g_assume_empty) {
         return 0;
     }
     const AccountRecord* acc = account_by_index(player_index);
@@ -462,7 +631,15 @@ int player_store_load(GameWorld* world, uint8_t player_index)
     if (!mr_read(&mr, ch->quests_completed, 32 * sizeof(uint8_t))) return 0;
 
     /* 5. Inventory Initialization & Slots */
-    inventory_state_init(&ch->inventory, &world->inventory_store);
+    /* Load into an empty inventory. Creating the starter kit here would
+     * orphan its two containers when saved slots replace them below. */
+    ch->inventory.store = &world->inventory_store;
+    for (int slot = 0; slot <= INVENTORY_LAST_SLOT; ++slot)
+        ch->inventory.slots[slot].container = INVENTORY_NO_CONTAINER;
+    for (int window = 0; window < INVENTORY_WINDOW_COUNT; ++window) {
+        ch->inventory.open[window] = INVENTORY_NO_CONTAINER;
+        ch->inventory.open_anchor[window] = INVENTORY_NO_CONTAINER;
+    }
     for (int slot = INVENTORY_FIRST_SLOT; slot <= INVENTORY_LAST_SLOT; ++slot) {
         if (!deserialize_item_mem(&mr, &world->inventory_store, &ch->inventory.slots[slot])) {
             return 0;
@@ -502,6 +679,7 @@ int player_store_load(GameWorld* world, uint8_t player_index)
     ch->blessings = 0;
     ch->vip_count = 0;
     ch->bank_balance = 0;
+    ch->nationality = default_player_nationality(player_index);
     memset(ch->vip_entries, 0, sizeof(ch->vip_entries));
 
     if (mr_read(&mr, &ch->skull, sizeof(uint8_t))) {
@@ -541,23 +719,28 @@ int player_store_load(GameWorld* world, uint8_t player_index)
                 ch->guild_rank[31] = '\0';
                 ch->guild_nick[31] = '\0';
             }
+            if (version >= 5) {
+                uint8_t nat = 0;
+                if (mr_read(&mr, &nat, sizeof(uint8_t)) && nat < AI_NAT_COUNT) {
+                    ch->nationality = nat;
+                }
+            }
+            if (version >= 6) {
+                mr_read(&mr, ch->quest_stage_ids, sizeof(ch->quest_stage_ids));
+                mr_read(&mr, ch->quest_stage_vals, sizeof(ch->quest_stage_vals));
+            } else if (ch->skull == SKULL_WHITE && ch->skull_deadline_ms > 15u * 60u * 1000u) {
+                ch->skull_deadline_ms = 15u * 60u * 1000u;
+            }
         }
     }
 
     ch->initialized = 1;
     ch->inventory_ready = 1;
+    if (version == PLAYER_STORE_VERSION) {
+        g_last_player_save_hash[player_index] = fnv1a_bytes(io_buf, mr.pos);
+        g_player_saved_once[player_index] = 1;
+    }
     return 1;
-}
-
-static inline uint64_t fnv1a_init(void)
-{
-    return (static_cast<uint64_t>(0xCBF29CE4u) << 32) | 0x84222325u;
-}
-
-static inline uint64_t fnv1a_step(uint64_t h, uint32_t v)
-{
-    const uint64_t prime = (static_cast<uint64_t>(0x00000100u) << 32) | 0x000001B3u;
-    return (h ^ v) * prime;
 }
 
 static uint64_t hash_house_item(uint64_t h, const InventoryStore* store, const InventoryItem* item)
@@ -583,12 +766,19 @@ int player_store_save_house_items(GameWorld* world)
     if (!world || !g_enabled || !g_players_dir[0]) {
         return 0;
     }
+    /* Preserve the source file if any saved item could not be recovered.
+     * A later successful load clears this guard. */
+    if (g_house_items_load_incomplete) return 0;
     static uint16_t match_indices[FLOOR_ITEM_CAPACITY];
     uint16_t house_item_count = 0;
     uint64_t cur_hash = fnv1a_init();
     for (uint16_t i = 0; i < world->floor_count; ++i) {
         const FloorItem* fi = &world->floor_items[i];
-        if (fi->item.type != 0 && house_find_by_tile(fi->x, fi->y, fi->z) != 0) {
+        if (fi->item.type != 0 &&
+            (!synthetic_house_door(fi->item.type) ||
+             house_find_by_door(fi->x, fi->y, fi->z, 0) != 0) &&
+            (house_find_by_tile(fi->x, fi->y, fi->z) != 0 ||
+             restored_floor_position(fi->x, fi->y, fi->z))) {
             match_indices[house_item_count++] = i;
             cur_hash = fnv1a_step(cur_hash, fi->x);
             cur_hash = fnv1a_step(cur_hash, fi->y);
@@ -637,8 +827,174 @@ int player_store_load_house_items(GameWorld* world)
     if (!world || !g_enabled || !g_players_dir[0]) {
         return 0;
     }
+    g_restored_floor_position_count = 0;
+    g_house_items_saved_once = 0;
+    g_house_items_load_incomplete = 0;
     char path[PATH_CAPACITY];
     int n = snprintf(path, sizeof(path), "%s/house_items.dat", g_players_dir);
+    if (n <= 0 || (size_t)n >= sizeof(path)) {
+        return 0;
+    }
+
+    uint8_t* io_buf = get_io_buf();
+    if (!io_buf) return 0;
+
+    FILE* f = open_save_for_reading(path);
+    if (!f) {
+        return 0;
+    }
+    g_house_items_load_incomplete = 1;
+    size_t nread = fread(io_buf, 1, PLAYER_IO_BUF_SIZE, f);
+    fclose(f);
+    if (nread < 10) {
+        return 0;
+    }
+
+    MemReader mr;
+    mr.buf = io_buf;
+    mr.pos = 0;
+    mr.len = nread;
+
+    char magic[8];
+    uint16_t count = 0;
+    if (!mr_read(&mr, magic, 8) || memcmp(magic, HOUSE_ITEMS_MAGIC, 8) != 0 ||
+        !mr_read(&mr, &count, sizeof(uint16_t))) {
+        return 0;
+    }
+
+    uint64_t cur_hash = fnv1a_init();
+    int loaded = 0;
+    int complete = 1;
+    for (uint16_t i = 0; i < count; ++i) {
+        uint16_t x = 0, y = 0;
+        uint8_t z = 0;
+        InventoryItem item;
+        if (!mr_read(&mr, &x, sizeof(uint16_t)) ||
+            !mr_read(&mr, &y, sizeof(uint16_t)) ||
+            !mr_read(&mr, &z, sizeof(uint8_t)) ||
+            !deserialize_item_mem(&mr, &world->inventory_store, &item)) {
+            complete = 0;
+            break;
+        }
+        const int house_door = synthetic_house_door(item.type);
+        if (house_door && !house_find_by_door(x, y, z, 0)) {
+            inventory_release_item(&world->inventory_store, &item);
+            continue;
+        }
+        FloorItem* fi = 0;
+        if (house_door) {
+            /* Startup already creates fixture doors. Saved open/closed
+             * states replace that overlay, and repeated old records merge. */
+            for (uint16_t existing = 0; existing < world->floor_count; ++existing) {
+                FloorItem* candidate = &world->floor_items[existing];
+                if (candidate->x == x && candidate->y == y && candidate->z == z &&
+                    synthetic_house_door(candidate->item.type)) {
+                    fi = candidate;
+                    inventory_release_item(&world->inventory_store, &fi->item);
+                    break;
+                }
+            }
+        }
+        if (item.type != 0 && (fi || world->floor_count < FLOOR_ITEM_CAPACITY)) {
+            if (!fi) fi = &world->floor_items[world->floor_count++];
+            fi->x = x;
+            fi->y = y;
+            fi->z = z;
+            fi->item = item;
+            cur_hash = fnv1a_step(cur_hash, x);
+            cur_hash = fnv1a_step(cur_hash, y);
+            cur_hash = fnv1a_step(cur_hash, z);
+            cur_hash = hash_house_item(cur_hash, &world->inventory_store, &item);
+            if (!house_door && !house_find_by_tile(x, y, z))
+                remember_restored_floor_position(x, y, z);
+            ++loaded;
+        } else {
+            if (item.type != 0) complete = 0;
+            inventory_release_item(&world->inventory_store, &item);
+        }
+    }
+
+    g_last_house_items_hash = cur_hash;
+    g_house_items_load_incomplete = !complete;
+    /* Rewrite the first autosave after loading, even when filtering leaves
+     * an empty world, so stale doors and duplicate records leave the save. */
+    g_house_items_saved_once = 0;
+    return loaded;
+}
+
+static int is_persistable_loose_floor_item(const FloorItem* fi)
+{
+    if (!fi || fi->item.type == 0) return 0;
+    if (synthetic_house_door(fi->item.type)) return 0;
+    if (fi->item.type >= 2118u && fi->item.type <= 2130u) return 0; /* temporary magic fields */
+    if (world_map_catalog_ready() && world_map_item_is_corpse(fi->item.type)) return 0;
+    if (house_find_by_tile(fi->x, fi->y, fi->z) != 0) return 0;
+    if (restored_floor_position(fi->x, fi->y, fi->z)) return 0;
+    return 1;
+}
+
+int player_store_save_world_floor(GameWorld* world)
+{
+    if (!world || !g_enabled || !g_players_dir[0]) {
+        return 0;
+    }
+    static uint16_t match_indices[FLOOR_ITEM_CAPACITY];
+    uint16_t loose_count = 0;
+    uint64_t cur_hash = fnv1a_init();
+    for (uint16_t i = 0; i < world->floor_count; ++i) {
+        const FloorItem* fi = &world->floor_items[i];
+        if (is_persistable_loose_floor_item(fi)) {
+            match_indices[loose_count++] = i;
+            cur_hash = fnv1a_step(cur_hash, fi->x);
+            cur_hash = fnv1a_step(cur_hash, fi->y);
+            cur_hash = fnv1a_step(cur_hash, fi->z);
+            cur_hash = hash_house_item(cur_hash, &world->inventory_store, &fi->item);
+        }
+    }
+    if (g_world_floor_saved_once && cur_hash == g_last_world_floor_hash) {
+        return 1;
+    }
+
+    char final_path[PATH_CAPACITY];
+    int n = snprintf(final_path, sizeof(final_path), "%s/world_floor.dat", g_players_dir);
+    if (n <= 0 || (size_t)n >= sizeof(final_path)) {
+        return 0;
+    }
+
+    uint8_t* io_buf = get_io_buf();
+    if (!io_buf) return 0;
+    MemWriter mw;
+    mw.buf = io_buf;
+    mw.pos = 0;
+    mw.cap = PLAYER_IO_BUF_SIZE;
+
+    if (!mw_write(&mw, WORLD_FLOOR_MAGIC, 8)) return 0;
+    if (!mw_write(&mw, &loose_count, sizeof(uint16_t))) return 0;
+
+    for (uint16_t m = 0; m < loose_count; ++m) {
+        const FloorItem* fi = &world->floor_items[match_indices[m]];
+        if (!mw_write(&mw, &fi->x, sizeof(uint16_t))) return 0;
+        if (!mw_write(&mw, &fi->y, sizeof(uint16_t))) return 0;
+        if (!mw_write(&mw, &fi->z, sizeof(uint8_t))) return 0;
+        if (!serialize_item_mem(&mw, &world->inventory_store, &fi->item)) return 0;
+    }
+
+    if (!save_queue_write(final_path, mw.buf, mw.pos)) {
+        return 0;
+    }
+    g_last_world_floor_hash = cur_hash;
+    g_world_floor_saved_once = 1;
+    return 1;
+}
+
+int player_store_load_world_floor(GameWorld* world)
+{
+    if (!world || !g_enabled || !g_players_dir[0]) {
+        return 0;
+    }
+    g_world_floor_saved_once = 0;
+    char path[PATH_CAPACITY];
+    int n = snprintf(path, sizeof(path), "%s/world_floor.dat", g_players_dir);
     if (n <= 0 || (size_t)n >= sizeof(path)) {
         return 0;
     }
@@ -663,7 +1019,7 @@ int player_store_load_house_items(GameWorld* world)
 
     char magic[8];
     uint16_t count = 0;
-    if (!mr_read(&mr, magic, 8) || memcmp(magic, HOUSE_ITEMS_MAGIC, 8) != 0 ||
+    if (!mr_read(&mr, magic, 8) || memcmp(magic, WORLD_FLOOR_MAGIC, 8) != 0 ||
         !mr_read(&mr, &count, sizeof(uint16_t))) {
         return 0;
     }
@@ -680,7 +1036,9 @@ int player_store_load_house_items(GameWorld* world)
             !deserialize_item_mem(&mr, &world->inventory_store, &item)) {
             break;
         }
-        if (item.type != 0 && world->floor_count < FLOOR_ITEM_CAPACITY) {
+        if (item.type != 0 && world->floor_count < FLOOR_ITEM_CAPACITY &&
+            !synthetic_house_door(item.type) &&
+            house_find_by_tile(x, y, z) == 0) {
             FloorItem* fi = &world->floor_items[world->floor_count++];
             fi->x = x;
             fi->y = y;
@@ -691,11 +1049,12 @@ int player_store_load_house_items(GameWorld* world)
             cur_hash = fnv1a_step(cur_hash, z);
             cur_hash = hash_house_item(cur_hash, &world->inventory_store, &item);
             ++loaded;
+        } else {
+            inventory_release_item(&world->inventory_store, &item);
         }
     }
-
-    g_last_house_items_hash = cur_hash;
-    g_house_items_saved_once = 1;
+    g_last_world_floor_hash = cur_hash;
+    g_world_floor_saved_once = 1;
     return loaded;
 }
 
@@ -705,7 +1064,7 @@ int player_store_save_all(GameWorld* world)
         return 0;
     }
     int saved_count = 0;
-    for (uint8_t i = 0; i < ACCOUNT_COUNT; ++i) {
+    for (uint16_t i = 0; i < ACCOUNT_COUNT; ++i) {
         if (world->characters[i].initialized) {
             if (player_store_save(world, i)) {
                 ++saved_count;
@@ -725,7 +1084,7 @@ int player_store_deliver_depot_item(GameWorld* world, uint32_t account_number, c
     if (!acc || acc->player_index >= ACCOUNT_COUNT) {
         return 0;
     }
-    uint8_t pidx = acc->player_index;
+    uint16_t pidx = acc->player_index;
     CharacterRuntimeState* ch = &world->characters[pidx];
     if (!ch->initialized) {
         if (!initialize_character(world, pidx)) {

@@ -61,26 +61,55 @@ struct WorldMapTile {
     WorldMapItem items[WORLD_MAP_TILE_ITEMS];
 };
 
+#define WORLD_MAP_ITEM_TYPE_CAP 6000u
+extern int g_world_map_enabled;
+extern int g_world_map_catalog_ready;
+extern uint32_t g_world_map_mutation_epoch;
+extern const uint32_t* g_world_map_type_flags;
+extern const uint16_t* g_world_map_type_speeds;
+extern const uint32_t* g_world_map_type_weights;
+
 /* Load metadata and enable sectors under root/origmap. The start position is
  * used to verify the matching sector exists. Returns 1 on success. */
 int world_map_init(const char* root, int start_x, int start_y, int start_z);
-int world_map_enabled(void);
-int world_map_catalog_ready(void);
+static inline int world_map_enabled(void) { return g_world_map_enabled; }
+static inline int world_map_catalog_ready(void) { return g_world_map_catalog_ready; }
+const char* world_map_root_path(void);
 
 /* Returns 1 and fills tile when a non-empty map tile exists. */
 int world_map_get_tile(int x, int y, int z, WorldMapTile* tile);
+
+/* Fast single-sector handle for bulk 32x32 tile reads (valid until next sector load). */
+const void* world_map_acquire_sector(int sector_x, int sector_y, int z);
+int world_map_sector_tile(const void* sec_handle, int rx, int ry, WorldMapTile* tile);
 
 /* A tile is walkable when it exists and has no object flagged Unpass. */
 int world_map_is_walkable(int x, int y, int z);
 
 /* Waypoints value of a tile's ground object, or fallback when unavailable. */
 uint16_t world_map_walk_speed(int x, int y, int z, uint16_t fallback);
+static inline uint16_t world_map_item_walk_speed(uint16_t item_id, uint16_t fallback)
+{
+    if (!g_world_map_type_speeds || item_id >= WORLD_MAP_ITEM_TYPE_CAP) {
+        return fallback;
+    }
+    uint16_t speed = g_world_map_type_speeds[item_id];
+    return speed ? speed : fallback;
+}
 
 /* Object-type action metadata from dat/objects.srv. A zero target/time means
  * that the corresponding attribute is absent. Flags are the public
  * WorldMapItemFlags for a client TypeID. */
-uint8_t world_map_item_type_flags(uint16_t item_id);
-int world_map_item_is_light(uint16_t item_id);
+static inline uint8_t world_map_item_type_flags(uint16_t item_id)
+{
+    return (g_world_map_type_flags && item_id < WORLD_MAP_ITEM_TYPE_CAP)
+        ? (uint8_t)(g_world_map_type_flags[item_id] & 0xFFu) : 0u;
+}
+static inline int world_map_item_is_light(uint16_t item_id)
+{
+    return (g_world_map_type_flags && item_id < WORLD_MAP_ITEM_TYPE_CAP &&
+            (g_world_map_type_flags[item_id] & 0x00200u) != 0u) ? 1 : 0;
+}
 /* Source-backed portable/static light values. A dark ChangeUse stage has
  * brightness zero even though it still carries the Light catalogue flag. */
 uint8_t world_map_item_brightness(uint16_t item_id);
@@ -97,14 +126,39 @@ int world_map_collision_displacement(uint16_t item_id,
 /* Generic object metadata, keyed by the TypeID used in objects.srv and on
  * the 7.70 client wire. Names are copied from objects.srv and are always
  * NUL-terminated when outcap is positive. */
-int world_map_item_exists(uint16_t item_id);
-int world_map_item_is_stackable(uint16_t item_id);
-int world_map_item_is_container(uint16_t item_id);
-int world_map_item_is_corpse(uint16_t item_id);
+static inline int world_map_item_exists(uint16_t item_id)
+{
+    return (g_world_map_type_flags && item_id < WORLD_MAP_ITEM_TYPE_CAP &&
+            (g_world_map_type_flags[item_id] & 0x80000000u) != 0u) ? 1 : 0;
+}
+static inline int world_map_item_is_stackable(uint16_t item_id)
+{
+    return (g_world_map_type_flags && item_id < WORLD_MAP_ITEM_TYPE_CAP &&
+            (g_world_map_type_flags[item_id] & 0x80000100u) == 0x80000100u) ? 1 : 0;
+}
+static inline int world_map_item_is_container(uint16_t item_id)
+{
+    return (g_world_map_type_flags && item_id < WORLD_MAP_ITEM_TYPE_CAP &&
+            (g_world_map_type_flags[item_id] & 0x80000400u) == 0x80000400u) ? 1 : 0;
+}
+static inline int world_map_item_is_corpse(uint16_t item_id)
+{
+    return (g_world_map_type_flags && item_id < WORLD_MAP_ITEM_TYPE_CAP &&
+            (g_world_map_type_flags[item_id] & 0x80001000u) == 0x80001000u) ? 1 : 0;
+}
 int world_map_item_can_expire(uint16_t item_id);
 uint8_t world_map_container_capacity(uint16_t item_id);
-int world_map_item_is_takeable(uint16_t item_id);
-uint32_t world_map_item_weight(uint16_t item_id);
+static inline int world_map_item_is_takeable(uint16_t item_id)
+{
+    return (g_world_map_type_flags && item_id < WORLD_MAP_ITEM_TYPE_CAP &&
+            (g_world_map_type_flags[item_id] & 0x80004000u) == 0x80004000u) ? 1 : 0;
+}
+static inline uint32_t world_map_item_weight(uint16_t item_id)
+{
+    return (g_world_map_type_flags && item_id < WORLD_MAP_ITEM_TYPE_CAP &&
+            (g_world_map_type_flags[item_id] & 0x80000000u) != 0u)
+        ? g_world_map_type_weights[item_id] : 0u;
+}
 /* Returns 1 for a known TypeID and fills every field, including zero values. */
 int world_map_item_equipment_info(uint16_t item_id,
                                   WorldMapEquipmentInfo* info);
@@ -150,6 +204,12 @@ int world_map_save_sector_delta(int sector_x, int sector_y, int sector_z);
 /* Save all active sectors marked dirty in cache. Returns count of saved sectors. */
 int world_map_save_all_dirty(void);
 
+/* Redirect mutable sector .delta reads/writes to <state_root>/map (with read
+ * fallback to <map_root>/map) so tests and snapshots never pollute origmap/map. */
+int world_map_set_delta_root(const char* state_root);
+void world_map_invalidate_sector_cache(void);
+static inline uint32_t world_map_mutation_epoch(void) { return g_world_map_mutation_epoch; }
+
 /* Check if world.pak archive is active. */
 int world_map_pak_enabled(void);
 
@@ -185,6 +245,9 @@ enum MoveUseTrigger {
 int world_map_get_coord_rules(uint8_t trigger, int x, int y, int z,
                               uint16_t item_id,
                               char rule_lines[][512], int max_rules);
+int world_map_has_coord_rule_at(uint8_t trigger, int x, int y, int z);
+void world_map_fill_sector_step_rules(int sector_x, int sector_y, int z,
+                                      uint32_t sep_rows[32], uint32_t col_rows[32]);
 
 int world_map_portal_count(void);
 int world_map_coord_rule_count(void);

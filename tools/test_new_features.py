@@ -24,7 +24,7 @@ from test_multiplayer import (
     send_words,
 )
 
-HOST = sys.argv[1] if len(sys.argv) > 1 else "192.168.0.213"
+HOST = sys.argv[1] if len(sys.argv) > 1 else "127.0.0.1"
 
 
 def test_feature4_item_spawning(client, clients):

@@ -69,7 +69,7 @@ static char g_last_error[NPC_ERROR_CAPACITY];
 static unsigned g_count;
 static int g_ready;
 
-static const char* find_arrow(char* line);
+static const char* find_arrow(const char* line);
 
 static char ascii_lower(char c)
 {
@@ -621,6 +621,57 @@ static void invalidate_catalog(void)
     g_ready = 0;
 }
 
+#if !defined(ESP_PLATFORM)
+static uint64_t npc_compute_dir_fingerprint(const char* npc_dir)
+{
+    uint64_t xsum = (static_cast<uint64_t>(0x9E3779B9u) << 32) | 0x7F4A7C15u;
+    uint64_t asum = (static_cast<uint64_t>(0xCBF29CE4u) << 32) | 0x84222325u;
+    const uint64_t fnv_prime = (static_cast<uint64_t>(0x00000100u) << 32) | 0x000001B3u;
+    uint32_t fcount = 0u;
+#ifdef _WIN32
+    static const char* const kPats[2] = { "*.npc", "*.ndb" };
+    for (int pi = 0; pi < 2; ++pi) {
+        char pattern[NPC_PATH_CAPACITY];
+        if (!join_path(pattern, sizeof(pattern), npc_dir, kPats[pi])) {
+            return 0u;
+        }
+        WIN32_FIND_DATAA data;
+        HANDLE find = FindFirstFileExA(pattern, FindExInfoBasic, &data,
+                                       FindExSearchNameMatch, 0,
+                                       FIND_FIRST_EX_LARGE_FETCH);
+        if (find == INVALID_HANDLE_VALUE) {
+            if (pi == 0) return 0u;
+            continue;
+        }
+        do {
+            if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            uint64_t fh = (static_cast<uint64_t>(0xCBF29CE4u) << 32) | 0x84222325u;
+            for (const unsigned char* p = (const unsigned char*)data.cFileName; *p; ++p) {
+                unsigned char c = *p;
+                if (c >= 'A' && c <= 'Z') c = (unsigned char)(c - 'A' + 'a');
+                fh = (fh ^ c) * fnv_prime;
+            }
+            fh = (fh ^ (uint64_t)data.nFileSizeLow) * fnv_prime;
+            fh = (fh ^ (uint64_t)data.nFileSizeHigh) * fnv_prime;
+            fh = (fh ^ (uint64_t)data.ftLastWriteTime.dwLowDateTime) * fnv_prime;
+            fh = (fh ^ (uint64_t)data.ftLastWriteTime.dwHighDateTime) * fnv_prime;
+            xsum ^= fh;
+            asum += fh;
+            ++fcount;
+        } while (FindNextFileA(find, &data));
+        FindClose(find);
+    }
+#else
+    (void)npc_dir;
+    (void)fnv_prime;
+    return 0u;
+#endif
+    if (fcount == 0u) return 0u;
+    uint64_t fp = (xsum ^ (asum * fnv_prime)) ^ ((uint64_t)fcount << 32) ^ (uint64_t)fcount;
+    return fp ? fp : 1u;
+}
+#endif
+
 int npc_catalog_init(const char* map_root)
 {
     invalidate_catalog();
@@ -656,6 +707,36 @@ int npc_catalog_init(const char* map_root)
             fclose(cf);
         }
     }
+#else
+    char pc_cache_path[NPC_PATH_CAPACITY];
+    pc_cache_path[0] = '\0';
+    uint64_t pc_dir_fp = npc_compute_dir_fingerprint(g_npc_dir);
+    if (pc_dir_fp != 0u &&
+        join_path(pc_cache_path, sizeof(pc_cache_path), map_root, "npc_idx_pc.bin")) {
+        FILE* cf = fopen(pc_cache_path, "rb");
+        if (cf) {
+            char magic[8];
+            uint64_t cached_fp = 0u;
+            uint32_t def_sz = 0u, count = 0u, pool_used = 0u;
+            if (fread(magic, 1, 8, cf) == 8 && memcmp(magic, "NPCIDX02", 8) == 0 &&
+                fread(&cached_fp, sizeof(uint64_t), 1, cf) == 1 && cached_fp == pc_dir_fp &&
+                fread(&def_sz, sizeof(uint32_t), 1, cf) == 1 && def_sz == (uint32_t)sizeof(NpcDefinition) &&
+                fread(&count, sizeof(uint32_t), 1, cf) == 1 &&
+                count > 0u && count <= NPC_CATALOG_MAX_NPCS &&
+                fread(&pool_used, sizeof(uint32_t), 1, cf) == 1 &&
+                pool_used <= NPC_SCRIPT_POOL_CAPACITY &&
+                fread(g_definitions, sizeof(NpcDefinition), count, cf) == count &&
+                fread(g_script_pool, 1, pool_used, cf) == pool_used) {
+                fclose(cf);
+                g_count = count;
+                g_script_pool_used = pool_used;
+                g_ready = 1;
+                clear_error();
+                return 1;
+            }
+            fclose(cf);
+        }
+    }
 #endif
 
 #ifdef _WIN32
@@ -668,7 +749,9 @@ int npc_catalog_init(const char* map_root)
             invalidate_catalog();
             return 0;
         }
-        find = FindFirstFileA(pattern, &data);
+        find = FindFirstFileExA(pattern, FindExInfoBasic, &data,
+                                FindExSearchNameMatch, 0,
+                                FIND_FIRST_EX_LARGE_FETCH);
         if (find == INVALID_HANDLE_VALUE) {
             set_error("cannot enumerate NPC directory: %s", g_npc_dir);
             invalidate_catalog();
@@ -726,6 +809,30 @@ int npc_catalog_init(const char* map_root)
             fclose(cf);
         }
     }
+#else
+    if (pc_dir_fp != 0u && pc_cache_path[0]) {
+        char tmp_path[NPC_PATH_CAPACITY + 8];
+        snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", pc_cache_path);
+        FILE* cf = fopen(tmp_path, "wb");
+        if (cf) {
+            uint32_t def_sz = (uint32_t)sizeof(NpcDefinition);
+            uint32_t count = g_count;
+            uint32_t pool_used = g_script_pool_used;
+            int ok = (fwrite("NPCIDX02", 1, 8, cf) == 8 &&
+                      fwrite(&pc_dir_fp, sizeof(uint64_t), 1, cf) == 1 &&
+                      fwrite(&def_sz, sizeof(uint32_t), 1, cf) == 1 &&
+                      fwrite(&count, sizeof(uint32_t), 1, cf) == 1 &&
+                      fwrite(&pool_used, sizeof(uint32_t), 1, cf) == 1 &&
+                      fwrite(g_definitions, sizeof(NpcDefinition), count, cf) == count &&
+                      fwrite(g_script_pool, 1, pool_used, cf) == pool_used);
+            if (fclose(cf) == 0 && ok) {
+                remove(pc_cache_path);
+                rename(tmp_path, pc_cache_path);
+            } else {
+                remove(tmp_path);
+            }
+        }
+    }
 #endif
     g_ready = 1;
     clear_error();
@@ -758,22 +865,27 @@ const NpcDefinition* npc_catalog_find_name(const char* name)
         set_error("invalid NPC name lookup");
         return 0;
     }
+    const char c0 = ascii_lower(name[0]);
+    const size_t name_len = strlen(name);
     for (unsigned i = 0; i < g_count; ++i) {
-        const char* file = g_definitions[i].file_name;
-        const char* dot = strrchr(file, '.');
-        size_t stem = dot ? (size_t)(dot - file) : strlen(file);
-        if (ascii_equal(g_definitions[i].name, name)) {
-            clear_error();
+        if (ascii_lower(g_definitions[i].name[0]) == c0 &&
+            ascii_equal(g_definitions[i].name, name)) {
+            if (g_last_error[0]) clear_error();
             return &g_definitions[i];
         }
-        if (strlen(name) == stem) {
-            size_t j = 0;
-            while (j < stem && ascii_lower(name[j]) == ascii_lower(file[j])) {
-                ++j;
-            }
-            if (j == stem) {
-                clear_error();
-                return &g_definitions[i];
+        const char* file = g_definitions[i].file_name;
+        if (ascii_lower(file[0]) == c0) {
+            const char* dot = strrchr(file, '.');
+            size_t stem = dot ? (size_t)(dot - file) : strlen(file);
+            if (name_len == stem) {
+                size_t j = 1;
+                while (j < stem && ascii_lower(name[j]) == ascii_lower(file[j])) {
+                    ++j;
+                }
+                if (j == stem) {
+                    if (g_last_error[0]) clear_error();
+                    return &g_definitions[i];
+                }
             }
         }
     }
@@ -781,10 +893,10 @@ const NpcDefinition* npc_catalog_find_name(const char* name)
     return 0;
 }
 
-static const char* find_arrow(char* line)
+static const char* find_arrow(const char* line)
 {
     int quoted = 0;
-    for (char* p = line; p[0] && p[1]; ++p) {
+    for (const char* p = line; p[0] && p[1]; ++p) {
         if (*p == '"' && (p == line || p[-1] != '\\')) {
             quoted = !quoted;
         }
@@ -1052,24 +1164,39 @@ static int match_rule(char* lhs, uint8_t situation,
             return 1;
         }
 
+        if (condition[0] == '"') {
+            if (!match_text_condition(condition, text, &text_cursor)) return 0;
+            continue;
+        }
+        if (ascii_equal(condition, "ADDRESS")) {
+            if (situation != NPC_SITUATION_ADDRESS) return 0;
+            continue;
+        }
+        if (ascii_equal(condition, "BUSY")) {
+            if (situation != NPC_SITUATION_BUSY) return 0;
+            continue;
+        }
+        if (ascii_equal(condition, "VANISH")) {
+            if (situation != NPC_SITUATION_VANISH) return 0;
+            continue;
+        }
+        if (ascii_equal(condition, "male")) {
+            if (context->sex != NPC_SEX_MALE) return 0;
+            continue;
+        }
+        if (ascii_equal(condition, "female")) {
+            if (context->sex != NPC_SEX_FEMALE) return 0;
+            continue;
+        }
+        if (ascii_equal(condition, "premium")) {
+            if (!context->premium) return 0;
+            continue;
+        }
+
         char clean[128];
         strip_spaces(clean, sizeof(clean), condition);
 
-        if (condition[0] == '"') {
-            if (!match_text_condition(condition, text, &text_cursor)) return 0;
-        } else if (ascii_equal(condition, "ADDRESS")) {
-            if (situation != NPC_SITUATION_ADDRESS) return 0;
-        } else if (ascii_equal(condition, "BUSY")) {
-            if (situation != NPC_SITUATION_BUSY) return 0;
-        } else if (ascii_equal(condition, "VANISH")) {
-            if (situation != NPC_SITUATION_VANISH) return 0;
-        } else if (ascii_equal(condition, "male")) {
-            if (context->sex != NPC_SEX_MALE) return 0;
-        } else if (ascii_equal(condition, "female")) {
-            if (context->sex != NPC_SEX_FEMALE) return 0;
-        } else if (ascii_equal(condition, "premium")) {
-            if (!context->premium) return 0;
-        } else if (ascii_equal(clean, "Knight")) {
+        if (ascii_equal(clean, "Knight")) {
             if (context->vocation != 1 && context->vocation != 5) return 0;
         } else if (ascii_equal(clean, "Paladin")) {
             if (context->vocation != 2 && context->vocation != 6) return 0;
@@ -1494,40 +1621,100 @@ int npc_catalog_reply(const NpcDefinition* definition,
     memset(&best, 0, sizeof(best));
 
     if (definition->script_cached) {
+        /* Precompute bitmask of ASCII letters that begin a word in `text`.
+         * Any rule starting with a quoted literal whose first letter is not
+         * in this mask cannot match left-to-right in match_rule(). */
+        uint32_t text_wstart_mask = 0u;
+        for (const char* tp = text; *tp; ++tp) {
+            if (tp == text || !ascii_is_word(tp[-1])) {
+                char lc = ascii_lower(*tp);
+                if (lc >= 'a' && lc <= 'z') {
+                    text_wstart_mask |= (1u << (unsigned)(lc - 'a'));
+                }
+            }
+        }
         const char* cursor = g_script_pool + definition->script_offset;
         const char* end = cursor + definition->script_length;
+        const char* prev_rhs = 0;
+        const char* best_rhs = 0;
         while (cursor < end) {
-            size_t rule_len = strlen(cursor);
-            if (rule_len < sizeof(line)) {
-                memcpy(line, cursor, rule_len + 1);
+            const char* rule_start = cursor;
+            const char* arrow = find_arrow(rule_start);
+            if (!arrow) {
+                cursor += strlen(rule_start) + 1;
+                continue;
+            }
+            const char* rhs_ptr = arrow + 2;
+            while (*rhs_ptr && ascii_is_space(*rhs_ptr)) {
+                ++rhs_ptr;
+            }
+            cursor = rhs_ptr + strlen(rhs_ptr) + 1;
+            const char* effective_rhs = rhs_ptr;
+            if (*rhs_ptr == '*') {
+                effective_rhs = prev_rhs;
             } else {
-                memcpy(line, cursor, sizeof(line) - 1);
-                line[sizeof(line) - 1] = 0;
+                prev_rhs = rhs_ptr;
             }
-            cursor += rule_len + 1;
-            const char* arrow = find_arrow(line);
-            NpcRuleAction action;
-            if (!arrow) continue;
-            char* mutable_arrow = (char*)arrow;
-            *mutable_arrow = 0;
+
+            const char* lp = rule_start;
+            while (lp < arrow && ascii_is_space(*lp)) {
+                ++lp;
+            }
+            if (lp < arrow) {
+                if (lp[0] == '"') {
+                    if (lp + 1 < arrow) {
+                        char fc = ascii_lower(lp[1]);
+                        if (fc >= 'a' && fc <= 'z' &&
+                            !(text_wstart_mask & (1u << (unsigned)(fc - 'a')))) {
+                            continue;
+                        }
+                    }
+                } else if (situation != NPC_SITUATION_ADDRESS &&
+                           (size_t)(arrow - lp) >= 7u &&
+                           lp[0] == 'A' && memcmp(lp, "ADDRESS", 7u) == 0 &&
+                           (lp + 7 == arrow || lp[7] == ',' || ascii_is_space(lp[7]))) {
+                    continue;
+                } else if (situation != NPC_SITUATION_BUSY &&
+                           (size_t)(arrow - lp) >= 4u &&
+                           lp[0] == 'B' && memcmp(lp, "BUSY", 4u) == 0 &&
+                           (lp + 4 == arrow || lp[4] == ',' || ascii_is_space(lp[4]))) {
+                    continue;
+                } else if (situation != NPC_SITUATION_VANISH &&
+                           (size_t)(arrow - lp) >= 6u &&
+                           lp[0] == 'V' && memcmp(lp, "VANISH", 6u) == 0 &&
+                           (lp + 6 == arrow || lp[6] == ',' || ascii_is_space(lp[6]))) {
+                    continue;
+                }
+            }
+
+            size_t lhs_len = (size_t)(arrow - lp);
+            if (lhs_len >= sizeof(line)) {
+                lhs_len = sizeof(line) - 1;
+            }
+            memcpy(line, lp, lhs_len);
+            line[lhs_len] = 0;
             char* lhs = trim(line);
-            const char* rhs = trim(mutable_arrow + 2);
-            if (!parse_rule_action(rhs, &previous, &action, context, var_num, has_var_num)) {
-                set_error("invalid or overlong NPC action in %s",
-                          definition->file_name);
-                return 0;
-            }
-            previous = action;
 
             int conditions = 0;
             int short_circuit = 0;
             if (match_rule(lhs, situation, context, text, var_num, has_var_num,
                            &conditions, &short_circuit) &&
                 (short_circuit || conditions > best_conditions)) {
-                best = action;
+                best_rhs = effective_rhs;
                 best_conditions = conditions;
                 matched = 1;
                 if (short_circuit) break;
+            }
+        }
+        if (matched) {
+            if (best_rhs) {
+                if (!parse_rule_action(best_rhs, &previous, &best, context, var_num, has_var_num)) {
+                    set_error("invalid or overlong NPC action in %s",
+                              definition->file_name);
+                    return 0;
+                }
+            } else {
+                memset(&best, 0, sizeof(best));
             }
         }
     } else {

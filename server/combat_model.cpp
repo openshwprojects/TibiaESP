@@ -16,10 +16,13 @@ static uint64_t add_saturated(uint64_t a, uint64_t b)
 
 static uint64_t multiply_saturated(uint64_t a, uint64_t b)
 {
-    const uint64_t maximum = u64_max_value();
     if (a == 0 || b == 0) {
         return 0;
     }
+    if ((a | b) <= (uint64_t)0xFFFFFFFFu) {
+        return a * b;
+    }
+    const uint64_t maximum = u64_max_value();
     return a > maximum / b ? maximum : a * b;
 }
 
@@ -86,6 +89,10 @@ uint32_t combat_triangular_roll(uint32_t skill, uint32_t value,
 {
     const uint32_t average = ((random_a % 100u) +
                               (random_b % 100u)) / 2u;
+    if (skill <= 10000u && value <= 10000u) {
+        const uint64_t skill_term = (uint64_t)5u * (uint64_t)skill + 50u;
+        return (uint32_t)((skill_term * (uint64_t)value * (uint64_t)average) / 10000u);
+    }
     const uint64_t skill_term = add_saturated(
         multiply_saturated(5u, (uint64_t)skill), 50u);
     const uint64_t base = multiply_saturated(skill_term, (uint64_t)value);
@@ -164,7 +171,32 @@ CombatDamageResult combat_resolve_melee(
     return result;
 }
 
-uint64_t combat_experience_for_level(uint32_t level)
+uint32_t combat_capacity_hundredths(uint32_t level, uint8_t vocation,
+                                    uint32_t source_base_ounces,
+                                    uint32_t source_per_level_ounces)
+{
+    if (level == 0u) level = 1u;
+    uint64_t capacity;
+    if (vocation >= 1u && vocation <= 8u) {
+        if (level <= 8u) {
+            capacity = 400u + (level - 1u) * 10u;
+        } else {
+            const uint8_t base_vocation = (uint8_t)((vocation - 1u) % 4u);
+            const uint32_t gain = base_vocation == 0u ? 25u :
+                                  (base_vocation == 1u ? 20u : 10u);
+            capacity = 470u + (uint64_t)(level - 8u) * gain;
+        }
+    } else {
+        capacity = source_base_ounces +
+            (uint64_t)(level - 1u) * source_per_level_ounces;
+    }
+    return to_u32_saturated(multiply_saturated(capacity, 100u));
+}
+
+static uint64_t g_exp_lut[256];
+static int g_exp_lut_ready = 0;
+
+static uint64_t combat_experience_for_level_calc(uint32_t level)
 {
     if (level <= 1u) {
         return 0;
@@ -186,14 +218,47 @@ uint64_t combat_experience_for_level(uint32_t level)
     return multiply_saturated(multiply_saturated(n, polynomial), 50u);
 }
 
+static void combat_ensure_exp_lut(void)
+{
+    if (!g_exp_lut_ready) {
+        for (uint32_t lv = 0u; lv < 256u; ++lv) {
+            g_exp_lut[lv] = combat_experience_for_level_calc(lv);
+        }
+        g_exp_lut_ready = 1;
+    }
+}
+
+uint64_t combat_experience_for_level(uint32_t level)
+{
+    if (level < 256u) {
+        combat_ensure_exp_lut();
+        return g_exp_lut[level];
+    }
+    return combat_experience_for_level_calc(level);
+}
+
 uint32_t combat_level_for_experience(uint64_t experience)
 {
+    combat_ensure_exp_lut();
+    if (experience < g_exp_lut[255]) {
+        uint32_t low = 1u;
+        uint32_t high = 254u;
+        while (low < high) {
+            const uint32_t middle = (low + high + 1u) >> 1;
+            if (g_exp_lut[middle] <= experience) {
+                low = middle;
+            } else {
+                high = middle - 1u;
+            }
+        }
+        return low;
+    }
     /* Binary search avoids a level-by-level loop for imported characters. */
-    uint32_t low = 1u;
+    uint32_t low = 255u;
     uint32_t high = ~(uint32_t)0;
     while (low < high) {
         const uint32_t middle = low + (high - low) / 2u + 1u;
-        const uint64_t needed = combat_experience_for_level(middle);
+        const uint64_t needed = combat_experience_for_level_calc(middle);
         if (needed != u64_max_value() && needed <= experience) {
             low = middle;
         } else {
@@ -208,6 +273,9 @@ static uint8_t percent_of(uint64_t value, uint64_t range)
 {
     if (range == 0 || value >= range) {
         return value >= range && range != 0 ? 100u : 0u;
+    }
+    if (value <= u64_max_value() / 100u) {
+        return (uint8_t)((value * 100u) / range);
     }
 
     const uint64_t hundreds = range / 100u;
@@ -240,6 +308,14 @@ uint32_t combat_add_experience(CombatLevelState* state, uint64_t amount)
     }
     const uint32_t old_level = state->level ? state->level : 1u;
     state->experience = add_saturated(state->experience, amount);
+    if (old_level < 255u) {
+        combat_ensure_exp_lut();
+        if (state->experience >= g_exp_lut[old_level] &&
+            state->experience < g_exp_lut[old_level + 1u]) {
+            state->level = old_level;
+            return 0u;
+        }
+    }
     state->level = combat_level_for_experience(state->experience);
     return state->level > old_level ? state->level - old_level : 0u;
 }
@@ -249,9 +325,14 @@ static int valid_skill(CombatSkill skill)
     return skill >= COMBAT_SKILL_FIST && skill < COMBAT_SKILL_COUNT;
 }
 
-uint64_t combat_skill_required_tries(CombatSkill skill,
-                                      uint16_t current_level)
+static uint64_t g_skill_req_lut[COMBAT_SKILL_COUNT][128];
+static int g_skill_req_lut_ready = 0;
+
+static void combat_ensure_skill_lut(void)
 {
+    if (g_skill_req_lut_ready) {
+        return;
+    }
     static const uint32_t bases[COMBAT_SKILL_COUNT] = {
         50u, 50u, 50u, 50u, 30u, 100u, 20u
     };
@@ -261,13 +342,39 @@ uint64_t combat_skill_required_tries(CombatSkill skill,
     static const uint32_t denominators[COMBAT_SKILL_COUNT] = {
         2u, 2u, 2u, 2u, 1u, 2u, 10u
     };
+    for (unsigned s = 0; s < COMBAT_SKILL_COUNT; ++s) {
+        uint64_t req = bases[s];
+        for (unsigned lv = 0; lv <= 10u; ++lv) {
+            g_skill_req_lut[s][lv] = req;
+        }
+        for (unsigned lv = 11u; lv < 128u; ++lv) {
+            if (req != u64_max_value()) {
+                req = multiply_divide_saturated(req, numerators[s], denominators[s]);
+            }
+            g_skill_req_lut[s][lv] = req;
+        }
+    }
+    g_skill_req_lut_ready = 1;
+}
+
+uint64_t combat_skill_required_tries(CombatSkill skill,
+                                      uint16_t current_level)
+{
     if (!valid_skill(skill)) {
         return 0;
     }
-
-    uint64_t required = bases[(unsigned)skill];
-    const uint16_t steps = current_level > 10u
-        ? (uint16_t)(current_level - 10u) : 0u;
+    combat_ensure_skill_lut();
+    if (current_level < 128u) {
+        return g_skill_req_lut[(unsigned)skill][current_level];
+    }
+    static const uint32_t numerators[COMBAT_SKILL_COUNT] = {
+        3u, 3u, 3u, 3u, 2u, 3u, 11u
+    };
+    static const uint32_t denominators[COMBAT_SKILL_COUNT] = {
+        2u, 2u, 2u, 2u, 1u, 2u, 10u
+    };
+    uint64_t required = g_skill_req_lut[(unsigned)skill][127u];
+    const uint16_t steps = (uint16_t)(current_level - 127u);
     for (uint16_t i = 0; i < steps; ++i) {
         required = multiply_divide_saturated(
             required, numerators[(unsigned)skill],

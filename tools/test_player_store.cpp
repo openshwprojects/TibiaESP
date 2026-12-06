@@ -43,7 +43,7 @@ int main(void)
     TEST_ASSERT(player_store_enabled() == 1, "player_store_enabled should be 1");
 
     /* Create dummy GameWorld */
-    GameWorld world;
+    static GameWorld world;
     memset(&world, 0, sizeof(world));
     inventory_store_init(&world.inventory_store);
 
@@ -202,7 +202,7 @@ int main(void)
 
     /* Verify nested backpack */
     TEST_ASSERT(r->inventory.slots[3].type == 2854, "Backpack restored");
-    uint8_t bp_handle = r->inventory.slots[3].container;
+    uint16_t bp_handle = r->inventory.slots[3].container;
     TEST_ASSERT(bp_handle < INVENTORY_CONTAINER_COUNT, "valid bp handle");
     InventoryContainer* bp_c = &world.inventory_store.containers[bp_handle];
     TEST_ASSERT(bp_c->size == 3, "backpack has 3 items");
@@ -211,7 +211,7 @@ int main(void)
 
     /* Verify nested bag inside backpack */
     TEST_ASSERT(bp_c->items[2].type == 2853, "Bag inside backpack");
-    uint8_t bag_handle = bp_c->items[2].container;
+    uint16_t bag_handle = bp_c->items[2].container;
     TEST_ASSERT(bag_handle < INVENTORY_CONTAINER_COUNT, "valid bag handle");
     InventoryContainer* bag_c = &world.inventory_store.containers[bag_handle];
     TEST_ASSERT(bag_c->size == 2, "bag has 2 items");

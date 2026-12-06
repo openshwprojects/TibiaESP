@@ -175,8 +175,17 @@ def test_waiting_list(host):
     try:
         # Unauthenticated sockets occupy game sessions until their login
         # deadline; fill every slot, then a real login must be queued.
-        for _ in range(64):
+        pool_cap = 64
+        try:
+            with urllib.request.urlopen("http://%s:%d/api/status" % (host, HTTP_PORT), timeout=5) as resp:
+                st = json.loads(resp.read().decode())
+                pool_cap = max(1, int(st.get("max_players", 64)) - int(st.get("player_count", 0)))
+        except Exception:
+            pass
+        for idx in range(pool_cap):
             idle.append(socket.create_connection((host, 7172), timeout=5))
+            if (idx & 63) == 63:
+                time.sleep(0.01)
         time.sleep(0.3)
         sock, key, opcode, body = game_login(host, 1234, "1234", "Test")
         sock.close()

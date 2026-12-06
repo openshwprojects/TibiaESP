@@ -101,15 +101,65 @@ static int spell_words_equal(const char* input, const char* canonical)
     return *input == 0;
 }
 
+static uint32_t spell_hash_words(const char* input)
+{
+    uint32_t h = 2166136261u;
+    while (*input == ' ') {
+        ++input;
+    }
+    int prev_space = 0;
+    while (*input) {
+        if (*input == ' ') {
+            prev_space = 1;
+            ++input;
+            continue;
+        }
+        if (prev_space) {
+            h = (h ^ (uint32_t)' ') * 16777619u;
+            prev_space = 0;
+        }
+        h = (h ^ (uint32_t)(unsigned char)ascii_fold(*input++)) * 16777619u;
+    }
+    return h ^ (h >> 16);
+}
+
+static int8_t g_spell_ht[256];
+static int g_spell_ht_ready = 0;
+
+static void spell_ensure_ht(void)
+{
+    if (g_spell_ht_ready) {
+        return;
+    }
+    for (unsigned i = 0; i < 256u; ++i) {
+        g_spell_ht[i] = -1;
+    }
+    const unsigned count = (unsigned)(sizeof(g_spells) / sizeof(g_spells[0]));
+    for (unsigned i = 0; i < count; ++i) {
+        uint32_t slot = spell_hash_words(g_spells[i].words) & 255u;
+        while (g_spell_ht[slot] >= 0) {
+            slot = (slot + 1u) & 255u;
+        }
+        g_spell_ht[slot] = (int8_t)i;
+    }
+    g_spell_ht_ready = 1;
+}
+
 const SpellDefinition* spell_find(const char* words)
 {
-    if (!words) {
+    if (!words || !words[0]) {
         return 0;
     }
-    for (unsigned i = 0; i < sizeof(g_spells) / sizeof(g_spells[0]); ++i) {
-        if (spell_words_equal(words, g_spells[i].words)) {
-            return &g_spells[i];
+    spell_ensure_ht();
+    uint32_t slot = spell_hash_words(words) & 255u;
+    for (;;) {
+        int8_t idx = g_spell_ht[slot];
+        if (idx < 0) {
+            return 0;
         }
+        if (spell_words_equal(words, g_spells[idx].words)) {
+            return &g_spells[idx];
+        }
+        slot = (slot + 1u) & 255u;
     }
-    return 0;
 }

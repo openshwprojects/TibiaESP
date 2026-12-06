@@ -39,6 +39,8 @@ SUITES = [
     ("test_combat_model", "OFFLINE", []),
     ("test_corpse_decay", "OFFLINE", []),
     ("test_inventory_catalog", "OFFLINE", []),
+    ("test_player_store", "OFFLINE", []),
+    ("test_house_catalog", "OFFLINE", []),
     ("test_monster_catalog", "OFFLINE", []),
     ("test_npc_catalog", "OFFLINE", []),
     ("test_login", "LIVE", ["127.0.0.1"]),
@@ -47,9 +49,12 @@ SUITES = [
     ("test_game", "LIVE", ["127.0.0.1"]),
     ("test_multiplayer", "LIVE", ["127.0.0.1"]),
     ("test_map_interactions", "LIVE", ["127.0.0.1"]),
+    ("test_house_map", "LIVE", ["127.0.0.1"]),
     ("test_npc_world", "LIVE", ["127.0.0.1"]),
     ("test_npc_trade", "LIVE", ["127.0.0.1"]),
     ("test_natural_spawns", "LIVE", ["127.0.0.1"]),
+    ("test_play", "LIVE", ["127.0.0.1"]),
+    ("test_player_bots", "LIVE", ["127.0.0.1"]),
     ("test_slow_clients", "LIVE", ["127.0.0.1"]),
     ("test_new_features", "LIVE", ["127.0.0.1"]),
     ("test_latest_features", "LIVE", ["127.0.0.1"]),
@@ -73,6 +78,9 @@ SUITES = [
     ("test_player_persistence_live", "SELF", []),
     ("test_espgard", "SELF", []),
     ("test_espgard_world", "OFFLINE", []),
+    ("test_rookgaard_ai", "SELF", []),
+    ("test_world_save_restore", "SELF", []),
+    ("test_ai_pk_economy_restore", "SELF", []),
 ]
 
 
@@ -117,8 +125,20 @@ def build():
         sys.exit("build failed")
 
 
+STATE_ARTIFACTS = (
+    "players",
+    "owners.dat",
+    "accounts.dat",
+    "house_items.dat",
+    "world_floor.dat",
+    "ai_world_state.dat",
+    "snapshots",
+    "deltas",
+)
+
+
 def backup_real_state(dest):
-    for name in ("players", "owners.dat", "accounts.dat"):
+    for name in STATE_ARTIFACTS:
         src = os.path.join(REAL_STATE, name)
         if os.path.isdir(src):
             shutil.copytree(src, os.path.join(dest, name))
@@ -127,7 +147,7 @@ def backup_real_state(dest):
 
 
 def restore_real_state(src):
-    for name in ("players", "owners.dat", "accounts.dat"):
+    for name in STATE_ARTIFACTS:
         saved = os.path.join(src, name)
         target = os.path.join(REAL_STATE, name)
         if os.path.isdir(target):
@@ -148,6 +168,10 @@ def run_suite(name, kind, extra, workdir, timeout):
     os.makedirs(state, exist_ok=True)
     env = os.environ.copy()
     env["TIBIAESP_STATE_ROOT"] = state
+    # These legacy suites deliberately exercise the synthetic house fixture.
+    # It must never appear on a normal player's map.
+    env["TIBIAESP_TEST_HOUSES"] = "1" if name in (
+        "test_house_system", "test_batch6", "test_batch9") else "0"
     env["PYTHONUNBUFFERED"] = "1"
     server = None
     log = None

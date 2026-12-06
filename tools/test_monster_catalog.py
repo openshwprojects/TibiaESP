@@ -36,8 +36,49 @@ static unsigned same_definition(const MonsterDefinition* left,
     return left != 0 && left == right ? 1u : 0u;
 }
 
+struct HuntTestContext {
+    int rejected_race;
+    int offset;
+    unsigned calls;
+};
+
+static int hunt_test_arrival(const MonsterHomeDefinition* home, void* raw,
+                              uint16_t* x, uint16_t* y)
+{
+    HuntTestContext* context = (HuntTestContext*)raw;
+    ++context->calls;
+    if (context->rejected_race == -1 ||
+        context->rejected_race == (int)home->race_number) return 0;
+    *x = (uint16_t)(home->x + context->offset);
+    *y = home->y;
+    return 1;
+}
+
 int main(int argc, char** argv)
 {
+    if (argc == 8 && strcmp(argv[1], "--hunt-check") == 0) {
+        if (!monster_catalog_init(argv[2]) ||
+            !monster_home_catalog_init(argv[3])) {
+            std::cerr << monster_catalog_last_error() << '\n';
+            return 2;
+        }
+        HuntTestContext context;
+        context.rejected_race = atoi(argv[6]);
+        context.offset = atoi(argv[7]);
+        context.calls = 0;
+        MonsterHuntDestination hunt;
+        memset(&hunt, 0, sizeof(hunt));
+        int result = monster_home_catalog_find_hunt(
+            (uint16_t)atoi(argv[4]), (uint32_t)strtoul(argv[5], 0, 10),
+            hunt_test_arrival, &context, &hunt);
+        std::cout << "hunt=" << result << ',' << hunt.home_index << ','
+                  << hunt.race_number << ',' << hunt.x << ',' << hunt.y << ','
+                  << (unsigned)hunt.z << ',' << hunt.recommended_level << ','
+                  << monster_catalog_loaded_count() << ',' << context.calls
+                  << '\n';
+        return 0;
+    }
+
     if (argc == 4 && strcmp(argv[1], "--home-check") == 0) {
         if (!monster_catalog_init(argv[2])) {
             std::cerr << monster_catalog_last_error() << '\n';
@@ -350,6 +391,108 @@ class MonsterCatalogTests(unittest.TestCase):
     def test_indexes_every_definition_without_eager_loading(self):
         self.assertEqual(self.definition_count, 159)
         self.assertEqual(self.values["initial"], (1, self.definition_count, 0))
+
+    def run_hunt(self, map_root, home_root, level, seed=1, rejected_race=0,
+                 offset=2):
+        completed = subprocess.run(
+            [str(self.executable), "--hunt-check", str(map_root),
+             str(home_root), str(level), str(seed), str(rejected_race),
+             str(offset)], check=False, env=self._environment,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        line = next(line for line in completed.stdout.splitlines()
+                    if line.startswith("hunt="))
+        return tuple(int(value) for value in line.split("=", 1)[1].split(","))
+
+    def run_hunt_fixture(self, contents, level=25, seed=1, rejected_race=0,
+                         offset=2):
+        fixture_parent = Path(temporary_parent() or REPO_ROOT)
+        fixture_root = fixture_parent / (".tibiaesp-hunt-" + uuid.uuid4().hex)
+        fixture_root.mkdir()
+        try:
+            (fixture_root / "dat").mkdir()
+            (fixture_root / "dat" / "monster.db").write_text(
+                contents + "0 # end\n", encoding="latin-1"
+            )
+            return self.run_hunt(MAP_ROOT, fixture_root, level, seed,
+                                 rejected_race, offset)
+        finally:
+            shutil.rmtree(fixture_root, ignore_errors=True)
+
+    def test_hunts_prefer_strongest_safe_tier_and_remain_lazy(self):
+        homes = ("21 100 100 7 3 2 60\n"
+                 "26 200 200 7 3 2 60\n"
+                 "22 300 300 7 3 2 60\n"
+                 "70 400 400 7 3 2 60\n")
+        for level, race, tier in ((8, 26, 8), (20, 22, 20),
+                                  (25, 70, 25), (500, 70, 25)):
+            with self.subTest(level=level):
+                result = self.run_hunt_fixture(homes, level)
+                self.assertEqual(result[0], 1)
+                self.assertEqual(result[2], race)
+                self.assertEqual(result[6:8], (tier, 0))
+
+    def test_hunt_rejected_arrival_falls_back_to_weaker_home(self):
+        result = self.run_hunt_fixture(
+            "22 100 100 7 3 2 60\n70 200 200 7 3 2 60\n",
+            rejected_race=70,
+        )
+        self.assertEqual(result[0:3], (1, 0, 22))
+        self.assertEqual(result[6], 20)
+
+    def test_hunt_avoids_stronger_and_unknown_neighboring_homes(self):
+        for hazard in (34, 234):  # dragon and unlisted Apocalypse boss
+            with self.subTest(hazard=hazard):
+                result = self.run_hunt_fixture(
+                    "21 100 100 7 3 2 60\n"
+                    "26 200 200 7 3 2 60\n"
+                    "%d 207 200 7 3 1 60\n" % hazard, level=8,
+                )
+                self.assertEqual(result[2], 21)
+                self.assertEqual(result[6:8], (2, 0))
+
+    def test_hunt_checks_danger_at_arrival_as_well_as_home(self):
+        result = self.run_hunt_fixture(
+            "21 100 100 7 3 2 60\n"
+            "26 200 200 7 3 2 60\n"
+            "34 210 200 7 3 1 60\n", level=8, offset=2,
+        )
+        self.assertEqual(result[2], 21)
+
+    def test_hunt_seed_changes_selected_actual_home(self):
+        homes = "".join("70 %d %d 7 3 2 60\n" % (100 * i, 100 * i)
+                        for i in range(1, 9))
+        selections = {self.run_hunt_fixture(homes, seed=seed)[1]
+                      for seed in range(1, 13)}
+        self.assertGreater(len(selections), 1)
+
+    def test_hunt_rejects_remote_or_unavailable_arrival(self):
+        homes = "70 100 100 7 3 2 60\n"
+        for kwargs in ({"offset": 9}, {"rejected_race": -1}):
+            with self.subTest(kwargs=kwargs):
+                result = self.run_hunt_fixture(homes, **kwargs)
+                self.assertEqual(result[:8], (0,) * 8)
+
+    def test_hunt_bounds_expensive_arrival_callbacks(self):
+        homes = "".join("70 %d %d 7 3 2 60\n" % (100 * i, 100 * i)
+                        for i in range(1, 100))
+        result = self.run_hunt_fixture(homes, rejected_race=-1)
+        self.assertEqual(result[0], 0)
+        self.assertEqual(result[8], 32)
+
+    def test_hunts_use_available_tiers_on_original_and_espgard_maps(self):
+        roots = [MAP_ROOT]
+        espgard = REPO_ROOT / "data" / "espgard"
+        if (espgard / "mon").is_dir():
+            roots.append(espgard)
+        for root in roots:
+            for level in (8, 25, 60, 120, 250, 500):
+                with self.subTest(map=root.name, level=level):
+                    result = self.run_hunt(root, root, level)
+                    self.assertEqual(result[0], 1)
+                    self.assertLessEqual(result[6], level)
+                    self.assertEqual(result[7], 0)
 
     def test_indexes_real_world_homes_without_loading_definitions(self):
         # The server indexes the complete CipSoft monster.db (all of Tibia,

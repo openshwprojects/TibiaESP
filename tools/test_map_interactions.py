@@ -468,7 +468,7 @@ def run(host):
 
 
 def main(argv):
-    host = argv[1] if len(argv) > 1 else "192.168.0.213"
+    host = argv[1] if len(argv) > 1 else "127.0.0.1"
     try:
         return run(host)
     except (TestFailure, ConnectionError, OSError, socket.timeout) as exc:

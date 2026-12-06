@@ -102,6 +102,15 @@ uint8_t combat_level_percent(uint32_t level, uint64_t experience);
 /* Adds experience with saturation and recomputes level. Returns levels won. */
 uint32_t combat_add_experience(CombatLevelState* state, uint64_t amount);
 
+/* Carry capacity in hundredths of an ounce, saturated to uint32_t.
+ * Vocations 1..4 are knight, paladin, sorcerer, druid; 5..8 are their
+ * promotions. They reach 470 oz at level 8, then gain 25/20/10/10 oz per
+ * level. Vocationless and unknown vocations retain the map's source curve.
+ * Level zero is treated as level one. */
+uint32_t combat_capacity_hundredths(uint32_t level, uint8_t vocation,
+                                    uint32_t source_base_ounces,
+                                    uint32_t source_per_level_ounces);
+
 /*
  * Required tries to advance from current_level to current_level + 1.
  * The vocationless curve uses the long-standing public-emulator starter

@@ -15,10 +15,12 @@
 #define INVENTORY_FIRST_SLOT       1
 #define INVENTORY_LAST_SLOT       10
 #define INVENTORY_WINDOW_COUNT    16
+/* World storage lives in PSRAM on ESP32. Allow several fully supplied
+ * high-level characters, plus a staged replacement kit during /play. */
 #if defined(ESP_PLATFORM) || defined(ARDUINO) || defined(ESP32)
-#define INVENTORY_CONTAINER_COUNT 256
+#define INVENTORY_CONTAINER_COUNT 4096
 #else
-#define INVENTORY_CONTAINER_COUNT 1024
+#define INVENTORY_CONTAINER_COUNT 16384
 #endif
 /* Fixed per-container storage budget. Catalogues may describe larger static
  * map containers; inventory.cpp consistently exposes this bounded effective
@@ -95,21 +97,29 @@ const RingDefinition* ring_definition_find(uint16_t id);
 
 struct InventoryItem {
     uint16_t type;           /* Tibia 7.70 client TypeID */
-    uint8_t subtype;         /* stack count or fluid type, when required */
     uint16_t container;      /* stable world-pool handle or NO_CONTAINER */
     /* Absolute wrap-safe deadline while the current type has Expire. A
      * manually paused ExpireStop stage keeps its remaining milliseconds in
      * the same field; zero means that no decay has ever been started. */
     uint32_t expires_at_ms;
     uint16_t action_id;      /* key number or quest action ID */
+    uint8_t subtype;         /* stack count or fluid type, when required */
 };
 
 struct InventoryContainer {
-    uint8_t used;
     uint16_t item_type;
     uint8_t size;
+    uint8_t used;
     InventoryItem items[INVENTORY_CONTAINER_MAX];
 };
+
+/* These fixed-pool values dominate GameWorld's PSRAM footprint. Keep the
+ * field order compact on every supported 32-bit target; persistence writes
+ * item fields individually and therefore does not depend on this layout. */
+typedef char InventoryItemLayoutMustBeCompact[
+    sizeof(InventoryItem) == 12 ? 1 : -1];
+typedef char InventoryContainerLayoutMustBeCompact[
+    sizeof(InventoryContainer) == 244 ? 1 : -1];
 
 struct InventoryStore {
     InventoryContainer containers[INVENTORY_CONTAINER_COUNT];
@@ -140,7 +150,19 @@ enum InventoryDecayResult {
 
 void inventory_store_init(InventoryStore* store);
 int inventory_state_init(InventoryState* state, InventoryStore* store);
+int inventory_state_init_rookgaard_newbie(InventoryState* state, InventoryStore* store);
 void inventory_state_clear(InventoryState* state);
+
+/* Build an independent, combat-ready /play kit for levels 8..500 and
+ * vocations 1..8 (knight, paladin, sorcerer, druid, then promotions).
+ * out may be uninitialized and is written only on success. The caller owns
+ * replacement of any previous state; failure releases only new backing.
+ * capacity_hundredths overrides the carrying limit; zero uses classic
+ * vocation growth. Supply backpacks fill 90-95% of that carrying capacity. */
+int inventory_build_play_loadout(InventoryState* out, InventoryStore* store,
+                                 uint16_t level, uint8_t vocation,
+                                 uint32_t random_seed,
+                                 uint32_t capacity_hundredths = 0);
 
 /* Race defaults used when no weapon or armor overrides them. The server
  * loads these once from mon/human.mon; fixed defaults keep isolated harnesses
@@ -198,6 +220,12 @@ uint32_t inventory_store_next_decay(const InventoryStore* store);
 
 /* Derive combat values from the items currently worn in their proper slots. */
 InventoryCombatStats inventory_combat_stats(const InventoryState* state);
+
+/* When slot 10 is empty and a bow is equipped, move one whole compatible
+ * ammunition stack from the carried container tree into slot 10. The move
+ * preserves the item value and container backing; it never creates or
+ * destroys ammunition. Returns 1 when a stack was moved, otherwise 0. */
+int inventory_reload_ammunition(InventoryState* state);
 
 /* Find an item at an inventory/container protocol position. */
 const InventoryItem* inventory_find(const InventoryState* state,

@@ -47,7 +47,15 @@ int      net_select(const net_sock* socks, int count, int timeout_ms);
 int      net_select_ex(const net_sock* socks, int count, int timeout_ms,
                        uint8_t* ready_out);
 
-/* Monotonic millisecond clock. Wraps after ~49 days: only use differences. */
+/* Monotonic millisecond clock. Wraps after ~49 days: only use differences.
+ * Scales smoothly with net_set_time_scale() for accelerated world simulation. */
 uint32_t net_now_ms(void);
+
+/* Unscaled wall-clock millisecond clock for socket I/O deadlines. */
+uint32_t net_real_now_ms(void);
+
+/* Simulation clock multiplier (1 = real-time default, 2..100 = accelerated). */
+void     net_set_time_scale(uint32_t scale);
+uint32_t net_get_time_scale(void);
 
 #endif /* TIBIAESP_NET_H */

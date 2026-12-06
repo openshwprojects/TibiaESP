@@ -23,6 +23,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from test_game import (  # noqa: E402
+    BEFORE_CREATURE_ITEMS,
     CLIENT_ITEM_FLAGS,
     GAME_PORT,
     build_game_login,
@@ -333,6 +334,20 @@ class ProtocolClient(object):
             if thing[0] == "item" and thing[1] == item_id
         ]
 
+    def insert_tile_thing(self, tile_pos, thing):
+        things = self.tile_things.setdefault(tile_pos, [])
+        if thing[0] == "creature":
+            index = 0
+            while index < len(things):
+                entry = things[index]
+                if entry[0] == "creature" or entry[1] in BEFORE_CREATURE_ITEMS:
+                    index += 1
+                else:
+                    break
+            things.insert(index, thing)
+        else:
+            things.append(thing)
+
     def parse(self, body):
         pos = 0
         while pos < len(body):
@@ -386,7 +401,7 @@ class ProtocolClient(object):
                 else:
                     item, pos = read_item(body, pos)
                     thing = ("item", item[0], item[1])
-                self.tile_things.setdefault(tile_pos, []).append(thing)
+                self.insert_tile_thing(tile_pos, thing)
             elif opcode == 0x6B:
                 x, y, z, stack = struct.unpack_from("<HHBB", body, pos)
                 pos += 6
@@ -426,7 +441,7 @@ class ProtocolClient(object):
                 if thing is None and old_pos == self.pos:
                     thing = ("creature", self.player_id)
                 if thing is not None:
-                    self.tile_things.setdefault(new_pos, []).append(thing)
+                    self.insert_tile_thing(new_pos, thing)
                 creature_id = thing[1] if thing and thing[0] == "creature" else None
                 if creature_id in self.creatures:
                     self.creatures[creature_id]["pos"] = new_pos
@@ -3158,7 +3173,7 @@ def run(host):
 
 
 def main(argv):
-    host = argv[1] if len(argv) > 1 else "192.168.0.213"
+    host = argv[1] if len(argv) > 1 else "127.0.0.1"
     try:
         return run(host)
     except (TestFailure, ConnectionError, OSError, socket.timeout) as exc:

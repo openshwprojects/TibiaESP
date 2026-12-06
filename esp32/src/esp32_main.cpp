@@ -22,7 +22,8 @@
 #include "rsa.h"
 #include "spells.h"
 #include "world_map.h"
-#include "perf.h"
+/* ESP-IDF has a perf.h of its own earlier on the include path. */
+#include "../../server/perf.h"
 #include "save_queue.h"
 #include "player_store.h"
 #include "houses.h"
@@ -48,6 +49,7 @@ static GameWorld* g_world = NULL;
 static HttpServer g_http_server;
 static PendingLogin g_pending_logins[MAX_PENDING_LOGINS];
 static volatile int g_pending_serial_cmd = 0;
+static volatile int g_wifi_ready = 0;
 static uint32_t g_boot_map_ms = 0;
 static uint32_t g_boot_mon_ms = 0;
 static uint32_t g_boot_homes_ms = 0;
@@ -224,6 +226,13 @@ static void server_task(void* param)
            (unsigned)g_boot_world_ms, (unsigned)g_boot_total_ms,
            (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getFreePsram());
 
+    /* setup() starts this task before Wi-Fi; the access point (and the
+     * game IP handed out in the character list) must be up before
+     * listening. */
+    while (!g_wifi_ready) {
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+
     if (!net_init()) {
         fprintf(stderr, "[ERROR] net_init() failed\n");
         vTaskDelete(NULL);
@@ -307,16 +316,19 @@ static void server_task(void* param)
             if (!session->active) {
                 continue;
             }
+            int session_timeout = game_session_timeout_ms(session, before_select);
+            if (session_timeout < timeout_ms) {
+                timeout_ms = session_timeout;
+            }
+            if (session->is_bot) {
+                continue;
+            }
             socks[count] = session->sock;
             selected_logins[count] = 0;
             selected_games[count] = session;
             selected_http[count] = -1;
             generations[count] = session->generation;
             ++count;
-            int session_timeout = game_session_timeout_ms(session, before_select);
-            if (session_timeout < timeout_ms) {
-                timeout_ms = session_timeout;
-            }
         }
         for (int i = 0; i < HTTP_SERVER_MAX_CLIENTS; ++i) {
             HttpClient* hc = &g_http_server.clients[i];
@@ -693,6 +705,16 @@ void setup()
                       (unsigned)(LittleFS.usedBytes() / 1024));
     }
 
+    /* Start server task on Core 1 with 32KB stack. The stack comes from
+     * internal RAM, so it is created before Wi-Fi fragments that heap; the
+     * task loads the world and waits for g_wifi_ready before listening. */
+    Serial.printf("[HEAP]  Before server task: free %u, largest block %u bytes\n",
+                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    if (xTaskCreatePinnedToCore(server_task, "tibia_srv", 32768, NULL, 5, NULL, 1) != pdPASS) {
+        Serial.println("[ERROR] Could not start the server task: not enough internal RAM for its stack.");
+    }
+
     /* Start Wi-Fi in AP + STA mode */
     WiFi.mode(WIFI_AP_STA);
     WiFi.softAP("TibiaESP", "tibia1234");
@@ -701,9 +723,10 @@ void setup()
     Serial.printf("[WIFI] SoftAP IP: %s\n", apIP.toString().c_str());
 
     login_set_game_ip(apIP.toString().c_str());
-
-    /* Start server task on Core 1 with 32KB stack */
-    xTaskCreatePinnedToCore(server_task, "tibia_srv", 32768, NULL, 5, NULL, 1);
+    g_wifi_ready = 1;
+    Serial.printf("[HEAP]  After Wi-Fi: free %u, largest block %u bytes\n",
+                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
 }
 
 static void print_esp32_status()
@@ -852,4 +875,3 @@ void loop()
     }
     vTaskDelay(pdMS_TO_TICKS(50));
 }
-

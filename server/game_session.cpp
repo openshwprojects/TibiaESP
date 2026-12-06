@@ -22,12 +22,32 @@
 
 #include <stdarg.h>
 #include "player_store.h"
+#include "save_queue.h"
 #include "houses.h"
+#include "rookgaard_ai.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
+
+static int is_ephemeral_bot(const GameSession* s);
+static int is_persistent_ai_player(const GameSession* s);
+static int rook_tile_is_safe_walk(const GameSession* bot, int x, int y, int z, int allow_collision);
+static int ai_has_clear_los_fast(const GameWorld* world, int x0, int y0, int x1, int y1, int z);
+static int ai_tile_may_have_npc(const GameWorld* world, int x, int y, int z);
+static int ai_window_may_have_npc(const GameWorld* world, int z, int min_x, int min_y, int max_x, int max_y);
+static int ai_init_monster_cwalk_win(const GameWorld* world, int mx, int my, uint8_t z, int* out_base_cx, int* out_base_cy, const uint32_t* out_rows[4], int allow_cold);
+static uint8_t rook_get_static_tile_xflags_fwd(const GameWorld* world, int x, int y, int z);
+static void rook_query_static_step_tile_fwd(const GameWorld* world, int ox, int oy, int x, int y, int z, uint8_t* out_xflags, uint16_t* out_speed, uint8_t* out_step_meta);
+static int rook_try_get_cached_money_fwd(const GameSession* s, uint32_t* out_money);
+static int rook_local_step_towards(const GameSession* bot, int tx, int ty, uint8_t arrive_range, int allow_collision_on_goal, uint8_t* out_dir);
+static void process_persistent_rook_ai(GameSession* bot, uint32_t now);
+static void logout_persistent_ai_player(GameSession* bot);
+static void ai_director_on_bot_death(uint16_t player_index, uint16_t death_x, uint16_t death_y, uint8_t death_z, int was_pvp_death, uint32_t now);
+static void ai_director_on_raid_started(GameWorld* world, const char* raid_name, uint16_t cx, uint16_t cy, uint8_t cz, uint32_t now);
+static void ai_director_on_boss_killed(GameSession* killer, const char* monster_name, uint32_t now);
+static int handle_ai_director_slash(GameSession* s, const char* text);
 
 /* client -> server */
 #define CLIENT_GAME_LOGIN       0x0A
@@ -158,6 +178,7 @@
 #define CHANNEL_CREATE_PRIVATE  0xFFFF  /* "Private Chat Channel" dialog row */
 
 static int channel_joined(const GameSession* s, uint16_t id);
+static void recompute_item_decay_deadline(GameWorld* world);
 #define SERVER_TEXT_MESSAGE     0xB4
 #define SERVER_CANCEL_WALK      0xB5
 #define SERVER_OPEN_OUTFIT_DIALOG 0xC8
@@ -242,24 +263,49 @@ static int channel_joined(const GameSession* s, uint16_t id);
 #define MONSTER_STEP_MS         500
 #define ITEM_DECAY_BATCH        8
 #define PLAYER_DEATH_LOSS_PERCENT 10
-#define CHASE_RADIUS            9
-#define CHASE_DIAMETER          (CHASE_RADIUS * 2 + 1)
-#define CHASE_NODE_COUNT        (CHASE_DIAMETER * CHASE_DIAMETER)
+#define CHASE_STRIDE            32
+#define CHASE_GRID_SIZE         (16 * CHASE_STRIDE)
+#define CHASE_ASTAR_BUCKETS     256
 
 static uint8_t g_out[MAX_GAME_PACKET_OUT];
 static uint32_t g_statement_id;
 static uint32_t g_text_window_id;
-static uint16_t g_chase_queue[CHASE_NODE_COUNT];
-static uint8_t g_chase_visited[CHASE_NODE_COUNT];
-static uint8_t g_chase_first_dir[CHASE_NODE_COUNT];
+static uint16_t g_chase_queue[VIEWPORT_WIDTH * VIEWPORT_HEIGHT + 8];
+static uint16_t g_chase_gen[CHASE_GRID_SIZE];
+static uint16_t g_chase_cur_gen;
+static uint8_t g_chase_state[CHASE_GRID_SIZE];
+/* Direction used from a node's parent.  Reusing it to reconstruct a short
+ * path costs no more memory than the old first-direction-only BFS. */
+static uint8_t g_chase_step_dir[CHASE_GRID_SIZE];
+static uint8_t g_chase_g[CHASE_GRID_SIZE];
+static uint16_t g_chase_next[CHASE_GRID_SIZE];
+static uint16_t g_chase_bucket_gen[CHASE_ASTAR_BUCKETS];
+static uint16_t g_chase_bucket_head[CHASE_ASTAR_BUCKETS];
+static uint16_t g_chase_bucket_tail[CHASE_ASTAR_BUCKETS];
 
+#define MONSTER_BFS_R           10
+#define MONSTER_BFS_DIM         21
+#define MONSTER_BFS_STRIDE      32
+#define MONSTER_BFS_CAP         (MONSTER_BFS_DIM * MONSTER_BFS_DIM)
+#define MONSTER_BFS_GRID_SIZE   (MONSTER_BFS_DIM * MONSTER_BFS_STRIDE)
+struct MonBfsCell {
+    uint16_t gen;
+    int8_t   dir;
+    uint8_t  pdir;
+};
+static MonBfsCell g_monster_bfs[MONSTER_BFS_GRID_SIZE];
+static uint16_t   g_monster_bfs_cur_gen;
+static uint16_t   g_monster_bfs_queue[MONSTER_BFS_CAP];
+
+static int has_client_transport(const GameSession* s);
 static void sync_container_windows(GameSession* s, int refresh);
 static void cancel_trade(GameSession* s);
 static uint32_t world_random(GameWorld* world);
 static void apply_player_damage(GameSession* victim, uint32_t damage,
                                 uint32_t now);
 static void apply_player_damage_from(GameSession* victim, GameSession* attacker,
-                                     uint32_t damage, uint32_t now);
+                                     uint32_t damage, uint32_t now,
+                                     int register_combat);
 static void broadcast_magic_effect(GameSession* source, int x, int y, int z,
                                    uint8_t effect);
 static void broadcast_magic_effect_world(GameWorld* world, int x, int y, int z,
@@ -274,9 +320,25 @@ static Monster* monster_by_id(GameWorld* world, uint32_t id, int* slot_out);
 static GameSession* player_by_creature_id(GameWorld* world, uint32_t creature_id);
 static int is_player_online_by_creature_id(GameWorld* world, uint32_t creature_id);
 static GameSession* find_player_at(GameWorld* world, int x, int y, int z);
+static int find_adjacent_walkable(GameWorld* world, int x, int y, int z, uint16_t* out_x, uint16_t* out_y);
+static void force_move_player_to(GameSession* p, int nx, int ny, int nz);
 static Monster* find_monster_at(GameWorld* world, int x, int y, int z, int* slot_out);
+static int chebyshev_distance(int ax, int ay, int bx, int by);
 static void apply_combat_damage_at(GameSession* attacker, int x, int y, int z, uint32_t damage, uint32_t now);
 static void floor_remove_world(GameWorld* world, int index);
+static int is_persistent_ai_player(const GameSession* s);
+static int rook_tile_is_safe_walk(const GameSession* bot, int x, int y, int z, int allow_collision);
+static int ai_has_clear_los_fast(const GameWorld* world, int x0, int y0, int x1, int y1, int z);
+static int ai_tile_may_have_npc(const GameWorld* world, int x, int y, int z);
+static int ai_window_may_have_npc(const GameWorld* world, int z, int min_x, int min_y, int max_x, int max_y);
+static int ai_init_monster_cwalk_win(const GameWorld* world, int mx, int my, uint8_t z, int* out_base_cx, int* out_base_cy, const uint32_t* out_rows[4], int allow_cold);
+static uint8_t rook_get_static_tile_xflags_fwd(const GameWorld* world, int x, int y, int z);
+static void rook_query_static_step_tile_fwd(const GameWorld* world, int ox, int oy, int x, int y, int z, uint8_t* out_xflags, uint16_t* out_speed, uint8_t* out_step_meta);
+static int rook_try_get_cached_money_fwd(const GameSession* s, uint32_t* out_money);
+static void ai_director_on_player_attack_monster(GameSession* attacker, Monster* monster, uint32_t now);
+static void ai_director_on_heard_speech(GameSession* speaker, uint8_t talk_type, uint16_t channel_id, const char* receiver_name, const char* text, uint32_t now);
+static void ai_director_on_player_level_up(GameSession* player, uint16_t old_level, uint16_t new_level, uint32_t now);
+static void ai_director_on_player_skill_up(GameSession* player, uint8_t skill, uint8_t old_level, uint8_t new_level, uint32_t now);
 
 /* ---- logging ------------------------------------------------------------ */
 
@@ -315,19 +377,83 @@ static void out_begin(NetMsgWriter* w)
              MAX_GAME_PACKET_OUT - FRAME_HEADER_BYTES - FRAME_PADDING_BYTES);
 }
 
+#if !defined(ESP_PLATFORM) && !defined(ARDUINO) && !defined(ESP32)
+#define MAX_HUMAN_NET_SLOTS 128
+static GameSessionNet s_human_net_pool[MAX_HUMAN_NET_SLOTS];
+static uint8_t        s_human_net_used[MAX_HUMAN_NET_SLOTS];
+
+static inline GameSessionNet* session_net(GameSession* s)
+{
+    return s ? s->net : 0;
+}
+
+static GameSessionNet* session_acquire_net(GameSession* s)
+{
+    if (!s) return 0;
+    if (s->net) {
+        memset(s->net, 0, sizeof(*s->net));
+        return s->net;
+    }
+    for (int i = 0; i < MAX_HUMAN_NET_SLOTS; ++i) {
+        if (!s_human_net_used[i]) {
+            s_human_net_used[i] = 1u;
+            memset(&s_human_net_pool[i], 0, sizeof(s_human_net_pool[i]));
+            s->net = &s_human_net_pool[i];
+            return s->net;
+        }
+    }
+    s->net = (GameSessionNet*)calloc(1, sizeof(GameSessionNet));
+    return s->net;
+}
+
+static void session_release_net(GameSession* s)
+{
+    if (!s || !s->net) return;
+    if (s->net >= s_human_net_pool &&
+        s->net < s_human_net_pool + MAX_HUMAN_NET_SLOTS) {
+        s_human_net_used[s->net - s_human_net_pool] = 0u;
+    } else {
+        free(s->net);
+    }
+    s->net = 0;
+}
+#else
+static inline GameSessionNet* session_net(GameSession* s)
+{
+    return s ? &s->net_inline : 0;
+}
+static inline GameSessionNet* session_acquire_net(GameSession* s)
+{
+    if (!s) return 0;
+    memset(&s->net_inline, 0, sizeof(s->net_inline));
+    return &s->net_inline;
+}
+static inline void session_release_net(GameSession* s) { (void)s; }
+#endif
+
+static int has_client_transport(const GameSession* s)
+{
+    return s && s->active && !s->is_bot && s->sock != NET_INVALID_SOCK;
+}
+
 static int flush_session_output(GameSession* s)
 {
+    if (s->is_bot) {
+        s->out_pending_len = 0;
+        return 1;
+    }
     if (s->out_pending_len == 0) {
         return 1;
     }
     int len = s->out_pending_len;
     s->out_pending_len = 0;
-    if (!s->active) {
+    GameSessionNet* net = session_net(s);
+    if (!s->active || !net) {
         return 0;
     }
     uint32_t t0 = perf_now_us();
-    int n = frame_seal(s->out_pending, len, s->key);
-    int sent = net_send_all(s->sock, s->out_pending, n, CLIENT_SEND_TIMEOUT_MS);
+    int n = frame_seal(net->out_pending, len, s->key);
+    int sent = net_send_all(s->sock, net->out_pending, n, CLIENT_SEND_TIMEOUT_MS);
     perf_add(PERF_FLUSH, perf_now_us() - t0);
     perf_add_bytes((uint32_t)n, 1);
     if (!sent) {
@@ -342,12 +468,19 @@ static int flush_session_output(GameSession* s)
  * which game_world_flush() seals and sends once per main-loop round. */
 static int out_send(GameSession* s, NetMsgWriter* w)
 {
+    /* AI players are real world creatures but have no client transport.  All
+     * state mutation and spectator broadcasts still run; packets addressed
+     * to the simulated player's own client are a successful sink. */
+    if (s->is_bot) {
+        return s->active ? 1 : 0;
+    }
     if (w->error) {
         printf("[%s] outgoing packet too large, closing\n", s->peer_ip);
         game_session_close(s);
         return 0;
     }
-    if (!s->active) {
+    GameSessionNet* net = session_net(s);
+    if (!s->active || !net) {
         return 0;
     }
     if (s->out_pending_len + w->len > GAME_OUT_COALESCE_BYTES &&
@@ -364,7 +497,7 @@ static int out_send(GameSession* s, NetMsgWriter* w)
         }
         return 1;
     }
-    memcpy(s->out_pending + FRAME_HEADER_BYTES + s->out_pending_len,
+    memcpy(net->out_pending + FRAME_HEADER_BYTES + s->out_pending_len,
            w->buf, (size_t)w->len);
     s->out_pending_len = (uint16_t)(s->out_pending_len + w->len);
     return 1;
@@ -384,25 +517,709 @@ static inline uint64_t spatial_tile_bit(int x, int y)
     return static_cast<uint64_t>(1) << (((x * 37) ^ y) & 63);
 }
 
+static inline int ctz64(uint64_t x)
+{
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_ctzll(x);
+#else
+    int n = 0;
+    while ((x & 1u) == 0) {
+        x >>= 1;
+        ++n;
+    }
+    return n;
+#endif
+}
+
+static inline int ctz64(const PlayerMask& m)
+{
+    for (int i = 0; i < PLAYER_MASK_WORDS; ++i) {
+        if (m.w[i] != 0) return i * 64 + ctz64(m.w[i]);
+    }
+    return PLAYER_MASK_WORDS * 64;
+}
+
+static inline PlayerMask session_slot_bit(uint16_t slot)
+{
+    return slot < MAX_GAME_SESSIONS ? pmask_bit(slot) : pmask_zero();
+}
+
+static uint32_t g_human_transport_word_mask = 0u;
+static PlayerMask g_pvp_attacked_hint_mask;
+static uint8_t g_pvp_attacked_hint_nonempty = 0u;
+static int g_preset_batch_login_active = 0;
+
+/* Intrusive O(1) tile occupancy hash + collision-free 32x32-tile chunk grid.
+ * Tibia continent spans X=[31744..33535] (56 chunks) x Y=[31488..33023] (48 chunks),
+ * so (cy & 63) << 6 | (cx & 63) is 100% collision-free across the entire map.
+ * The ESP32 (8 sessions, 32 monsters, one island) uses 16x16 chunks per
+ * floor group: scans cover at most 5 chunks, so a scan never meets the same
+ * bucket twice, and every lookup checks the stored position anyway. */
+#define SPATIAL_INVALID_SLOT 0xFFFFu
+#if defined(ESP_PLATFORM) || defined(ARDUINO) || defined(ESP32)
+#define TILE_OCC_BUCKETS     1024u
+#define CHUNK_GRID_BITS      4u
+#else
+#define TILE_OCC_BUCKETS     16384u
+#define CHUNK_GRID_BITS      6u
+#endif
+#define CHUNK_GRID_MASK      ((1u << CHUNK_GRID_BITS) - 1u)
+#define CHUNK_GRID_BUCKETS   (4u << (2u * CHUNK_GRID_BITS))
+
+static const GameWorld* g_spatial_idx_world = 0;
+
+static uint16_t g_tile_occ_head_p[TILE_OCC_BUCKETS];
+static uint16_t g_session_tile_next[MAX_GAME_SESSIONS];
+static uint16_t g_session_tile_prev[MAX_GAME_SESSIONS];
+static uint16_t g_session_tile_bucket[MAX_GAME_SESSIONS];
+
+static uint16_t g_chunk_head_p[CHUNK_GRID_BUCKETS];
+static uint16_t g_session_chunk_next[MAX_GAME_SESSIONS];
+static uint16_t g_session_chunk_prev[MAX_GAME_SESSIONS];
+static uint16_t g_session_chunk_bucket[MAX_GAME_SESSIONS];
+
+static uint16_t g_tile_occ_head_m[TILE_OCC_BUCKETS];
+static uint16_t g_monster_tile_next[MAX_MONSTERS];
+static uint16_t g_monster_tile_prev[MAX_MONSTERS];
+static uint16_t g_monster_tile_bucket[MAX_MONSTERS];
+
+static uint16_t g_chunk_head_m[CHUNK_GRID_BUCKETS];
+static uint16_t g_monster_chunk_next[MAX_MONSTERS];
+static uint16_t g_monster_chunk_prev[MAX_MONSTERS];
+static uint16_t g_monster_chunk_bucket[MAX_MONSTERS];
+static uint8_t  g_chunk_threat_rk[CHUNK_GRID_BUCKETS];
+static uint8_t  g_chunk_threat_ml[CHUNK_GRID_BUCKETS];
+static uint8_t  g_monster_chunk_threat[MAX_MONSTERS];
+
+static inline uint16_t spatial_tile_bucket(uint16_t x, uint16_t y, uint8_t z)
+{
+    uint32_t h = ((uint32_t)x * 2654435761u) ^
+                 ((uint32_t)y * 2246822519u) ^
+                 ((uint32_t)(z & 15u) * 3266489917u);
+    return (uint16_t)((h ^ (h >> 15)) & (TILE_OCC_BUCKETS - 1u));
+}
+
+static inline uint16_t spatial_chunk_bucket(int cx, int cy, int z)
+{
+    return (uint16_t)((((unsigned)z & 3u) << (2u * CHUNK_GRID_BITS)) |
+                      (((unsigned)cy & CHUNK_GRID_MASK) << CHUNK_GRID_BITS) |
+                      ((unsigned)cx & CHUNK_GRID_MASK));
+}
+
+static void world_spatial_index_reset(const GameWorld* world)
+{
+    g_spatial_idx_world = world;
+    memset(g_tile_occ_head_p, 0xFF, sizeof(g_tile_occ_head_p));
+    memset(g_session_tile_next, 0xFF, sizeof(g_session_tile_next));
+    memset(g_session_tile_prev, 0xFF, sizeof(g_session_tile_prev));
+    memset(g_session_tile_bucket, 0xFF, sizeof(g_session_tile_bucket));
+
+    memset(g_chunk_head_p, 0xFF, sizeof(g_chunk_head_p));
+    memset(g_session_chunk_next, 0xFF, sizeof(g_session_chunk_next));
+    memset(g_session_chunk_prev, 0xFF, sizeof(g_session_chunk_prev));
+    memset(g_session_chunk_bucket, 0xFF, sizeof(g_session_chunk_bucket));
+
+    memset(g_tile_occ_head_m, 0xFF, sizeof(g_tile_occ_head_m));
+    memset(g_monster_tile_next, 0xFF, sizeof(g_monster_tile_next));
+    memset(g_monster_tile_prev, 0xFF, sizeof(g_monster_tile_prev));
+    memset(g_monster_tile_bucket, 0xFF, sizeof(g_monster_tile_bucket));
+
+    memset(g_chunk_head_m, 0xFF, sizeof(g_chunk_head_m));
+    memset(g_monster_chunk_next, 0xFF, sizeof(g_monster_chunk_next));
+    memset(g_monster_chunk_prev, 0xFF, sizeof(g_monster_chunk_prev));
+    memset(g_monster_chunk_bucket, 0xFF, sizeof(g_monster_chunk_bucket));
+    memset(g_chunk_threat_rk, 0, sizeof(g_chunk_threat_rk));
+    memset(g_chunk_threat_ml, 0, sizeof(g_chunk_threat_ml));
+    memset(g_monster_chunk_threat, 0, sizeof(g_monster_chunk_threat));
+}
+
+static inline void spatial_unlink_session_tile(uint16_t slot)
+{
+    uint16_t tb = g_session_tile_bucket[slot];
+    if (tb == SPATIAL_INVALID_SLOT) return;
+    uint16_t prev = g_session_tile_prev[slot];
+    uint16_t next = g_session_tile_next[slot];
+    if (prev != SPATIAL_INVALID_SLOT) g_session_tile_next[prev] = next;
+    else g_tile_occ_head_p[tb] = next;
+    if (next != SPATIAL_INVALID_SLOT) g_session_tile_prev[next] = prev;
+    g_session_tile_prev[slot] = SPATIAL_INVALID_SLOT;
+    g_session_tile_next[slot] = SPATIAL_INVALID_SLOT;
+    g_session_tile_bucket[slot] = SPATIAL_INVALID_SLOT;
+}
+
+static inline void spatial_unlink_session_chunk(uint16_t slot)
+{
+    uint16_t cb = g_session_chunk_bucket[slot];
+    if (cb == SPATIAL_INVALID_SLOT) return;
+    uint16_t prev = g_session_chunk_prev[slot];
+    uint16_t next = g_session_chunk_next[slot];
+    if (prev != SPATIAL_INVALID_SLOT) g_session_chunk_next[prev] = next;
+    else g_chunk_head_p[cb] = next;
+    if (next != SPATIAL_INVALID_SLOT) g_session_chunk_prev[next] = prev;
+    g_session_chunk_prev[slot] = SPATIAL_INVALID_SLOT;
+    g_session_chunk_next[slot] = SPATIAL_INVALID_SLOT;
+    g_session_chunk_bucket[slot] = SPATIAL_INVALID_SLOT;
+}
+
+static inline void spatial_sync_session(const GameWorld* world, uint16_t slot,
+                                        int active, uint16_t x, uint16_t y, uint8_t z)
+{
+    if (slot >= MAX_GAME_SESSIONS) return;
+    if (g_spatial_idx_world != world) {
+        world_spatial_index_reset(world);
+    }
+    if (!active || z >= 16u) {
+        spatial_unlink_session_tile(slot);
+        spatial_unlink_session_chunk(slot);
+        return;
+    }
+    uint16_t tb = spatial_tile_bucket(x, y, z);
+    if (g_session_tile_bucket[slot] != tb) {
+        spatial_unlink_session_tile(slot);
+        uint16_t head = g_tile_occ_head_p[tb];
+        g_session_tile_prev[slot] = SPATIAL_INVALID_SLOT;
+        g_session_tile_next[slot] = head;
+        if (head != SPATIAL_INVALID_SLOT) g_session_tile_prev[head] = slot;
+        g_tile_occ_head_p[tb] = slot;
+        g_session_tile_bucket[slot] = tb;
+    }
+    uint16_t cb = spatial_chunk_bucket((int)(x >> 5), (int)(y >> 5), (int)z);
+    if (g_session_chunk_bucket[slot] != cb) {
+        spatial_unlink_session_chunk(slot);
+        uint16_t head = g_chunk_head_p[cb];
+        g_session_chunk_prev[slot] = SPATIAL_INVALID_SLOT;
+        g_session_chunk_next[slot] = head;
+        if (head != SPATIAL_INVALID_SLOT) g_session_chunk_prev[head] = slot;
+        g_chunk_head_p[cb] = slot;
+        g_session_chunk_bucket[slot] = cb;
+    }
+}
+
+static inline void spatial_unlink_monster_tile(uint16_t slot)
+{
+    uint16_t tb = g_monster_tile_bucket[slot];
+    if (tb == SPATIAL_INVALID_SLOT) return;
+    uint16_t prev = g_monster_tile_prev[slot];
+    uint16_t next = g_monster_tile_next[slot];
+    if (prev != SPATIAL_INVALID_SLOT) g_monster_tile_next[prev] = next;
+    else g_tile_occ_head_m[tb] = next;
+    if (next != SPATIAL_INVALID_SLOT) g_monster_tile_prev[next] = prev;
+    g_monster_tile_prev[slot] = SPATIAL_INVALID_SLOT;
+    g_monster_tile_next[slot] = SPATIAL_INVALID_SLOT;
+    g_monster_tile_bucket[slot] = SPATIAL_INVALID_SLOT;
+}
+
+static inline void spatial_unlink_monster_chunk(uint16_t slot)
+{
+    uint16_t cb = g_monster_chunk_bucket[slot];
+    if (cb == SPATIAL_INVALID_SLOT) return;
+    uint8_t ot = g_monster_chunk_threat[slot];
+    if (ot) {
+        if ((ot & 1u) && g_chunk_threat_rk[cb] > 0u) --g_chunk_threat_rk[cb];
+        if ((ot & 2u) && g_chunk_threat_ml[cb] > 0u) --g_chunk_threat_ml[cb];
+        g_monster_chunk_threat[slot] = 0u;
+    }
+    uint16_t prev = g_monster_chunk_prev[slot];
+    uint16_t next = g_monster_chunk_next[slot];
+    if (prev != SPATIAL_INVALID_SLOT) g_monster_chunk_next[prev] = next;
+    else g_chunk_head_m[cb] = next;
+    if (next != SPATIAL_INVALID_SLOT) g_monster_chunk_prev[next] = prev;
+    g_monster_chunk_prev[slot] = SPATIAL_INVALID_SLOT;
+    g_monster_chunk_next[slot] = SPATIAL_INVALID_SLOT;
+    g_monster_chunk_bucket[slot] = SPATIAL_INVALID_SLOT;
+}
+
+static inline void spatial_sync_monster(const GameWorld* world, uint16_t slot,
+                                        int active, uint16_t x, uint16_t y, uint8_t z)
+{
+    if (slot >= MAX_MONSTERS) return;
+    if (g_spatial_idx_world != world) {
+        world_spatial_index_reset(world);
+    }
+    if (!active || z >= 16u) {
+        spatial_unlink_monster_tile(slot);
+        spatial_unlink_monster_chunk(slot);
+        return;
+    }
+    uint16_t tb = spatial_tile_bucket(x, y, z);
+    if (g_monster_tile_bucket[slot] != tb) {
+        spatial_unlink_monster_tile(slot);
+        uint16_t head = g_tile_occ_head_m[tb];
+        g_monster_tile_prev[slot] = SPATIAL_INVALID_SLOT;
+        g_monster_tile_next[slot] = head;
+        if (head != SPATIAL_INVALID_SLOT) g_monster_tile_prev[head] = slot;
+        g_tile_occ_head_m[tb] = slot;
+        g_monster_tile_bucket[slot] = tb;
+    }
+    uint8_t mt = world->monster_exp_tier[slot];
+    uint8_t nt = 0u;
+    if ((mt & 0x60u) == 0x60u) {
+        if ((mt & 0x03u) >= 1u || (mt & 0x04u)) nt |= 1u;
+        if ((mt & 0x03u) >= 2u) nt |= 2u;
+    }
+    uint16_t cb = spatial_chunk_bucket((int)(x >> 5), (int)(y >> 5), (int)z);
+    if (g_monster_chunk_bucket[slot] != cb) {
+        spatial_unlink_monster_chunk(slot);
+        uint16_t head = g_chunk_head_m[cb];
+        g_monster_chunk_prev[slot] = SPATIAL_INVALID_SLOT;
+        g_monster_chunk_next[slot] = head;
+        if (head != SPATIAL_INVALID_SLOT) g_monster_chunk_prev[head] = slot;
+        g_chunk_head_m[cb] = slot;
+        g_monster_chunk_bucket[slot] = cb;
+        if (nt) {
+            if ((nt & 1u) && g_chunk_threat_rk[cb] < 255u) ++g_chunk_threat_rk[cb];
+            if ((nt & 2u) && g_chunk_threat_ml[cb] < 255u) ++g_chunk_threat_ml[cb];
+            g_monster_chunk_threat[slot] = nt;
+        }
+    } else if (g_monster_chunk_threat[slot] != nt) {
+        uint8_t ot = g_monster_chunk_threat[slot];
+        if ((ot & 1u) && g_chunk_threat_rk[cb] > 0u) --g_chunk_threat_rk[cb];
+        if ((ot & 2u) && g_chunk_threat_ml[cb] > 0u) --g_chunk_threat_ml[cb];
+        if ((nt & 1u) && g_chunk_threat_rk[cb] < 255u) ++g_chunk_threat_rk[cb];
+        if ((nt & 2u) && g_chunk_threat_ml[cb] < 255u) ++g_chunk_threat_ml[cb];
+        g_monster_chunk_threat[slot] = nt;
+    }
+}
+
+static inline void world_invalidate_session_due(GameWorld* world, uint16_t slot)
+{
+    if (world && slot < MAX_GAME_SESSIONS) {
+        world->session_due_valid[slot] = 0u;
+    }
+}
+
+static const GameWorld* s_pfz_world = 0;
+static uint16_t s_pfz_cached_mask = 0u;
+static uint8_t  s_pfz_dirty = 1u;
+
+static void world_clear_session_slot(GameWorld* world, uint16_t slot, uint32_t old_creature_id)
+{
+    if (!world || slot >= MAX_GAME_SESSIONS) return;
+    world->session_active_flag[slot] = 0u;
+    world->session_due_valid[slot] = 0u;
+    unsigned pw = (unsigned)slot >> 6;
+    uint64_t winv = ~(static_cast<uint64_t>(1) << (slot & 63u));
+    world->logged_in_mask.w[pw] &= winv;
+    world->human_transport_mask.w[pw] &= winv;
+    if (!world->human_transport_mask.w[pw]) {
+        g_human_transport_word_mask &= ~(1u << pw);
+    }
+    uint8_t old_z = world->session_z[slot];
+    if (old_z < 16u) {
+        world->player_floor_mask[old_z].w[pw] &= winv;
+    } else {
+        for (int f = 0; f < 16; ++f) {
+            world->player_floor_mask[f].w[pw] &= winv;
+        }
+    }
+    s_pfz_dirty = 1u;
+    world->session_x[slot] = 0u;
+    world->session_y[slot] = 0u;
+    world->session_z[slot] = 0xFFu;
+    spatial_sync_session(world, slot, 0, 0u, 0u, 0xFFu);
+    if (old_creature_id != 0) {
+        uint32_t h = old_creature_id & (PLAYER_ID_HINT_SIZE - 1u);
+        if (world->player_slot_hint[h] == slot) {
+            world->player_slot_hint[h] = NO_SESSION_SLOT;
+        }
+    }
+}
+
+static void world_sync_session_index(GameSession* s)
+{
+    if (!s || !s->world || s->slot >= MAX_GAME_SESSIONS) return;
+    GameWorld* world = s->world;
+    world->session_active_flag[s->slot] = !s->active ? 0u : (s->is_bot ? 1u : 2u);
+    world->session_due_valid[s->slot] = 0u;
+    unsigned pw = (unsigned)s->slot >> 6;
+    uint64_t wbit = static_cast<uint64_t>(1) << (s->slot & 63u);
+    uint64_t winv = ~wbit;
+    uint8_t old_z = world->session_z[s->slot];
+    if (old_z < 16u) {
+        world->player_floor_mask[old_z].w[pw] &= winv;
+    } else {
+        for (int f = 0; f < 16; ++f) {
+            world->player_floor_mask[f].w[pw] &= winv;
+        }
+    }
+    if (has_client_transport(s)) {
+        world->human_transport_mask.w[pw] |= wbit;
+        g_human_transport_word_mask |= (1u << pw);
+    } else {
+        world->human_transport_mask.w[pw] &= winv;
+        if (!world->human_transport_mask.w[pw]) {
+            g_human_transport_word_mask &= ~(1u << pw);
+        }
+    }
+    if (s->active && s->logged_in) {
+        world->logged_in_mask.w[pw] |= wbit;
+        world->session_x[s->slot] = s->x;
+        world->session_y[s->slot] = s->y;
+        world->session_z[s->slot] = s->z;
+        if (s->z < 16u) {
+            world->player_floor_mask[s->z].w[pw] |= wbit;
+        }
+        if (old_z != s->z) {
+            s_pfz_dirty = 1u;
+        }
+        spatial_sync_session(world, s->slot, 1, s->x, s->y, s->z);
+        if (s->creature_id != 0) {
+            world->player_slot_hint[s->creature_id & (PLAYER_ID_HINT_SIZE - 1u)] = s->slot;
+        }
+    } else {
+        world->logged_in_mask.w[pw] &= winv;
+        world->session_z[s->slot] = 0xFFu;
+        if (old_z < 16u) {
+            s_pfz_dirty = 1u;
+        }
+        spatial_sync_session(world, s->slot, 0, 0u, 0u, 0xFFu);
+        if (s->creature_id != 0) {
+            uint32_t h = s->creature_id & (PLAYER_ID_HINT_SIZE - 1u);
+            if (world->player_slot_hint[h] == s->slot) {
+                world->player_slot_hint[h] = NO_SESSION_SLOT;
+            }
+        }
+    }
+}
+
+static inline uint8_t monster_compute_exp_tier_bits(const MonsterDefinition* def)
+{
+    if (!def) return 0u;
+    static uint8_t s_race_tier_lut[512];
+    static uint8_t s_race_tier_ready[512];
+    uint16_t rnum = def->race_number;
+    if (rnum > 0u && rnum < 512u && s_race_tier_ready[rnum]) {
+        return s_race_tier_lut[rnum];
+    }
+    uint8_t bits = 0u;
+    if (def->experience >= 250u) bits = 3u;
+    else if (def->experience >= 120u) bits = 2u;
+    else if (def->experience >= 90u) bits = 1u;
+    if (def->fist_fighting > 0 || def->spell_count > 0) bits |= 0x10u;
+    if (def->experience > 0u) {
+        bits |= 0x20u;
+        int32_t atk = def->attack > 0 ? def->attack : 0;
+        int32_t fist = def->fist_fighting > 0 ? def->fist_fighting : 0;
+        int32_t hp = def->max_hit_points > 0 ? def->max_hit_points
+                   : (def->hit_points > 0 ? def->hit_points : 15);
+        int32_t arm = def->armor > 0 ? def->armor : 0;
+        uint32_t melee = (uint32_t)((atk * fist) / 20);
+        uint32_t off_sp = 0u;
+        for (uint8_t si = 0; si < def->spell_count && si < MONSTER_CATALOG_MAX_SPELLS; ++si) {
+            if (!def->spells[si].is_healing) ++off_sp;
+        }
+        if (melee * 3u + (uint32_t)(hp / 3) + (uint32_t)arm * 3u + off_sp * 18u >= 175u) {
+            bits |= 0x04u;
+        }
+    }
+    const char* mn = def->name;
+    if (mn && mn[0]) {
+        char c0 = mn[0];
+        if ((c0 == 'G' || c0 == 'g') && strcasecmp(mn, "Giant Spider") == 0) bits |= 0x08u;
+        else if ((c0 == 'D' || c0 == 'd') &&
+                 (strcasecmp(mn, "Dragon Lord") == 0 || strcasecmp(mn, "Dragon") == 0)) bits |= 0x08u;
+        else if ((c0 == 'M' || c0 == 'm') && strcasecmp(mn, "Munster") == 0) bits |= 0x08u;
+        else if ((c0 == 'A' || c0 == 'a') && strcasecmp(mn, "Apprentice Sheng") == 0) bits |= 0x08u;
+    }
+    if (rnum > 0u && rnum < 512u) {
+        s_race_tier_lut[rnum] = bits;
+        s_race_tier_ready[rnum] = 1u;
+    }
+    return bits;
+}
+
+static void world_sync_monster_index(GameWorld* world, int slot)
+{
+    if (!world || slot < 0 || slot >= MAX_MONSTERS) return;
+    int word = slot >> 6;
+    uint64_t bit = static_cast<uint64_t>(1) << (slot & 63);
+    uint64_t inv_bit = ~bit;
+    uint8_t old_z = world->monster_z[slot];
+    const Monster* m = &world->monsters[slot];
+    if (m->active) {
+        if (!(world->monster_active_mask[word] & bit) || old_z != m->z) {
+            if (old_z < 16u) {
+                world->monster_floor_mask[old_z][word] &= inv_bit;
+            } else {
+                for (int f = 0; f < 16; ++f) {
+                    world->monster_floor_mask[f][word] &= inv_bit;
+                }
+            }
+            if (m->z < 16u) {
+                world->monster_floor_mask[m->z][word] |= bit;
+            }
+        }
+        if (world->monster_limit <= (uint16_t)slot) {
+            world->monster_limit = (uint16_t)(slot + 1);
+        }
+        world->monster_active_mask[word] |= bit;
+        world->monster_x[slot] = m->x;
+        world->monster_y[slot] = m->y;
+        world->monster_z[slot] = m->z;
+        {
+            uint8_t mt = monster_compute_exp_tier_bits(
+                m->definition ? m->definition : monster_catalog_fallback());
+            if (m->master_slot == NO_SESSION_SLOT) mt |= 0x40u;
+            world->monster_exp_tier[slot] = mt;
+        }
+        spatial_sync_monster(world, (uint16_t)slot, 1, m->x, m->y, m->z);
+        if (m->id != 0) {
+            world->monster_slot_hint[m->id & (MONSTER_ID_HINT_SIZE - 1u)] = (uint16_t)slot;
+        }
+    } else {
+        if (old_z < 16u) {
+            world->monster_floor_mask[old_z][word] &= inv_bit;
+        } else {
+            for (int f = 0; f < 16; ++f) {
+                world->monster_floor_mask[f][word] &= inv_bit;
+            }
+        }
+        world->monster_active_mask[word] &= inv_bit;
+        world->monster_z[slot] = 0xFFu;
+        world->monster_exp_tier[slot] = 0u;
+        spatial_sync_monster(world, (uint16_t)slot, 0, 0u, 0u, 0xFFu);
+    }
+}
+
+static void world_untrack_monster(GameWorld* world, int slot, uint32_t old_id)
+{
+    if (!world || slot < 0 || slot >= MAX_MONSTERS) return;
+    int word = slot >> 6;
+    uint64_t inv_bit = ~(static_cast<uint64_t>(1) << (slot & 63));
+    uint8_t old_z = world->monster_z[slot];
+    world->monster_active_mask[word] &= inv_bit;
+    if (old_z < 16u) {
+        world->monster_floor_mask[old_z][word] &= inv_bit;
+    } else {
+        for (int f = 0; f < 16; ++f) {
+            world->monster_floor_mask[f][word] &= inv_bit;
+        }
+    }
+    world->monster_x[slot] = 0u;
+    world->monster_y[slot] = 0u;
+    world->monster_z[slot] = 0xFFu;
+    world->monster_exp_tier[slot] = 0u;
+    spatial_sync_monster(world, (uint16_t)slot, 0, 0u, 0u, 0xFFu);
+    if (old_id != 0) {
+        uint32_t h = old_id & (MONSTER_ID_HINT_SIZE - 1u);
+        if (world->monster_slot_hint[h] == (uint16_t)slot) {
+            world->monster_slot_hint[h] = 0xFFFFu;
+        }
+    }
+}
+
+static inline int is_blocking_floor_item_type(uint16_t ft)
+{
+    return ft != 3497u && ft != 2593u && ft != 3981u &&
+           (world_map_item_type_flags(ft) & WORLD_MAP_ITEM_BLOCKS) != 0;
+}
+
+static inline int is_hazard_floor_item_type(uint16_t tid)
+{
+    return tid == 3482u ||
+           (tid >= 2118u && tid <= 2127u) ||
+           (tid >= 2131u && tid <= 2135u);
+}
+
+static const GameWorld* g_floor_idx_world = 0;
+static uint16_t g_corpse_floor_z_mask = 0;
+static uint16_t g_loose_floor_z_mask = 0;
+static uint16_t g_thrown_floor_z_mask = 0;
+static uint64_t g_corpse_chunk_mask[16];
+static uint64_t g_loose_chunk_mask[16];
+static uint64_t g_corpse_grid_mask[16][64];
+static uint64_t g_loose_grid_mask[16][64];
+static uint16_t g_corpse_z_count[16];
+static uint16_t g_loose_z_count[16];
+static uint16_t g_corpse_z_indices[16][FLOOR_ITEM_CAPACITY];
+static uint16_t g_corpse_z_x[16][FLOOR_ITEM_CAPACITY];
+static uint16_t g_corpse_z_y[16][FLOOR_ITEM_CAPACITY];
+static uint16_t g_corpse_z_cid[16][FLOOR_ITEM_CAPACITY];
+static uint16_t g_loose_z_indices[16][FLOOR_ITEM_CAPACITY];
+
+static inline uint64_t floor_chunk_bit(int x, int y)
+{
+    unsigned cx = ((unsigned)x >> 3) & 7u;
+    unsigned cy = ((unsigned)y >> 3) & 7u;
+    return ((uint64_t)1u) << (cx | (cy << 3));
+}
+
+static inline uint64_t floor_neighborhood_chunk_mask(int x, int y)
+{
+    unsigned cx = ((unsigned)x >> 3) & 7u;
+    unsigned cy = ((unsigned)y >> 3) & 7u;
+    uint64_t row = (((uint64_t)1u) << ((cx + 7u) & 7u)) |
+                   (((uint64_t)1u) << cx) |
+                   (((uint64_t)1u) << ((cx + 1u) & 7u));
+    unsigned y0 = ((cy + 7u) & 7u) << 3;
+    unsigned y1 = cy << 3;
+    unsigned y2 = ((cy + 1u) & 7u) << 3;
+    return (row << y0) | (row << y1) | (row << y2);
+}
+
+static inline void floor_grid_set(uint64_t grid[64], int x, int y)
+{
+    unsigned cx = ((unsigned)x >> 3) & 63u;
+    unsigned cy = ((unsigned)y >> 3) & 63u;
+    grid[cy] |= (((uint64_t)1u) << cx);
+}
+
+static inline int floor_grid_has_nearby(const uint64_t grid[64], int x, int y)
+{
+    unsigned cx = ((unsigned)x >> 3) & 63u;
+    unsigned cy = ((unsigned)y >> 3) & 63u;
+    uint64_t row_m = (((uint64_t)1u) << ((cx + 63u) & 63u)) |
+                     (((uint64_t)1u) << cx) |
+                     (((uint64_t)1u) << ((cx + 1u) & 63u));
+    return ((grid[(cy + 63u) & 63u] | grid[cy] | grid[(cy + 1u) & 63u]) & row_m) != 0u;
+}
+
+#define FLOOR_FL_IN_HOUSE  0x01u
+#define FLOOR_FL_CORPSE    0x02u
+#define FLOOR_FL_TAKEABLE  0x04u
+#define FLOOR_FL_THROWN    0x08u
+#define FLOOR_FL_BLOCKING  0x10u
+#define FLOOR_FL_HAZARD    0x20u
+#define FLOOR_FL_VALID     0x80u
+
+static uint8_t g_floor_flags[FLOOR_ITEM_CAPACITY];
+
+static inline uint8_t compute_floor_item_flags(int x, int y, uint8_t fz, uint16_t ft)
+{
+    uint8_t fl = FLOOR_FL_VALID;
+    if (house_is_tile_inside(x, y, fz)) fl |= FLOOR_FL_IN_HOUSE;
+    if (world_map_item_is_corpse(ft)) {
+        fl |= FLOOR_FL_CORPSE;
+    } else if (world_map_item_is_takeable(ft)) {
+        fl |= FLOOR_FL_TAKEABLE;
+        if (ft == 3277u || ft == 3287u || ft == 3298u || ft == 1781u) {
+            fl |= FLOOR_FL_THROWN;
+        }
+    }
+    if (is_blocking_floor_item_type(ft)) fl |= FLOOR_FL_BLOCKING;
+    if (is_hazard_floor_item_type(ft))   fl |= FLOOR_FL_HAZARD;
+    return fl;
+}
+
 static void recalc_floor_masks(GameWorld* world)
 {
     if (!world) return;
+    int rebuild_flags = (g_floor_idx_world != world);
     uint16_t z_mask = 0;
     uint64_t h_mask = 0;
+    uint16_t blk_cnt = 0;
+    uint16_t blk_z = 0;
+    uint64_t blk_h = 0;
+    uint16_t haz_cnt = 0;
+    uint16_t haz_z = 0;
+    uint64_t haz_h = 0;
+    uint16_t corpse_z = 0;
+    uint16_t loose_z = 0;
+    uint16_t thrown_z = 0;
+    memset(g_corpse_chunk_mask, 0, sizeof(g_corpse_chunk_mask));
+    memset(g_loose_chunk_mask, 0, sizeof(g_loose_chunk_mask));
+    memset(g_corpse_grid_mask, 0, sizeof(g_corpse_grid_mask));
+    memset(g_loose_grid_mask, 0, sizeof(g_loose_grid_mask));
+    memset(g_corpse_z_count, 0, sizeof(g_corpse_z_count));
+    memset(g_loose_z_count, 0, sizeof(g_loose_z_count));
     for (int i = 0; i < world->floor_count; ++i) {
         const FloorItem* fi = &world->floor_items[i];
         if (fi->z < 16) {
-            z_mask |= (uint16_t)(1u << fi->z);
-            h_mask |= spatial_tile_bit(fi->x, fi->y);
+            uint8_t fz = fi->z;
+            uint16_t zb = (uint16_t)(1u << fz);
+            uint64_t hb = spatial_tile_bit(fi->x, fi->y);
+            uint64_t cb = floor_chunk_bit(fi->x, fi->y);
+            z_mask |= zb;
+            h_mask |= hb;
+            uint8_t fl = g_floor_flags[i];
+            if (rebuild_flags || !(fl & FLOOR_FL_VALID)) {
+                fl = compute_floor_item_flags(fi->x, fi->y, fz, fi->item.type);
+                g_floor_flags[i] = fl;
+            }
+            if (fl & FLOOR_FL_CORPSE) {
+                uint16_t ccid = fi->item.container;
+                if (ccid < INVENTORY_CONTAINER_COUNT &&
+                    world->inventory_store.containers[ccid].used &&
+                    world->inventory_store.containers[ccid].size > 0u) {
+                    corpse_z |= zb;
+                    g_corpse_chunk_mask[fz] |= cb;
+                    floor_grid_set(g_corpse_grid_mask[fz], fi->x, fi->y);
+                    uint16_t cpos = g_corpse_z_count[fz]++;
+                    g_corpse_z_indices[fz][cpos] = (uint16_t)i;
+                    g_corpse_z_x[fz][cpos] = fi->x;
+                    g_corpse_z_y[fz][cpos] = fi->y;
+                    g_corpse_z_cid[fz][cpos] = ccid;
+                }
+            } else if ((fl & (FLOOR_FL_TAKEABLE | FLOOR_FL_IN_HOUSE)) == FLOOR_FL_TAKEABLE) {
+                loose_z |= zb;
+                if (fl & FLOOR_FL_THROWN) {
+                    thrown_z |= zb;
+                }
+                g_loose_chunk_mask[fz] |= cb;
+                floor_grid_set(g_loose_grid_mask[fz], fi->x, fi->y);
+                g_loose_z_indices[fz][g_loose_z_count[fz]++] = (uint16_t)i;
+            }
+            if (fl & FLOOR_FL_BLOCKING) {
+                if (blk_cnt < FLOOR_INDEX_CACHE_CAP) {
+                    world->blocking_floor_indices[blk_cnt] = (uint16_t)i;
+                }
+                ++blk_cnt;
+                blk_z |= zb;
+                blk_h |= hb;
+            }
+            if (fl & FLOOR_FL_HAZARD) {
+                if (haz_cnt < FLOOR_INDEX_CACHE_CAP) {
+                    world->hazard_floor_indices[haz_cnt] = (uint16_t)i;
+                }
+                ++haz_cnt;
+                haz_z |= zb;
+                haz_h |= hb;
+            }
         }
     }
+    g_floor_idx_world = world;
+    g_corpse_floor_z_mask = corpse_z;
+    g_loose_floor_z_mask = loose_z;
+    g_thrown_floor_z_mask = thrown_z;
     world->floor_z_mask = z_mask;
     world->floor_hash_mask = h_mask;
+    world->blocking_floor_count = blk_cnt;
+    world->blocking_floor_z_mask = blk_z;
+    world->blocking_floor_hash_mask = blk_h;
+    world->hazard_floor_count = haz_cnt;
+    world->hazard_floor_z_mask = haz_z;
+    world->hazard_floor_hash_mask = haz_h;
+    ++world->floor_blocker_gen;
 }
+
+static int g_virtual_tiny_world_active = 0;
+static uint16_t g_vtw_tile_override[64][64];
+static uint8_t  g_vtw_tile_flags[64][64];
 
 static int get_tile(const GameWorld* world, int x, int y, int z,
                     WorldMapTile* tile)
 {
+    if (g_virtual_tiny_world_active) {
+        tile->count = 0;
+        if (z != GROUND_FLOOR && z != (GROUND_FLOOR + 1)) {
+            return 0;
+        }
+        if (x < 1 || x >= 60 || y < 1 || y >= 60) {
+            return 0;
+        }
+        tile->count = 1;
+        tile->items[0].id = GROUND_ITEM_ID;
+        tile->items[0].subtype = 0;
+        tile->items[0].flags = WORLD_MAP_ITEM_BEFORE_CREATURE;
+        uint16_t ov = g_vtw_tile_override[y][x];
+        if (ov != 0u) {
+            tile->count = 2;
+            tile->items[1].id = ov;
+            tile->items[1].subtype = 0;
+            tile->items[1].flags = g_vtw_tile_flags[y][x];
+        }
+        return 1;
+    }
     if (world_map_enabled()) {
         if (!world_map_get_tile(x, y, z, tile)) {
             return 0;
@@ -438,24 +1255,42 @@ static int get_tile(const GameWorld* world, int x, int y, int z,
 
 static int tile_is_walkable(const GameWorld* world, int x, int y, int z)
 {
-    WorldMapTile tile;
-    if (!get_tile(world, x, y, z, &tile)) {
-        return 0;
-    }
-    for (int i = 0; i < tile.count; ++i) {
-        if (tile.items[i].flags & WORLD_MAP_ITEM_BLOCKS) {
+    if (!g_virtual_tiny_world_active && world_map_enabled() &&
+        (unsigned)x <= 65535u && (unsigned)y <= 65535u && (unsigned)z < 16u &&
+        !(world && world->item_change_limit > 0 &&
+          (world->item_change_z_mask & (1u << z)) &&
+          (world->item_change_hash_mask & spatial_tile_bit(x, y)))) {
+        if ((rook_get_static_tile_xflags_fwd(world, x, y, z) & 0x20u) == 0u) {
             return 0;
         }
+    } else {
+        WorldMapTile tile;
+        if (!get_tile(world, x, y, z, &tile)) {
+            return 0;
+        }
+        for (int i = 0; i < tile.count; ++i) {
+            if (tile.items[i].flags & WORLD_MAP_ITEM_BLOCKS) {
+                return 0;
+            }
+        }
     }
-    if (world && world->floor_count > 0 && z >= 0 && z < 16 &&
-        (world->floor_z_mask & (1u << z)) &&
-        (world->floor_hash_mask & spatial_tile_bit(x, y))) {
-        for (int i = 0; i < world->floor_count; ++i) {
-            const FloorItem* fi = &world->floor_items[i];
-            if (fi->x == x && fi->y == y && fi->z == z) {
-                uint16_t ft = fi->item.type;
-                if (ft != 3497 && ft != 2593 && ft != 3981 &&
-                    (world_map_item_type_flags(ft) & WORLD_MAP_ITEM_BLOCKS)) {
+    if (world && world->blocking_floor_count > 0 && z >= 0 && z < 16 &&
+        (world->blocking_floor_z_mask & (1u << z)) &&
+        (world->blocking_floor_hash_mask & spatial_tile_bit(x, y))) {
+        if (world->blocking_floor_count <= FLOOR_INDEX_CACHE_CAP) {
+            for (int bi = 0; bi < (int)world->blocking_floor_count; ++bi) {
+                const FloorItem* fi =
+                    &world->floor_items[world->blocking_floor_indices[bi]];
+                if (fi->x == x && fi->y == y && fi->z == z &&
+                    is_blocking_floor_item_type(fi->item.type)) {
+                    return 0;
+                }
+            }
+        } else {
+            for (int i = 0; i < world->floor_count; ++i) {
+                const FloorItem* fi = &world->floor_items[i];
+                if (fi->x == x && fi->y == y && fi->z == z &&
+                    is_blocking_floor_item_type(fi->item.type)) {
                     return 0;
                 }
             }
@@ -466,32 +1301,50 @@ static int tile_is_walkable(const GameWorld* world, int x, int y, int z)
 
 static int tile_walkable_for_creature(const GameWorld* world, int x, int y, int z)
 {
-    WorldMapTile tile;
-    if (!get_tile(world, x, y, z, &tile)) {
-        return 0;
-    }
-    int before_count = 0;
-    for (int i = 0; i < tile.count; ++i) {
-        uint8_t flags = tile.items[i].flags;
-        if (flags & WORLD_MAP_ITEM_BLOCKS) {
+    if (!g_virtual_tiny_world_active && world_map_enabled() &&
+        (unsigned)x <= 65535u && (unsigned)y <= 65535u && (unsigned)z < 16u &&
+        !(world && world->item_change_limit > 0 &&
+          (world->item_change_z_mask & (1u << z)) &&
+          (world->item_change_hash_mask & spatial_tile_bit(x, y)))) {
+        if ((rook_get_static_tile_xflags_fwd(world, x, y, z) & 0x04u) == 0u) {
             return 0;
         }
-        if (flags & WORLD_MAP_ITEM_BEFORE_CREATURE) {
-            ++before_count;
+    } else {
+        WorldMapTile tile;
+        if (!get_tile(world, x, y, z, &tile)) {
+            return 0;
+        }
+        int before_count = 0;
+        for (int i = 0; i < tile.count; ++i) {
+            uint8_t flags = tile.items[i].flags;
+            if (flags & WORLD_MAP_ITEM_BLOCKS) {
+                return 0;
+            }
+            if (flags & WORLD_MAP_ITEM_BEFORE_CREATURE) {
+                ++before_count;
+            }
+        }
+        if (before_count >= WORLD_MAP_TILE_ITEMS) {
+            return 0;
         }
     }
-    if (before_count >= WORLD_MAP_TILE_ITEMS) {
-        return 0;
-    }
-    if (world && world->floor_count > 0 && z >= 0 && z < 16 &&
-        (world->floor_z_mask & (1u << z)) &&
-        (world->floor_hash_mask & spatial_tile_bit(x, y))) {
-        for (int i = 0; i < world->floor_count; ++i) {
-            const FloorItem* fi = &world->floor_items[i];
-            if (fi->x == x && fi->y == y && fi->z == z) {
-                uint16_t ft = fi->item.type;
-                if (ft != 3497 && ft != 2593 && ft != 3981 &&
-                    (world_map_item_type_flags(ft) & WORLD_MAP_ITEM_BLOCKS)) {
+    if (world && world->blocking_floor_count > 0 && z >= 0 && z < 16 &&
+        (world->blocking_floor_z_mask & (1u << z)) &&
+        (world->blocking_floor_hash_mask & spatial_tile_bit(x, y))) {
+        if (world->blocking_floor_count <= FLOOR_INDEX_CACHE_CAP) {
+            for (int bi = 0; bi < (int)world->blocking_floor_count; ++bi) {
+                const FloorItem* fi =
+                    &world->floor_items[world->blocking_floor_indices[bi]];
+                if (fi->x == x && fi->y == y && fi->z == z &&
+                    is_blocking_floor_item_type(fi->item.type)) {
+                    return 0;
+                }
+            }
+        } else {
+            for (int i = 0; i < world->floor_count; ++i) {
+                const FloorItem* fi = &world->floor_items[i];
+                if (fi->x == x && fi->y == y && fi->z == z &&
+                    is_blocking_floor_item_type(fi->item.type)) {
                     return 0;
                 }
             }
@@ -503,15 +1356,24 @@ static int tile_walkable_for_creature(const GameWorld* world, int x, int y, int 
 static int tile_is_protection_zone(const GameWorld* world, int x, int y, int z)
 {
     (void)world;
+    if (g_virtual_tiny_world_active) {
+        return (z == 7 && x >= 18 && x <= 22 && y >= 18 && y <= 22) ? 1 : 0;
+    }
+    if (z == 6) {
+        if (x >= 32916 && x <= 32928 && y >= 32066 && y <= 32078) return 1; /* Venore depot upper */
+        return 0;
+    }
     if (z != 7 && z != 8) return 0;
     if (z == 7) {
         if (x >= 32095 && x <= 32105 && y >= 32200 && y <= 32208) return 1; /* Rookgaard temple */
         if (x >= 32365 && x <= 32375 && y >= 32235 && y <= 32245) return 1; /* Thais temple */
         if (x >= 32340 && x <= 32355 && y >= 32220 && y <= 32235) return 1; /* Thais depot */
         if (x >= 32356 && x <= 32365 && y >= 31780 && y <= 31788) return 1; /* Carlin temple */
-        if (x >= 32335 && x <= 32348 && y >= 31775 && y <= 31788) return 1; /* Carlin depot */
+        if (x >= 32331 && x <= 32348 && y >= 31775 && y <= 31788) return 1; /* Carlin depot */
         if (x >= 32950 && x <= 32960 && y >= 32070 && y <= 32080) return 1; /* Venore temple */
+        if (x >= 32916 && x <= 32928 && y >= 32066 && y <= 32078) return 1; /* Venore depot */
         if (x >= 33210 && x <= 33220 && y >= 31810 && y <= 31820) return 1; /* Edron temple */
+        if (x >= 33210 && x <= 33220 && y >= 32450 && y <= 32460) return 1; /* Darashia temple */
     } else {
         if (x >= 32645 && x <= 32655 && y >= 31910 && y <= 31920) return 1; /* Kazordoon temple */
     }
@@ -529,7 +1391,8 @@ static int pvp_combat_allowed(const GameSession* a, const GameSession* b)
 static int is_player_pz_locked(const GameSession* s, uint32_t now)
 {
     if (!s) return 0;
-    return (s->skull != SKULL_NONE || (int32_t)(s->infight_deadline_ms - now) > 0);
+    return (s->skull == SKULL_WHITE ||
+            (s->pvp_pz_lock_until_ms != 0 && (int32_t)(s->pvp_pz_lock_until_ms - now) > 0));
 }
 
 int player_is_invisible(const GameSession* s)
@@ -583,7 +1446,7 @@ static uint8_t calculate_player_icons(const GameSession* s, uint32_t now)
  * actual change costs a packet. */
 static void send_icons(GameSession* s)
 {
-    if (!s || !s->active || !s->logged_in) return;
+    if (!has_client_transport(s) || !s->logged_in) return;
     uint8_t icons = calculate_player_icons(s, net_now_ms());
     if (s->icons_sent_valid && s->icons_sent == icons) {
         return;
@@ -597,9 +1460,9 @@ static void send_icons(GameSession* s)
     out_send(s, &w);
 }
 
-static inline uint64_t slot_bit(uint8_t idx)
+static inline PlayerMask slot_bit(uint16_t idx)
 {
-    return static_cast<uint64_t>(1) << (idx & 63u);
+    return pmask_bit(idx);
 }
 
 static uint8_t get_player_skull_for(const GameSession* viewer, const GameSession* subject)
@@ -616,7 +1479,7 @@ static uint8_t get_player_skull_for(const GameSession* viewer, const GameSession
     return SKULL_NONE;
 }
 
-static int party_joined_member_count(const GameWorld* world, uint8_t leader_slot)
+static int party_joined_member_count(const GameWorld* world, uint16_t leader_slot)
 {
     if (!world || leader_slot >= world->session_count) return 0;
     int count = 0;
@@ -634,7 +1497,7 @@ static uint8_t get_player_shield_for(const GameSession* viewer, const GameSessio
 {
     if (!viewer || !subject) return SHIELD_NONE;
 
-    if (viewer->party_leader_slot != 0xFF &&
+    if (viewer->party_leader_slot != NO_SESSION_SLOT &&
         viewer->party_leader_slot == subject->party_leader_slot &&
         viewer->world) {
         int joined = party_joined_member_count(viewer->world, viewer->party_leader_slot);
@@ -718,16 +1581,28 @@ static void write_player_outfit(NetMsgWriter* w, const GameSession* subject)
 static void add_creature(NetMsgWriter* w, GameSession* viewer,
                          const GameSession* subject)
 {
-    uint64_t mask = slot_bit(subject->player_index);
-    if (viewer->known_players & mask) {
+    GameSessionNet* vnet = session_net(viewer);
+    int ephem_bot = is_ephemeral_bot(subject);
+    PlayerMask mask = ephem_bot ? pmask_zero() : slot_bit(subject->player_index);
+    int known = vnet ? (ephem_bot
+        ? vnet->known_bots[subject->slot] == subject->creature_id
+        : (bool)(vnet->known_players & mask)) : 0;
+    if (known) {
         nmw_u16(w, CREATURE_KNOWN);
         nmw_u32(w, subject->creature_id);
     } else {
         nmw_u16(w, CREATURE_UNKNOWN);
-        nmw_u32(w, 0);                      /* no creature to forget */
+        nmw_u32(w, (ephem_bot && vnet)
+            ? vnet->known_bots[subject->slot] : 0);
         nmw_u32(w, subject->creature_id);
         nmw_string(w, subject->name);
-        viewer->known_players |= mask;
+        if (vnet) {
+            if (ephem_bot) {
+                vnet->known_bots[subject->slot] = subject->creature_id;
+            } else {
+                vnet->known_players |= mask;
+            }
+        }
     }
     nmw_u8(w, health_percent(subject));
     nmw_u8(w, subject->dir);
@@ -740,19 +1615,22 @@ static void add_creature(NetMsgWriter* w, GameSession* viewer,
 }
 
 static void add_monster(NetMsgWriter* w, GameSession* viewer,
-                        const Monster* monster, uint8_t monster_slot)
+                        const Monster* monster, uint16_t monster_slot)
 {
+    GameSessionNet* vnet = session_net(viewer);
     const MonsterDefinition* type = monster->definition
         ? monster->definition : monster_catalog_fallback();
-    if (viewer->known_monsters[monster_slot] == monster->id) {
+    if (vnet && vnet->known_monsters[monster_slot] == monster->id) {
         nmw_u16(w, CREATURE_KNOWN);
         nmw_u32(w, monster->id);
     } else {
         nmw_u16(w, CREATURE_UNKNOWN);
-        nmw_u32(w, viewer->known_monsters[monster_slot]);
+        nmw_u32(w, vnet ? vnet->known_monsters[monster_slot] : 0u);
         nmw_u32(w, monster->id);
         nmw_string(w, type->name);
-        viewer->known_monsters[monster_slot] = monster->id;
+        if (vnet) {
+            vnet->known_monsters[monster_slot] = monster->id;
+        }
     }
     nmw_u8(w, monster_health_percent(monster));
     nmw_u8(w, monster->dir);
@@ -771,9 +1649,10 @@ static void add_monster(NetMsgWriter* w, GameSession* viewer,
 static void add_npc(NetMsgWriter* w, GameSession* viewer,
                     const Npc* npc, uint16_t npc_slot)
 {
+    GameSessionNet* vnet = session_net(viewer);
     const NpcDefinition* type = npc->definition;
     uint64_t mask = static_cast<uint64_t>(1) << (npc_slot & 63);
-    if (viewer->known_npcs[npc_slot >> 6] & mask) {
+    if (vnet && (vnet->known_npcs[npc_slot >> 6] & mask)) {
         nmw_u16(w, CREATURE_KNOWN);
         nmw_u32(w, npc->id);
     } else {
@@ -781,7 +1660,9 @@ static void add_npc(NetMsgWriter* w, GameSession* viewer,
         nmw_u32(w, 0);                      /* stable NPC slot forgets nobody */
         nmw_u32(w, npc->id);
         nmw_string(w, type->name);
-        viewer->known_npcs[npc_slot >> 6] |= mask;
+        if (vnet) {
+            vnet->known_npcs[npc_slot >> 6] |= mask;
+        }
     }
     nmw_u8(w, 100);                         /* NPCs are not combat targets */
     nmw_u8(w, npc->dir);
@@ -839,6 +1720,11 @@ static void get_npc_x_range(const GameWorld* world, int z,
     }
     int lo = (int)world->npc_z_start[z];
     int hi = (int)world->npc_z_end[z];
+    if (lo >= hi) {
+        *out_start = 0;
+        *out_end = 0;
+        return;
+    }
     int left = lo, right = hi;
     while (left < right) {
         int mid = (left + right) >> 1;
@@ -877,7 +1763,7 @@ static int compose_tile(const GameWorld* world, int x, int y, int z,
     if (world->fast_floor_active && world->fast_floor_z == z) {
         if (world->fast_floor_p_hash & tile_bit) {
             for (int k = 0; k < world->fast_floor_p_count && count < WORLD_MAP_TILE_ITEMS; ++k) {
-                uint8_t idx = world->fast_floor_players[k];
+                uint16_t idx = world->fast_floor_players[k];
                 const GameSession* player = &world->sessions[idx];
                 if (player->x == x && player->y == y) {
                     things[count].kind = TILE_THING_PLAYER;
@@ -885,12 +1771,22 @@ static int compose_tile(const GameWorld* world, int x, int y, int z,
                 }
             }
         }
-    } else {
-        for (int i = 0; i < world->session_count && count < WORLD_MAP_TILE_ITEMS; ++i) {
-            const GameSession* player = &world->sessions[i];
-            if (player->logged_in && player->x == x && player->y == y && player->z == z) {
-                things[count].kind = TILE_THING_PLAYER;
-                things[count++].index = (uint16_t)i;
+    } else if ((unsigned)z < 16u) {
+        const uint16_t ux = (uint16_t)x;
+        const uint16_t uy = (uint16_t)y;
+        const PlayerMask* fmask = &world->player_floor_mask[z];
+        for (int pw = 0; pw < PLAYER_MASK_WORDS && count < WORLD_MAP_TILE_ITEMS; ++pw) {
+            uint64_t w = fmask->w[pw];
+            while (w && count < WORLD_MAP_TILE_ITEMS) {
+                int i = (pw << 6) + ctz64(w);
+                w &= w - 1u;
+                if (world->session_x[i] == ux && world->session_y[i] == uy) {
+                    const GameSession* player = &world->sessions[i];
+                    if (player->logged_in && player->z == z) {
+                        things[count].kind = TILE_THING_PLAYER;
+                        things[count++].index = (uint16_t)i;
+                    }
+                }
             }
         }
     }
@@ -906,21 +1802,28 @@ static int compose_tile(const GameWorld* world, int x, int y, int z,
     if (world->fast_floor_active && world->fast_floor_z == z) {
         if (world->fast_floor_m_hash & tile_bit) {
             for (int k = 0; k < world->fast_floor_m_count && count < WORLD_MAP_TILE_ITEMS; ++k) {
-                uint8_t idx = world->fast_floor_monsters[k];
-                const Monster* monster = &world->monsters[idx];
-                if (monster->x == x && monster->y == y) {
+                uint16_t idx = world->fast_floor_monsters[k];
+                if (world->monster_x[idx] == (uint16_t)x && world->monster_y[idx] == (uint16_t)y) {
                     things[count].kind = TILE_THING_MONSTER;
                     things[count++].index = idx;
                 }
             }
         }
-    } else {
-        for (int i = 0; i < MAX_MONSTERS && count < WORLD_MAP_TILE_ITEMS; ++i) {
-            const Monster* monster = &world->monsters[i];
-            if (monster->active && monster->x == x && monster->y == y &&
-                monster->z == z) {
-                things[count].kind = TILE_THING_MONSTER;
-                things[count++].index = (uint16_t)i;
+    } else if ((unsigned)z < 16u) {
+        const uint16_t ux = (uint16_t)x;
+        const uint16_t uy = (uint16_t)y;
+        for (int mw = 0; mw < MONSTER_MASK_WORDS && count < WORLD_MAP_TILE_ITEMS; ++mw) {
+            uint64_t mmask = world->monster_floor_mask[z][mw];
+            while (mmask && count < WORLD_MAP_TILE_ITEMS) {
+                int i = (mw << 6) + ctz64(mmask);
+                mmask &= mmask - 1u;
+                if (world->monster_x[i] == ux && world->monster_y[i] == uy) {
+                    const Monster* monster = &world->monsters[i];
+                    if (monster->active && monster->z == z) {
+                        things[count].kind = TILE_THING_MONSTER;
+                        things[count++].index = (uint16_t)i;
+                    }
+                }
             }
         }
     }
@@ -960,7 +1863,7 @@ static void write_composed_tile(NetMsgWriter* w, GameSession* viewer,
                     thing->index);
         } else if (thing->kind == TILE_THING_MONSTER) {
             add_monster(w, viewer, &viewer->world->monsters[thing->index],
-                        (uint8_t)thing->index);
+                        (uint16_t)thing->index);
         } else {
             inventory_write_item(w, &viewer->world->floor_items[thing->index].item);
         }
@@ -999,13 +1902,19 @@ static int position_visible(const GameSession* viewer, int x, int y, int z)
 static void broadcast_tile_refresh(GameWorld* world, int x, int y, int z,
                                    const GameSession* exclude)
 {
+    if (!g_human_transport_word_mask || !world || (unsigned)z >= 16u) return;
+    PlayerMask hmask = world->human_transport_mask & world->player_floor_mask[z];
+    if (!hmask) return;
     WorldMapTile tile;
     TileThing things[WORLD_MAP_TILE_ITEMS];
     int count = 0;
     int cached = 0;
-    for (int i = 0; i < world->session_count; ++i) {
+    while (hmask) {
+        int i = ctz64(hmask);
+        hmask &= hmask - 1u;
         GameSession* viewer = &world->sessions[i];
-        if (!viewer->active || !position_visible(viewer, x, y, z) ||
+        if (!has_client_transport(viewer) ||
+            !position_visible(viewer, x, y, z) ||
             viewer == exclude) {
             continue;
         }
@@ -1066,24 +1975,34 @@ static void add_floor(NetMsgWriter* w, GameSession* s, int x, int y, int z,
     int max_y = min_y + height - 1;
     uint64_t p_hash = 0;
     uint64_t m_hash = 0;
-    uint8_t p_count = 0;
+    uint16_t p_count = 0;
     uint16_t m_count = 0;
-    for (int i = 0; i < world->session_count; ++i) {
-        const GameSession* p = &world->sessions[i];
-        if (p->logged_in && p->z == z &&
-            p->x >= min_x && p->x <= max_x &&
-            p->y >= min_y && p->y <= max_y) {
-            p_hash |= spatial_tile_bit(p->x, p->y);
-            world->fast_floor_players[p_count++] = (uint8_t)i;
+    if ((unsigned)z < 16u) {
+        PlayerMask pmask = world->player_floor_mask[z];
+        while (pmask) {
+            int i = ctz64(pmask);
+            pmask &= pmask - 1u;
+            const GameSession* p = &world->sessions[i];
+            if (p->logged_in && p->z == z &&
+                p->x >= min_x && p->x <= max_x &&
+                p->y >= min_y && p->y <= max_y) {
+                p_hash |= spatial_tile_bit(p->x, p->y);
+                world->fast_floor_players[p_count++] = (uint16_t)i;
+            }
         }
-    }
-    for (int i = 0; i < MAX_MONSTERS; ++i) {
-        const Monster* m = &world->monsters[i];
-        if (m->active && m->z == z &&
-            m->x >= min_x && m->x <= max_x &&
-            m->y >= min_y && m->y <= max_y) {
-            m_hash |= spatial_tile_bit(m->x, m->y);
-            world->fast_floor_monsters[m_count++] = (uint8_t)i;
+        for (int mw = 0; mw < MONSTER_MASK_WORDS; ++mw) {
+            uint64_t mmask = world->monster_floor_mask[z][mw];
+            while (mmask) {
+                int i = (mw << 6) + ctz64(mmask);
+                mmask &= mmask - 1u;
+                const Monster* m = &world->monsters[i];
+                if (m->active && m->z == z &&
+                    m->x >= min_x && m->x <= max_x &&
+                    m->y >= min_y && m->y <= max_y) {
+                    m_hash |= spatial_tile_bit(m->x, m->y);
+                    world->fast_floor_monsters[m_count++] = (uint16_t)i;
+                }
+            }
         }
     }
     world->fast_floor_active = 1;
@@ -1165,6 +2084,7 @@ static void send_login_error(GameSession* s, const char* text)
 
 static void send_text(GameSession* s, uint8_t type, const char* text)
 {
+    if (!has_client_transport(s)) return;
     NetMsgWriter w;
     out_begin(&w);
     nmw_u8(&w, SERVER_TEXT_MESSAGE);
@@ -1175,6 +2095,7 @@ static void send_text(GameSession* s, uint8_t type, const char* text)
 
 static void send_cancel_walk(GameSession* s)
 {
+    if (!has_client_transport(s)) return;
     NetMsgWriter w;
     out_begin(&w);
     nmw_u8(&w, SERVER_CANCEL_WALK);
@@ -1184,19 +2105,9 @@ static void send_cancel_walk(GameSession* s)
 
 static uint32_t player_capacity_hundredths(const GameSession* s)
 {
-    uint32_t capacity = s->world->player_capacity_base;
-    uint32_t add_level = s->world->player_capacity_per_level;
-    if (s->level > 1u) {
-        uint32_t levels = (uint32_t)s->level - 1u;
-        if (add_level != 0u &&
-            levels > (0xFFFFFFFFu - capacity) / add_level) {
-            capacity = 0xFFFFFFFFu;
-        } else {
-            capacity += levels * add_level;
-        }
-    }
-    return capacity > 0xFFFFFFFFu / 100u
-        ? 0xFFFFFFFFu : capacity * 100u;
+    return combat_capacity_hundredths(s->level, s->vocation,
+                                      s->world->player_capacity_base,
+                                      s->world->player_capacity_per_level);
 }
 
 static uint16_t player_remaining_capacity(const GameSession* s)
@@ -1256,6 +2167,7 @@ static void add_skills(NetMsgWriter* w, const GameSession* s)
 
 static void send_skills(GameSession* s)
 {
+    if (!has_client_transport(s)) return;
     NetMsgWriter w;
     out_begin(&w);
     add_skills(&w, s);
@@ -1264,6 +2176,7 @@ static void send_skills(GameSession* s)
 
 static void send_stats(GameSession* s)
 {
+    if (!has_client_transport(s)) return;
     NetMsgWriter w;
     out_begin(&w);
     add_stats(&w, s);
@@ -1272,79 +2185,138 @@ static void send_stats(GameSession* s)
 
 static void broadcast_health(GameSession* subject)
 {
-    for (int pass = 0; pass < 2; ++pass) {
-        for (int i = 0; i < subject->world->session_count; ++i) {
-            GameSession* viewer = &subject->world->sessions[i];
-            if ((viewer == subject) != (pass == 1) || !viewer->active ||
-                !position_visible(viewer, subject->x, subject->y, subject->z)) {
-                continue;
-            }
-            NetMsgWriter w;
-            out_begin(&w);
-            nmw_u8(&w, SERVER_CREATURE_HEALTH);
-            nmw_u32(&w, subject->creature_id);
-            nmw_u8(&w, health_percent(subject));
-            out_send(viewer, &w);
+    if (!g_human_transport_word_mask) return;
+    GameWorld* world = subject->world;
+    if (!world || subject->z >= 16u) return;
+    PlayerMask hmask = world->human_transport_mask & world->player_floor_mask[subject->z];
+    if (!hmask) return;
+    uint8_t hp_pct = health_percent(subject);
+    PlayerMask others = hmask & ~session_slot_bit(subject->slot);
+    while (others) {
+        int i = ctz64(others);
+        others &= others - 1u;
+        GameSession* viewer = &world->sessions[i];
+        if (!has_client_transport(viewer) ||
+            !position_visible(viewer, subject->x, subject->y, subject->z)) {
+            continue;
         }
+        NetMsgWriter w;
+        out_begin(&w);
+        nmw_u8(&w, SERVER_CREATURE_HEALTH);
+        nmw_u32(&w, subject->creature_id);
+        nmw_u8(&w, hp_pct);
+        out_send(viewer, &w);
+    }
+    if (has_client_transport(subject) && subject->logged_in) {
+        NetMsgWriter w;
+        out_begin(&w);
+        nmw_u8(&w, SERVER_CREATURE_HEALTH);
+        nmw_u32(&w, subject->creature_id);
+        nmw_u8(&w, hp_pct);
+        out_send(subject, &w);
     }
 }
 
 static void broadcast_light(GameSession* subject)
 {
-    for (int pass = 0; pass < 2; ++pass) {
-        for (int i = 0; i < subject->world->session_count; ++i) {
-            GameSession* viewer = &subject->world->sessions[i];
-            if ((viewer == subject) != (pass == 1) || !viewer->active ||
-                !position_visible(viewer, subject->x, subject->y, subject->z)) {
-                continue;
-            }
-            NetMsgWriter w;
-            out_begin(&w);
-            nmw_u8(&w, SERVER_CREATURE_LIGHT);
-            nmw_u32(&w, subject->creature_id);
-            nmw_u8(&w, subject->light_level);
-            nmw_u8(&w, subject->light_color);
-            out_send(viewer, &w);
+    if (!g_human_transport_word_mask) return;
+    GameWorld* world = subject->world;
+    if (!world || subject->z >= 16u) return;
+    PlayerMask hmask = world->human_transport_mask & world->player_floor_mask[subject->z];
+    if (!hmask) return;
+    PlayerMask others = hmask & ~session_slot_bit(subject->slot);
+    while (others) {
+        int i = ctz64(others);
+        others &= others - 1u;
+        GameSession* viewer = &world->sessions[i];
+        if (!has_client_transport(viewer) ||
+            !position_visible(viewer, subject->x, subject->y, subject->z)) {
+            continue;
         }
+        NetMsgWriter w;
+        out_begin(&w);
+        nmw_u8(&w, SERVER_CREATURE_LIGHT);
+        nmw_u32(&w, subject->creature_id);
+        nmw_u8(&w, subject->light_level);
+        nmw_u8(&w, subject->light_color);
+        out_send(viewer, &w);
+    }
+    if (has_client_transport(subject) && subject->logged_in) {
+        NetMsgWriter w;
+        out_begin(&w);
+        nmw_u8(&w, SERVER_CREATURE_LIGHT);
+        nmw_u32(&w, subject->creature_id);
+        nmw_u8(&w, subject->light_level);
+        nmw_u8(&w, subject->light_color);
+        out_send(subject, &w);
     }
 }
 
 static void broadcast_speed(GameSession* subject)
 {
-    for (int pass = 0; pass < 2; ++pass) {
-        for (int i = 0; i < subject->world->session_count; ++i) {
-            GameSession* viewer = &subject->world->sessions[i];
-            if ((viewer == subject) != (pass == 1) || !viewer->active ||
-                !position_visible(viewer, subject->x, subject->y, subject->z)) {
-                continue;
-            }
-            NetMsgWriter w;
-            out_begin(&w);
-            nmw_u8(&w, SERVER_CREATURE_SPEED);
-            nmw_u32(&w, subject->creature_id);
-            nmw_u16(&w, subject->speed ? subject->speed : PLAYER_SPEED);
-            out_send(viewer, &w);
+    if (!g_human_transport_word_mask) return;
+    GameWorld* world = subject->world;
+    if (!world || subject->z >= 16u) return;
+    PlayerMask hmask = world->human_transport_mask & world->player_floor_mask[subject->z];
+    if (!hmask) return;
+    uint16_t spd = subject->speed ? subject->speed : PLAYER_SPEED;
+    PlayerMask others = hmask & ~session_slot_bit(subject->slot);
+    while (others) {
+        int i = ctz64(others);
+        others &= others - 1u;
+        GameSession* viewer = &world->sessions[i];
+        if (!has_client_transport(viewer) ||
+            !position_visible(viewer, subject->x, subject->y, subject->z)) {
+            continue;
         }
+        NetMsgWriter w;
+        out_begin(&w);
+        nmw_u8(&w, SERVER_CREATURE_SPEED);
+        nmw_u32(&w, subject->creature_id);
+        nmw_u16(&w, spd);
+        out_send(viewer, &w);
+    }
+    if (has_client_transport(subject) && subject->logged_in) {
+        NetMsgWriter w;
+        out_begin(&w);
+        nmw_u8(&w, SERVER_CREATURE_SPEED);
+        nmw_u32(&w, subject->creature_id);
+        nmw_u16(&w, spd);
+        out_send(subject, &w);
     }
 }
 
 static void broadcast_outfit(GameSession* subject)
 {
     subject->outfit_invisible_shown = (uint8_t)(player_is_invisible(subject) ? 1 : 0);
-    for (int pass = 0; pass < 2; ++pass) {
-        for (int i = 0; i < subject->world->session_count; ++i) {
-            GameSession* viewer = &subject->world->sessions[i];
-            if ((viewer == subject) != (pass == 1) || !viewer->active ||
-                !position_visible(viewer, subject->x, subject->y, subject->z)) {
-                continue;
-            }
-            NetMsgWriter w;
-            out_begin(&w);
-            nmw_u8(&w, SERVER_CREATURE_OUTFIT);
-            nmw_u32(&w, subject->creature_id);
-            write_player_outfit(&w, subject);
-            out_send(viewer, &w);
+    if (!g_human_transport_word_mask) return;
+    GameWorld* world = subject->world;
+    if (!world || subject->z >= 16u) return;
+    PlayerMask hmask = world->human_transport_mask & world->player_floor_mask[subject->z];
+    if (!hmask) return;
+    PlayerMask others = hmask & ~session_slot_bit(subject->slot);
+    while (others) {
+        int i = ctz64(others);
+        others &= others - 1u;
+        GameSession* viewer = &world->sessions[i];
+        if (!has_client_transport(viewer) ||
+            !position_visible(viewer, subject->x, subject->y, subject->z)) {
+            continue;
         }
+        NetMsgWriter w;
+        out_begin(&w);
+        nmw_u8(&w, SERVER_CREATURE_OUTFIT);
+        nmw_u32(&w, subject->creature_id);
+        write_player_outfit(&w, subject);
+        out_send(viewer, &w);
+    }
+    if (has_client_transport(subject) && subject->logged_in) {
+        NetMsgWriter w;
+        out_begin(&w);
+        nmw_u8(&w, SERVER_CREATURE_OUTFIT);
+        nmw_u32(&w, subject->creature_id);
+        write_player_outfit(&w, subject);
+        out_send(subject, &w);
     }
 }
 
@@ -1355,6 +2327,9 @@ static uint16_t calculate_player_speed(const GameSession* s)
         return 40;
     }
     uint32_t speed = (uint32_t)PLAYER_SPEED + 2u * (s->level > 1 ? (uint32_t)(s->level - 1) : 0u);
+    if (s->inventory.slots[8].type == 3079u) { /* Boots of Haste (+20 levels = +40 speed) */
+        speed += 40u;
+    }
     if (s->haste_until_ms && (int32_t)(s->haste_until_ms - net_now_ms()) > 0) {
         speed += s->haste_speed_bonus;
     }
@@ -1362,6 +2337,37 @@ static uint16_t calculate_player_speed(const GameSession* s)
         speed += 30u;
     }
     return (uint16_t)(speed > 0xFFFFu ? 0xFFFFu : speed);
+}
+
+static int deactivate_active_rings_in_container(InventoryStore* store,
+                                                uint16_t cid,
+                                                uint32_t now,
+                                                int depth)
+{
+    if (!store || depth > 8 || cid >= INVENTORY_CONTAINER_COUNT) return 0;
+    InventoryContainer* cnt = &store->containers[cid];
+    if (!cnt->used) return 0;
+    int mutated = 0;
+    for (uint8_t i = 0; i < cnt->size && i < INVENTORY_CONTAINER_MAX; ++i) {
+        InventoryItem* it = &cnt->items[i];
+        if (it->type >= 3049u && it->type <= 3101u) {
+            const RingDefinition* act = ring_definition_by_active(it->type);
+            if (act) {
+                it->type = act->inactive_id;
+                int32_t rem = (int32_t)(it->expires_at_ms - now);
+                it->expires_at_ms = rem > 0 ? (uint32_t)rem : 0;
+                mutated = 1;
+            }
+        }
+        if (it->container < INVENTORY_CONTAINER_COUNT &&
+            store->containers[it->container].used) {
+            if (deactivate_active_rings_in_container(store, it->container,
+                                                     now, depth + 1)) {
+                mutated = 1;
+            }
+        }
+    }
+    return mutated;
 }
 
 static void refresh_player_equipment_modifiers(GameSession* s)
@@ -1402,15 +2408,12 @@ static void refresh_player_equipment_modifiers(GameSession* s)
 
     /* 3. Deactivate any active ring in carried containers */
     if (s->inventory.store) {
-        for (int c = 0; c < INVENTORY_CONTAINER_COUNT; ++c) {
-            InventoryContainer* cnt = &s->inventory.store->containers[c];
-            if (!cnt->used) continue;
-            for (uint8_t i = 0; i < cnt->size; ++i) {
-                const RingDefinition* act = ring_definition_by_active(cnt->items[i].type);
-                if (act) {
-                    cnt->items[i].type = act->inactive_id;
-                    int32_t rem = (int32_t)(cnt->items[i].expires_at_ms - now);
-                    cnt->items[i].expires_at_ms = rem > 0 ? (uint32_t)rem : 0;
+        for (uint8_t slot = INVENTORY_FIRST_SLOT; slot <= INVENTORY_LAST_SLOT; ++slot) {
+            uint16_t cid = s->inventory.slots[slot].container;
+            if (cid < INVENTORY_CONTAINER_COUNT &&
+                s->inventory.store->containers[cid].used) {
+                if (deactivate_active_rings_in_container(s->inventory.store,
+                                                         cid, now, 0)) {
                     ring_mutated = 1;
                 }
             }
@@ -1437,7 +2440,7 @@ static void refresh_player_equipment_modifiers(GameSession* s)
     if (s->inventory.slots[9].type == ITEM_DWARVEN_RING_ACTIVE) {
         s->drunk_until_ms = 0;
     }
-    if (s->active && s->logged_in) {
+    if (has_client_transport(s) && s->logged_in) {
         if (ring_mutated) {
             send_skills(s);
         }
@@ -1463,14 +2466,16 @@ static void process_active_rings(GameSession* s, uint32_t now)
     if (ring->expires_at_ms != 0 && (int32_t)(now - ring->expires_at_ms) >= 0) {
         memset(ring, 0, sizeof(*ring));
         refresh_player_equipment_modifiers(s);
-        NetMsgWriter w;
-        out_begin(&w);
-        inventory_write_state(&s->inventory, &w);
-        add_stats(&w, s);
-        nmw_u8(&w, SERVER_TEXT_MESSAGE);
-        nmw_u8(&w, MESSAGE_EVENT_DEFAULT);
-        nmw_string(&w, "The ring lost its magic and disappeared.");
-        out_send(s, &w);
+        if (has_client_transport(s)) {
+            NetMsgWriter w;
+            out_begin(&w);
+            inventory_write_state(&s->inventory, &w);
+            add_stats(&w, s);
+            nmw_u8(&w, SERVER_TEXT_MESSAGE);
+            nmw_u8(&w, MESSAGE_EVENT_DEFAULT);
+            nmw_string(&w, "The ring lost its magic and disappeared.");
+            out_send(s, &w);
+        }
         return;
     }
 
@@ -1514,7 +2519,7 @@ static void process_active_rings(GameSession* s, uint32_t now)
 
 static void send_creature_skull(GameSession* viewer, uint32_t creature_id, uint8_t skull)
 {
-    if (!viewer || !viewer->active || !viewer->logged_in) return;
+    if (!has_client_transport(viewer) || !viewer->logged_in) return;
     NetMsgWriter w;
     out_begin(&w);
     nmw_u8(&w, SERVER_CREATURE_SKULL);
@@ -1525,23 +2530,31 @@ static void send_creature_skull(GameSession* viewer, uint32_t creature_id, uint8
 
 static void broadcast_creature_skull(GameSession* subject)
 {
-    if (!subject || !subject->world) return;
-    for (int pass = 0; pass < 2; ++pass) {
-        for (int i = 0; i < subject->world->session_count; ++i) {
-            GameSession* viewer = &subject->world->sessions[i];
-            if ((viewer == subject) != (pass == 1) || !viewer->active || !viewer->logged_in ||
-                !position_visible(viewer, subject->x, subject->y, subject->z)) {
-                continue;
-            }
-            uint8_t skull = get_player_skull_for(viewer, subject);
-            send_creature_skull(viewer, subject->creature_id, skull);
+    if (!g_human_transport_word_mask || !subject || !subject->world || subject->z >= 16u) return;
+    GameWorld* world = subject->world;
+    PlayerMask hmask = world->human_transport_mask & world->player_floor_mask[subject->z];
+    if (!hmask) return;
+    PlayerMask others = hmask & ~session_slot_bit(subject->slot);
+    while (others) {
+        int i = ctz64(others);
+        others &= others - 1u;
+        GameSession* viewer = &world->sessions[i];
+        if (!has_client_transport(viewer) || !viewer->logged_in ||
+            !position_visible(viewer, subject->x, subject->y, subject->z)) {
+            continue;
         }
+        uint8_t skull = get_player_skull_for(viewer, subject);
+        send_creature_skull(viewer, subject->creature_id, skull);
+    }
+    if (has_client_transport(subject) && subject->logged_in) {
+        uint8_t skull = get_player_skull_for(subject, subject);
+        send_creature_skull(subject, subject->creature_id, skull);
     }
 }
 
 static void send_creature_shield(GameSession* viewer, uint32_t creature_id, uint8_t shield)
 {
-    if (!viewer || !viewer->active || !viewer->logged_in) return;
+    if (!has_client_transport(viewer) || !viewer->logged_in) return;
     NetMsgWriter w;
     out_begin(&w);
     nmw_u8(&w, SERVER_CREATURE_SHIELD);
@@ -1552,24 +2565,35 @@ static void send_creature_shield(GameSession* viewer, uint32_t creature_id, uint
 
 static void broadcast_creature_shield(GameSession* subject)
 {
-    if (!subject || !subject->world) return;
-    for (int pass = 0; pass < 2; ++pass) {
-        for (int i = 0; i < subject->world->session_count; ++i) {
-            GameSession* viewer = &subject->world->sessions[i];
-            if ((viewer == subject) != (pass == 1) || !viewer->active || !viewer->logged_in ||
-                !position_visible(viewer, subject->x, subject->y, subject->z)) {
-                continue;
-            }
-            uint8_t shield = get_player_shield_for(viewer, subject);
-            send_creature_shield(viewer, subject->creature_id, shield);
+    if (!g_human_transport_word_mask || !subject || !subject->world || subject->z >= 16u) return;
+    GameWorld* world = subject->world;
+    PlayerMask hmask = world->human_transport_mask & world->player_floor_mask[subject->z];
+    if (!hmask) return;
+    PlayerMask others = hmask & ~session_slot_bit(subject->slot);
+    while (others) {
+        int i = ctz64(others);
+        others &= others - 1u;
+        GameSession* viewer = &world->sessions[i];
+        if (!has_client_transport(viewer) || !viewer->logged_in ||
+            !position_visible(viewer, subject->x, subject->y, subject->z)) {
+            continue;
         }
+        uint8_t shield = get_player_shield_for(viewer, subject);
+        send_creature_shield(viewer, subject->creature_id, shield);
+    }
+    if (has_client_transport(subject) && subject->logged_in) {
+        uint8_t shield = get_player_shield_for(subject, subject);
+        send_creature_shield(subject, subject->creature_id, shield);
     }
 }
 
 static void broadcast_party_shields(GameWorld* world)
 {
-    if (!world) return;
-    for (int i = 0; i < world->session_count; ++i) {
+    if (!g_human_transport_word_mask || !world || !world->human_transport_mask) return;
+    PlayerMask pmask = world->logged_in_mask;
+    while (pmask) {
+        int i = ctz64(pmask);
+        pmask &= pmask - 1u;
         GameSession* s = &world->sessions[i];
         if (s->active && s->logged_in) {
             broadcast_creature_shield(s);
@@ -1579,7 +2603,7 @@ static void broadcast_party_shields(GameWorld* world)
 
 static void send_vip_entry(GameSession* s, uint32_t creature_id, const char* name, uint8_t is_online)
 {
-    if (!s || !s->active || !s->logged_in) return;
+    if (!has_client_transport(s) || !s->logged_in) return;
     NetMsgWriter w;
     out_begin(&w);
     nmw_u8(&w, SERVER_VIP_ENTRY);
@@ -1591,7 +2615,7 @@ static void send_vip_entry(GameSession* s, uint32_t creature_id, const char* nam
 
 static void send_vip_status(GameSession* s, uint32_t creature_id, int is_login)
 {
-    if (!s || !s->active || !s->logged_in) return;
+    if (!has_client_transport(s) || !s->logged_in) return;
     NetMsgWriter w;
     out_begin(&w);
     nmw_u8(&w, is_login ? SERVER_VIP_LOGIN : SERVER_VIP_LOGOUT);
@@ -1601,8 +2625,11 @@ static void send_vip_status(GameSession* s, uint32_t creature_id, int is_login)
 
 static void broadcast_vip_status(GameSession* s, int is_login)
 {
-    if (!s || !s->world) return;
-    for (int i = 0; i < s->world->session_count; ++i) {
+    if (!g_human_transport_word_mask || !s || !s->world) return;
+    PlayerMask hmask = s->world->human_transport_mask;
+    while (hmask) {
+        int i = ctz64(hmask);
+        hmask &= hmask - 1u;
         GameSession* other = &s->world->sessions[i];
         if (other != s && other->active && other->logged_in) {
             for (uint8_t v = 0; v < other->vip_count; ++v) {
@@ -1668,6 +2695,21 @@ static void refresh_player_light(GameSession* subject)
     }
 }
 
+/* Authentic Tibia 7.72 60-minute (3,600s) day/night ambient light cycle.
+ * Starts at 12:00 noon (LIGHT_LEVEL_DAY = 250) so fresh logins always begin in full daylight. */
+static uint8_t world_ambient_light_level(uint32_t now_ms)
+{
+    uint32_t sec_of_day = ((now_ms / 1000u) + 1800u) % 3600u;
+    if (sec_of_day >= 900u && sec_of_day <= 2700u) return LIGHT_LEVEL_DAY;
+    if (sec_of_day > 2700u && sec_of_day < 3000u) {
+        return (uint8_t)(250u - ((sec_of_day - 2700u) * 210u) / 300u);
+    }
+    if (sec_of_day >= 600u && sec_of_day < 900u) {
+        return (uint8_t)(40u + ((sec_of_day - 600u) * 210u) / 300u);
+    }
+    return 40u;
+}
+
 /* Everything the client needs to enter the world, in one frame. */
 static int send_initial_state(GameSession* s)
 {
@@ -1709,25 +2751,67 @@ static int send_initial_state(GameSession* s)
 
 static int tile_has_creature(const GameWorld* world, int x, int y, int z)
 {
-    for (int i = 0; i < world->session_count; ++i) {
-        const GameSession* player = &world->sessions[i];
-        if (player->logged_in && player->x == x && player->y == y && player->z == z) {
-            return 1;
+    uint16_t ux = (uint16_t)x;
+    uint16_t uy = (uint16_t)y;
+    if ((unsigned)z < 16u && !g_virtual_tiny_world_active && g_spatial_idx_world == world) {
+        uint16_t tb = spatial_tile_bucket(ux, uy, (uint8_t)z);
+        for (uint16_t i = g_tile_occ_head_p[tb]; i != SPATIAL_INVALID_SLOT; i = g_session_tile_next[i]) {
+            if (world->session_x[i] == ux && world->session_y[i] == uy &&
+                world->session_z[i] == (uint8_t)z) {
+                return 1;
+            }
+        }
+        for (uint16_t i = g_tile_occ_head_m[tb]; i != SPATIAL_INVALID_SLOT; i = g_monster_tile_next[i]) {
+            if (world->monster_x[i] == ux && world->monster_y[i] == uy &&
+                world->monster_z[i] == (uint8_t)z) {
+                return 1;
+            }
+        }
+        if (ai_tile_may_have_npc(world, x, y, z)) {
+            int npc_start = 0, npc_end = 0;
+            get_npc_x_range(world, z, x, x, &npc_start, &npc_end);
+            for (int i = npc_start; i < npc_end; ++i) {
+                const Npc* npc = &world->npcs[i];
+                if (npc->x == ux && npc->y == uy &&
+                    npc->active && npc->z == (uint8_t)z) {
+                    return 1;
+                }
+            }
+        }
+        return 0;
+    }
+    if ((unsigned)z < 16u) {
+        const PlayerMask* fmask = &world->player_floor_mask[z];
+        for (int pw = 0; pw < PLAYER_MASK_WORDS; ++pw) {
+            uint64_t w = fmask->w[pw];
+            while (w) {
+                int i = (pw << 6) + ctz64(w);
+                w &= w - 1u;
+                if (world->session_x[i] == ux && world->session_y[i] == uy) {
+                    return 1;
+                }
+            }
         }
     }
     int npc_start = 0, npc_end = 0;
     get_npc_x_range(world, z, x, x, &npc_start, &npc_end);
     for (int i = npc_start; i < npc_end; ++i) {
         const Npc* npc = &world->npcs[i];
-        if (npc->active && npc->x == x && npc->y == y && npc->z == z) {
+        if (npc->x == ux && npc->y == uy &&
+            npc->active && npc->z == (uint8_t)z) {
             return 1;
         }
     }
-    for (int i = 0; i < MAX_MONSTERS; ++i) {
-        const Monster* monster = &world->monsters[i];
-        if (monster->active && monster->x == x && monster->y == y &&
-            monster->z == z) {
-            return 1;
+    if ((unsigned)z < 16u) {
+        for (int mw = 0; mw < MONSTER_MASK_WORDS; ++mw) {
+            uint64_t mmask = world->monster_floor_mask[z][mw];
+            while (mmask) {
+                int i = (mw << 6) + ctz64(mmask);
+                mmask &= mmask - 1u;
+                if (world->monster_x[i] == ux && world->monster_y[i] == uy) {
+                    return 1;
+                }
+            }
         }
     }
     return 0;
@@ -1768,6 +2852,16 @@ static int choose_spawn(GameSession* s)
             base_x = ch->x;
             base_y = ch->y;
             base_z = ch->z;
+        }
+    }
+    if (!s->is_bot &&
+        tile_walkable_for_creature(s->world, base_x, base_y, (uint8_t)base_z)) {
+        GameSession* occ = find_player_at(s->world, base_x, base_y, (uint8_t)base_z);
+        if (occ && occ != s && is_persistent_ai_player(occ)) {
+            uint16_t ax = (uint16_t)base_x, ay = (uint16_t)base_y;
+            if (find_adjacent_walkable(s->world, base_x, base_y, base_z, &ax, &ay)) {
+                force_move_player_to(occ, ax, ay, base_z);
+            }
         }
     }
     for (unsigned i = 0; i < sizeof(offsets) / sizeof(offsets[0]); ++i) {
@@ -1828,7 +2922,7 @@ static void make_empty_inventory_state(InventoryState* state,
     }
 }
 
-int initialize_character(GameWorld* world, uint8_t player_index)
+int initialize_character(GameWorld* world, uint16_t player_index)
 {
     if (!world || player_index >= ACCOUNT_COUNT) {
         return 0;
@@ -1843,10 +2937,11 @@ int initialize_character(GameWorld* world, uint8_t player_index)
     }
 
     memset(character, 0, sizeof(*character));
-    character->max_health = PLAYER_HEALTH;
-    character->health = PLAYER_HEALTH;
-    character->max_mana = PLAYER_MANA;
-    character->mana = PLAYER_MANA;
+    int rook_kit = ai_director_rook_newbie_kit_enabled();
+    character->max_health = (uint16_t)(rook_kit ? 150 : PLAYER_HEALTH);
+    character->health = character->max_health;
+    character->max_mana = (uint16_t)(rook_kit ? 0 : PLAYER_MANA);
+    character->mana = character->max_mana;
     character->level = PLAYER_LEVEL;
     for (int i = 0; i < SKILL_COUNT; ++i) {
         character->skills[i] = 10;
@@ -1855,8 +2950,9 @@ int initialize_character(GameWorld* world, uint8_t player_index)
     character->temple_x = START_X;
     character->temple_y = START_Y;
     character->temple_z = GROUND_FLOOR;
-    character->inventory_ready = (uint8_t)inventory_state_init(
-        &character->inventory, &world->inventory_store);
+    character->inventory_ready = (uint8_t)(rook_kit
+        ? inventory_state_init_rookgaard_newbie(&character->inventory, &world->inventory_store)
+        : inventory_state_init(&character->inventory, &world->inventory_store));
     if (!character->inventory_ready) {
         return 0;
     }
@@ -1874,11 +2970,12 @@ int initialize_character(GameWorld* world, uint8_t player_index)
     character->vip_count = 0;
     character->blessings = BLESSING_NONE;
     character->bank_balance = 0;
+    character->nationality = default_player_nationality(player_index);
     character->initialized = 1;
     return 1;
 }
 
-static int load_character_state(GameSession* s, uint8_t player_index)
+static int load_character_state(GameSession* s, uint16_t player_index)
 {
     if (!initialize_character(s->world, player_index)) {
         return 0;
@@ -1904,6 +3001,8 @@ static int load_character_state(GameSession* s, uint8_t player_index)
     s->looktype = character->looktype ? character->looktype : PLAYER_LOOKTYPE;
     s->dir = character->dir;
     s->vocation = character->vocation;
+    s->nationality = character->nationality < AI_NAT_COUNT
+        ? character->nationality : default_player_nationality(player_index);
     s->temple_x = character->temple_x ? character->temple_x : START_X;
     s->temple_y = character->temple_y ? character->temple_y : START_Y;
     s->temple_z = character->temple_z ? character->temple_z : GROUND_FLOOR;
@@ -1913,23 +3012,30 @@ static int load_character_state(GameSession* s, uint8_t player_index)
     memcpy(s->spells_known, character->spells_known, sizeof(s->spells_known));
     s->depot_container_id = character->depot_container_id;
     s->locker_container_id = character->locker_container_id;
-    s->trade_partner_slot = 0xFF;
+    s->trade_partner_slot = NO_SESSION_SLOT;
     s->trade_state = 0;
     s->trade_count = 0;
     s->icons_sent_valid = 0;
     s->outfit_invisible_shown = 0;
     s->joined_channels_mask = 0;
     s->owns_private_channel = 0;
-    s->private_invited_mask = 0;
-    s->private_joined_mask = 0;
+    s->private_invited_mask = pmask_zero();
+    s->private_joined_mask = pmask_zero();
     s->skull = character->skull;
-    s->skull_deadline_ms = character->skull_deadline_ms;
+    if (character->skull != SKULL_NONE && character->skull_deadline_ms != 0) {
+        uint32_t dl = net_now_ms() + character->skull_deadline_ms;
+        s->skull_deadline_ms = dl ? dl : 1u;
+    } else {
+        s->skull_deadline_ms = 0;
+    }
     s->unjustified_kills = character->unjustified_kills;
     s->infight_deadline_ms = 0;
-    s->attacked_by_players_mask = 0;
-    s->party_leader_slot = 0xFF;
-    s->party_invites_mask = 0;
-    s->party_invited_by_mask = 0;
+    s->pvp_pz_lock_until_ms = 0;
+    s->attacked_by_players_mask = pmask_zero();
+    g_pvp_attacked_hint_mask &= ~session_slot_bit(s->slot);
+    s->party_leader_slot = NO_SESSION_SLOT;
+    s->party_invites_mask = pmask_zero();
+    s->party_invited_by_mask = pmask_zero();
     s->party_shared_exp = 0;
     s->vip_count = character->vip_count > MAX_VIP_ENTRIES ? MAX_VIP_ENTRIES : character->vip_count;
     memcpy(s->vip_entries, character->vip_entries, sizeof(s->vip_entries));
@@ -1956,6 +3062,9 @@ static int load_character_state(GameSession* s, uint8_t player_index)
     make_empty_inventory_state(&character->inventory,
                                &s->world->inventory_store);
     character->inventory_ready = 0;
+    if (!g_preset_batch_login_active) {
+        recompute_item_decay_deadline(s->world);
+    }
     return 1;
 }
 
@@ -1989,6 +3098,8 @@ static void save_character_state(GameSession* s)
     character->food_regen_progress = s->food_regen_progress;
     character->looktype = s->looktype;
     character->vocation = s->vocation;
+    character->nationality = s->nationality < AI_NAT_COUNT
+        ? s->nationality : default_player_nationality(s->player_index);
     character->temple_x = s->temple_x;
     character->temple_y = s->temple_y;
     character->temple_z = s->temple_z;
@@ -1998,8 +3109,20 @@ static void save_character_state(GameSession* s)
     memcpy(character->spells_known, s->spells_known, sizeof(character->spells_known));
     character->depot_container_id = s->depot_container_id;
     character->locker_container_id = s->locker_container_id;
-    character->skull = s->skull;
-    character->skull_deadline_ms = s->skull_deadline_ms;
+    if (s->skull != SKULL_NONE && s->skull_deadline_ms != 0) {
+        uint32_t now_sk = net_now_ms();
+        int32_t rem_sk = (int32_t)(s->skull_deadline_ms - now_sk);
+        if (rem_sk > 0) {
+            character->skull = s->skull;
+            character->skull_deadline_ms = (uint32_t)rem_sk;
+        } else {
+            character->skull = SKULL_NONE;
+            character->skull_deadline_ms = 0;
+        }
+    } else {
+        character->skull = s->skull;
+        character->skull_deadline_ms = 0;
+    }
     character->unjustified_kills = s->unjustified_kills;
     character->vip_count = s->vip_count;
     memcpy(character->vip_entries, s->vip_entries, sizeof(character->vip_entries));
@@ -2191,8 +3314,11 @@ static void handle_game_login(GameSession* s, const uint8_t* in, int inlen)
     }
     refresh_player_light(s);
     s->logged_in = 1;
+    world_sync_session_index(s);
     s->login_deadline_ms = 0;
-    s->known_players = 0;
+    if (GameSessionNet* snet = session_net(s)) {
+        snet->known_players = pmask_zero();
+    }
     s->walk_count = 0;
 
     uint32_t now = net_now_ms();
@@ -2238,27 +3364,31 @@ static void direction_delta(uint8_t dir, int* dx, int* dy)
 static void queue_step(GameSession* s, uint8_t dir)
 {
     if (s->walk_count < WALK_QUEUE_SIZE) {
+        if (s->is_bot && s->player_index >= ACCOUNT_COUNT && s->walk_count == 0) {
+            s->bot_cached_path_target_id = 0;
+        }
         s->walk_queue[s->walk_count++] = dir;
     }
 }
 
-static const char* direction_name(uint8_t dir)
+/* static const char* direction_name(uint8_t dir)
 {
     static const char* names[8] = {
         "north", "east", "south", "west",
         "southwest", "southeast", "northwest", "northeast"
     };
     return dir < 8 ? names[dir] : "invalid";
-}
+} */
 
 static void queue_client_step(GameSession* s, uint8_t dir, uint32_t now)
 {
-    int32_t wait = (int32_t)(s->next_step_ms - now);
+    (void)now;
+    /* int32_t wait = (int32_t)(s->next_step_ms - now); */
     queue_step(s, dir);
-    trace("[%s] %s requests %s at %u,%u,%u (queue %d, wait %d ms)\n",
+    /* trace("[%s] %s requests %s at %u,%u,%u (queue %d, wait %d ms)\n",
            s->peer_ip, s->name, direction_name(dir),
            (unsigned)s->x, (unsigned)s->y, (unsigned)s->z,
-           s->walk_count, wait > 0 ? (int)wait : 0);
+           s->walk_count, wait > 0 ? (int)wait : 0); */
 }
 
 static void broadcast_creature_move(GameSession* subject,
@@ -2266,35 +3396,49 @@ static void broadcast_creature_move(GameSession* subject,
                                     int nx, int ny, int nz,
                                     uint8_t old_stackpos)
 {
+    if (!g_human_transport_word_mask) return;
+    PERF_SCOPE(PERF_BROADCAST_MOVE);
     GameWorld* world = subject->world;
-    for (int i = 0; i < world->session_count; ++i) {
-        GameSession* viewer = &world->sessions[i];
-        if (viewer == subject || !viewer->active || !viewer->logged_in) {
-            continue;
-        }
-        int saw_old = position_visible(viewer, ox, oy, oz);
-        int sees_new = position_visible(viewer, nx, ny, nz);
-        if (!saw_old && !sees_new) {
-            continue;
-        }
+    uint16_t self_slot = subject->slot;
+    for (int pw = 0; pw < PLAYER_MASK_WORDS; ++pw) {
+        uint64_t hw = world->human_transport_mask.w[pw];
+        if (!hw) continue;
+        uint64_t fw = 0u;
+        if ((unsigned)oz < 16u) fw |= world->player_floor_mask[oz].w[pw];
+        if ((unsigned)nz < 16u) fw |= world->player_floor_mask[nz].w[pw];
+        uint64_t hmask = hw & fw;
+        while (hmask) {
+            int i = (pw << 6) + ctz64(hmask);
+            hmask &= hmask - 1u;
+            if ((uint16_t)i == self_slot) continue;
+            GameSession* viewer = &world->sessions[i];
+            if (!has_client_transport(viewer) || !viewer->logged_in) {
+                continue;
+            }
+            int saw_old = position_visible(viewer, ox, oy, oz);
+            int sees_new = position_visible(viewer, nx, ny, nz);
+            if (!saw_old && !sees_new) {
+                continue;
+            }
 
-        NetMsgWriter w;
-        out_begin(&w);
-        if (saw_old && sees_new) {
-            nmw_u8(&w, SERVER_CREATURE_MOVE);
-            add_position(&w, ox, oy, oz);
-            nmw_u8(&w, old_stackpos);
-            add_position(&w, nx, ny, nz);
-        } else if (saw_old) {
-            nmw_u8(&w, SERVER_TILE_THING_REMOVE);
-            add_position(&w, ox, oy, oz);
-            nmw_u8(&w, old_stackpos);
-        } else {
-            nmw_u8(&w, SERVER_TILE_ITEM_ADD);
-            add_position(&w, nx, ny, nz);
-            add_creature(&w, viewer, subject);
+            NetMsgWriter w;
+            out_begin(&w);
+            if (saw_old && sees_new) {
+                nmw_u8(&w, SERVER_CREATURE_MOVE);
+                add_position(&w, ox, oy, oz);
+                nmw_u8(&w, old_stackpos);
+                add_position(&w, nx, ny, nz);
+            } else if (saw_old) {
+                nmw_u8(&w, SERVER_TILE_THING_REMOVE);
+                add_position(&w, ox, oy, oz);
+                nmw_u8(&w, old_stackpos);
+            } else {
+                nmw_u8(&w, SERVER_TILE_ITEM_ADD);
+                add_position(&w, nx, ny, nz);
+                add_creature(&w, viewer, subject);
+            }
+            out_send(viewer, &w);
         }
-        out_send(viewer, &w);
     }
 }
 
@@ -2319,6 +3463,21 @@ static const TeleportPortalDef g_teleport_portals[] = {
     {33236, 31659, 13, 33212, 31671, 13} /* The Annihilator exit */
 };
 
+static int tile_collision_displacement_tile(const WorldMapTile* tile,
+                                            int8_t* dx, int8_t* dy, int8_t* dz)
+{
+    if (!tile) {
+        return 0;
+    }
+    for (int i = 0; i < tile->count; ++i) {
+        if (world_map_collision_displacement(tile->items[i].id,
+                                             dx, dy, dz)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static int tile_collision_displacement(const GameWorld* world,
                                        int x, int y, int z,
                                        int8_t* dx, int8_t* dy, int8_t* dz)
@@ -2327,38 +3486,35 @@ static int tile_collision_displacement(const GameWorld* world,
     if (!get_tile(world, x, y, z, &tile)) {
         return 0;
     }
-    for (int i = 0; i < tile.count; ++i) {
-        if (world_map_collision_displacement(tile.items[i].id,
-                                             dx, dy, dz)) {
-            return 1;
-        }
-    }
-    return 0;
+    return tile_collision_displacement_tile(&tile, dx, dy, dz);
 }
 
 static int apply_tile_hazard(GameSession* s, uint16_t tid, int nx, int ny, int z, uint32_t now)
 {
-    /* Fire field (2118..2120, 1487..1495) */
-    if ((tid >= 2118 && tid <= 2120) || (tid >= 1487 && tid <= 1495)) {
+    /* Fire field (2118..2120, 2123..2125, 2131..2133) */
+    if ((tid >= 2118 && tid <= 2120) || (tid >= 2123 && tid <= 2125) || (tid >= 2131 && tid <= 2133)) {
         apply_player_damage(s, 20, now);
+        if (!s->active || !s->logged_in) return 1;
         broadcast_magic_effect(s, nx, ny, z, 15);
         s->burn_ticks = 5;
         s->burn_damage = 10;
         s->next_burn_ms = now + 3000;
         return 1;
     }
-    /* Poison field (2123..2125, 1496..1504) */
-    if ((tid >= 2123 && tid <= 2125) || (tid >= 1496 && tid <= 1504)) {
+    /* Poison field (2121, 2127, 2134) */
+    if (tid == 2121 || tid == 2127 || tid == 2134) {
         apply_player_damage(s, 20, now);
+        if (!s->active || !s->logged_in) return 1;
         broadcast_magic_effect(s, nx, ny, z, 14);
         s->poison_ticks = 8;
         s->poison_damage = 5;
         s->next_poison_ms = now + 4000;
         return 1;
     }
-    /* Energy field (2127, 1505..1510) */
-    if (tid == 2127 || (tid >= 1505 && tid <= 1510)) {
+    /* Energy field (2122, 2126, 2135) */
+    if (tid == 2122 || tid == 2126 || tid == 2135) {
         apply_player_damage(s, 30, now);
+        if (!s->active || !s->logged_in) return 1;
         broadcast_magic_effect(s, nx, ny, z, 11);
         s->energy_ticks = 4;
         s->energy_damage = 25;
@@ -2372,41 +3528,129 @@ static int apply_tile_hazard(GameSession* s, uint16_t tid, int nx, int ny, int z
  * row/column, exactly the way the client expects it. */
 static void do_step(GameSession* s, uint8_t dir, uint32_t now)
 {
-    if (s->trade_partner_slot != 0xFF) {
+    if (s->trade_partner_slot != NO_SESSION_SLOT) {
         cancel_trade(s);
     }
-    if (player_is_drunk(s) && ((rand() % 4) == 0)) {
+    uint8_t requested_dir = dir;
+    if (s->drunk_until_ms != 0 && player_is_drunk(s) && ((rand() % 4) == 0)) {
         static const uint8_t drunk_dirs[4] = { DIR_NORTH, DIR_EAST, DIR_SOUTH, DIR_WEST };
         dir = drunk_dirs[rand() % 4];
+    }
+    if (s->is_bot && dir != requested_dir) {
+        /* The cached suffix starts from the requested destination, not from
+         * a drunken detour.  Replan it after this independently valid step. */
+        s->walk_count = 0;
+        s->bot_cached_path_target_id = 0;
     }
     int dx, dy;
     direction_delta(dir, &dx, &dy);
 
     int ox = s->x, oy = s->y, z = s->z;
     int nx = ox + dx, ny = oy + dy;
-    if (!tile_walkable_for_creature(s->world, nx, ny, z) ||
-        tile_has_creature(s->world, nx, ny, z)) {
+    GameWorld* world = s->world;
+    WorldMapTile dest_tile;
+    dest_tile.count = 0;
+    int dest_walkable = 0;
+    uint8_t static_xflags = 0u;
+    uint8_t static_step_meta = 0x0Cu;
+    uint16_t cached_ground_speed = GROUND_SPEED;
+    int used_static_step = (!g_virtual_tiny_world_active && world_map_enabled() &&
+                            (unsigned)nx <= 65535u && (unsigned)ny <= 65535u &&
+                            (unsigned)z < 16u &&
+                            !(world->item_change_limit > 0 &&
+                              (world->item_change_z_mask & (1u << z)) &&
+                              (world->item_change_hash_mask & spatial_tile_bit(nx, ny))));
+    if (used_static_step) {
+        rook_query_static_step_tile_fwd(world, ox, oy, nx, ny, z, &static_xflags, &cached_ground_speed, &static_step_meta);
+        dest_walkable = (static_xflags & 0x04u) != 0u;
+    } else if (get_tile(world, nx, ny, z, &dest_tile)) {
+        int before_count = 0;
+        int blocked = 0;
+        if (dest_tile.count == 1) {
+            blocked = (dest_tile.items[0].flags & WORLD_MAP_ITEM_BLOCKS) != 0;
+        } else {
+            for (int i = 0; i < dest_tile.count; ++i) {
+                uint8_t flags = dest_tile.items[i].flags;
+                if (flags & WORLD_MAP_ITEM_BLOCKS) {
+                    blocked = 1;
+                    break;
+                }
+                if (flags & WORLD_MAP_ITEM_BEFORE_CREATURE) {
+                    ++before_count;
+                }
+            }
+        }
+        if (!blocked && before_count < WORLD_MAP_TILE_ITEMS) {
+            dest_walkable = 1;
+        }
+    }
+    if (dest_walkable && world->blocking_floor_count > 0 && z >= 0 && z < 16 &&
+        (world->blocking_floor_z_mask & (1u << z)) &&
+        (world->blocking_floor_hash_mask & spatial_tile_bit(nx, ny))) {
+        if (world->blocking_floor_count <= FLOOR_INDEX_CACHE_CAP) {
+            for (int bi = 0; bi < (int)world->blocking_floor_count; ++bi) {
+                const FloorItem* fi =
+                    &world->floor_items[world->blocking_floor_indices[bi]];
+                if (fi->x == nx && fi->y == ny && fi->z == z &&
+                    is_blocking_floor_item_type(fi->item.type)) {
+                    dest_walkable = 0;
+                    break;
+                }
+            }
+        } else {
+            for (int i = 0; i < world->floor_count; ++i) {
+                const FloorItem* fi = &world->floor_items[i];
+                if (fi->x == nx && fi->y == ny && fi->z == z &&
+                    is_blocking_floor_item_type(fi->item.type)) {
+                    dest_walkable = 0;
+                    break;
+                }
+            }
+        }
+    }
+    if (!dest_walkable || tile_has_creature(world, nx, ny, z)) {
         s->walk_count = 0;
-        trace("[%s] %s cannot walk to %d,%d,%d (blocked)\n",
-               s->peer_ip, s->name, nx, ny, z);
+        /* trace("[%s] %s cannot walk to %d,%d,%d (blocked)\n",
+               s->peer_ip, s->name, nx, ny, z); */
         send_cancel_walk(s);
         return;
     }
-    if (is_player_pz_locked(s, now) && tile_is_protection_zone(s->world, nx, ny, z)) {
+    if ((s->skull != SKULL_NONE || s->pvp_pz_lock_until_ms != 0) &&
+        is_player_pz_locked(s, now) &&
+        ((static_step_meta & 0x02u) ? ((static_step_meta & 0x01u) != 0u)
+                                    : tile_is_protection_zone(world, nx, ny, z))) {
         s->walk_count = 0;
         send_cancel_walk(s);
         send_text(s, MESSAGE_FAILURE, "You cannot enter a protection zone while skulled or in fight.");
         return;
     }
-    int old_stackpos = player_stack_position(s, ox, oy, z);
-    if (old_stackpos < 0) {
-        s->walk_count = 0;
-        send_cancel_walk(s);
-        return;
+    int old_stackpos = 0;
+    int need_old_stackpos = !s->is_bot;
+    if (!need_old_stackpos && g_human_transport_word_mask && (unsigned)z < 16u) {
+        for (int pw = 0; pw < PLAYER_MASK_WORDS; ++pw) {
+            if (world->human_transport_mask.w[pw] & world->player_floor_mask[z].w[pw]) {
+                need_old_stackpos = 1;
+                break;
+            }
+        }
+    }
+    if (need_old_stackpos) {
+        old_stackpos = player_stack_position(s, ox, oy, z);
+        if (old_stackpos < 0) {
+            s->walk_count = 0;
+            send_cancel_walk(s);
+            return;
+        }
     }
 
     s->x = (uint16_t)nx;
     s->y = (uint16_t)ny;
+    if (s->slot < MAX_GAME_SESSIONS) {
+        world->session_x[s->slot] = (uint16_t)nx;
+        world->session_y[s->slot] = (uint16_t)ny;
+        spatial_sync_session(world, s->slot, s->active && s->logged_in,
+                             (uint16_t)nx, (uint16_t)ny, (uint8_t)z);
+    }
     if (dy < 0) {
         s->dir = DIR_NORTH;
     } else if (dy > 0) {
@@ -2418,39 +3662,43 @@ static void do_step(GameSession* s, uint8_t dir, uint32_t now)
         s->dir = DIR_WEST;
     }
 
-    NetMsgWriter w;
-    out_begin(&w);
-    nmw_u8(&w, SERVER_CREATURE_MOVE);
-    add_position(&w, ox, oy, z);
-    nmw_u8(&w, (uint8_t)old_stackpos);
-    add_position(&w, nx, ny, z);
+    if (!s->is_bot) {
+        NetMsgWriter w;
+        out_begin(&w);
+        nmw_u8(&w, SERVER_CREATURE_MOVE);
+        add_position(&w, ox, oy, z);
+        nmw_u8(&w, (uint8_t)old_stackpos);
+        add_position(&w, nx, ny, z);
 
-    if (oy > ny) {                          /* north: new top row */
-        nmw_u8(&w, SERVER_MAP_ROW_NORTH);
-        add_map(&w, s, ox - 8, ny - 6, z, VIEWPORT_WIDTH, 1);
-    } else if (oy < ny) {                   /* south: new bottom row */
-        nmw_u8(&w, SERVER_MAP_ROW_SOUTH);
-        add_map(&w, s, ox - 8, ny + 7, z, VIEWPORT_WIDTH, 1);
-    }
-    if (ox < nx) {                          /* east: new right column */
-        nmw_u8(&w, SERVER_MAP_COL_EAST);
-        add_map(&w, s, nx + 9, ny - 6, z, 1, VIEWPORT_HEIGHT);
-    } else if (ox > nx) {                   /* west: new left column */
-        nmw_u8(&w, SERVER_MAP_COL_WEST);
-        add_map(&w, s, nx - 8, ny - 6, z, 1, VIEWPORT_HEIGHT);
-    }
-    if (!out_send(s, &w)) {
-        /* The close path refreshes the new tile. Observers have not received
-         * the move yet, so also clear the creature from its old tile. */
-        broadcast_tile_refresh(s->world, ox, oy, z, s);
-        return;
+        if (oy > ny) {                      /* north: new top row */
+            nmw_u8(&w, SERVER_MAP_ROW_NORTH);
+            add_map(&w, s, ox - 8, ny - 6, z, VIEWPORT_WIDTH, 1);
+        } else if (oy < ny) {               /* south: new bottom row */
+            nmw_u8(&w, SERVER_MAP_ROW_SOUTH);
+            add_map(&w, s, ox - 8, ny + 7, z, VIEWPORT_WIDTH, 1);
+        }
+        if (ox < nx) {                      /* east: new right column */
+            nmw_u8(&w, SERVER_MAP_COL_EAST);
+            add_map(&w, s, nx + 9, ny - 6, z, 1, VIEWPORT_HEIGHT);
+        } else if (ox > nx) {               /* west: new left column */
+            nmw_u8(&w, SERVER_MAP_COL_WEST);
+            add_map(&w, s, nx - 8, ny - 6, z, 1, VIEWPORT_HEIGHT);
+        }
+        if (!out_send(s, &w)) {
+            /* The close path refreshes the new tile. Observers have not
+             * received the move yet, so also clear the old tile. */
+            broadcast_tile_refresh(world, ox, oy, z, s);
+            return;
+        }
     }
     broadcast_creature_move(s, ox, oy, z, nx, ny, z,
                             (uint8_t)old_stackpos);
 
     /* Step duration the way the client computes it, rounded up to the beat. */
-    uint16_t ground_speed = world_map_enabled()
-        ? world_map_walk_speed(nx, ny, z, GROUND_SPEED) : GROUND_SPEED;
+    uint16_t ground_speed = used_static_step
+        ? cached_ground_speed
+        : ((world_map_enabled() && dest_tile.count > 0)
+               ? world_map_item_walk_speed(dest_tile.items[0].id, GROUND_SPEED) : GROUND_SPEED);
     uint32_t speed = s->speed ? (uint32_t)s->speed : (uint32_t)PLAYER_SPEED;
     uint32_t duration = 1000u * ground_speed / speed;
     if (duration < 10) {
@@ -2463,39 +3711,53 @@ static void do_step(GameSession* s, uint8_t dir, uint32_t now)
         duration = ((duration + SERVER_BEAT_MS - 1) / SERVER_BEAT_MS) * SERVER_BEAT_MS;
     }
     s->next_step_ms = now + duration;
-    trace("[%s] %s walks %d,%d,%d -> %d,%d,%d (stack %u, ground %u)\n",
+    /* trace("[%s] %s walks %d,%d,%d -> %d,%d,%d (stack %u, ground %u)\n",
            s->peer_ip, s->name, ox, oy, z, nx, ny, z,
-           (unsigned)old_stackpos, (unsigned)ground_speed);
-    sync_container_windows(s, 0);
+           (unsigned)old_stackpos, (unsigned)ground_speed); */
+    if (!s->is_bot) sync_container_windows(s, 0);
 
     /* Execute Separation rules on the old tile (ox, oy, z) */
-    execute_moveuse_coord_rules(s, ox, oy, z, 0, MOVEUSE_TRIGGER_SEPARATION, now);
+    if (static_step_meta & 0x04u) {
+        execute_moveuse_coord_rules(s, ox, oy, z, 0, MOVEUSE_TRIGGER_SEPARATION, now);
+        if (!s->active || !s->logged_in) return;
+    }
 
     /* Execute Collision rules on the new tile (nx, ny, z). A matching rule
      * (even a NOP such as the Rookgaard bridge's level check) is the final
      * word; the portal fast path below must not override it. */
-    int collision_rule_matched =
-        execute_moveuse_coord_rules(s, nx, ny, z, 0, MOVEUSE_TRIGGER_COLLISION, now);
+    int collision_rule_matched = (static_step_meta & 0x08u)
+        ? execute_moveuse_coord_rules(s, nx, ny, z, 0, MOVEUSE_TRIGGER_COLLISION, now) : 0;
+    if (!s->active || !s->logged_in) return;
+    int dest_tile_valid = 1;
     if (collision_rule_matched) {
         if (s->x != nx || s->y != ny || s->z != z) {
             return;
         }
+        dest_tile_valid = get_tile(world, nx, ny, z, &dest_tile);
+    } else if (used_static_step) {
+        if (static_xflags & 0x10u) {
+            dest_tile_valid = 0;
+        } else {
+            dest_tile_valid = get_tile(world, nx, ny, z, &dest_tile);
+        }
     }
 
     /* Hazard tiles, bear traps, fields, and bridge barriers */
-    WorldMapTile dest_tile;
-    if (get_tile(s->world, nx, ny, z, &dest_tile)) {
+    if (dest_tile_valid && (dest_tile.count > 1 || (dest_tile.count == 1 && dest_tile.items[0].id <= 500u))) {
         for (int i = 0; i < dest_tile.count; ++i) {
             uint16_t tid = dest_tile.items[i].id;
             if (tid == 3482) {
-                transform_world_item(s->world, nx, ny, z, (uint8_t)i, 3482, 3481, now);
+                transform_world_item(world, nx, ny, z, (uint8_t)i, 3482, 3481, now);
+                dest_tile.items[i].id = 3481;
                 broadcast_magic_effect(s, nx, ny, z, EFFECT_PUFF);
-                broadcast_tile_refresh(s->world, nx, ny, z, 0);
+                broadcast_tile_refresh(world, nx, ny, z, 0);
                 apply_player_damage(s, 30, now);
+                if (!s->active || !s->logged_in) return;
                 send_text(s, MESSAGE_EVENT_DEFAULT, "Ouch! You stepped on a trap.");
                 break;
             }
             if (apply_tile_hazard(s, tid, nx, ny, z, now)) {
+                if (!s->active || !s->logged_in) return;
                 break;
             }
             /* Magic Forcefield / Teleporter (1949, 1387, 452, 430) */
@@ -2531,19 +3793,31 @@ static void do_step(GameSession* s, uint8_t dir, uint32_t now)
         }
     }
 
-    for (int fi = 0; fi < s->world->floor_count; ++fi) {
-        if (floor_item_at(&s->world->floor_items[fi], nx, ny, z)) {
-            uint16_t tid = s->world->floor_items[fi].item.type;
-            if (tid == 3482) {
-                s->world->floor_items[fi].item.type = 3481;
-                broadcast_magic_effect(s, nx, ny, z, EFFECT_PUFF);
-                broadcast_tile_refresh(s->world, nx, ny, z, 0);
-                apply_player_damage(s, 30, now);
-                send_text(s, MESSAGE_EVENT_DEFAULT, "Ouch! You stepped on a trap.");
-                break;
-            }
-            if (apply_tile_hazard(s, tid, nx, ny, z, now)) {
-                break;
+    if (world->hazard_floor_count > 0 && (unsigned)z < 16u &&
+        (world->hazard_floor_z_mask & (1u << z)) &&
+        (world->hazard_floor_hash_mask & spatial_tile_bit(nx, ny))) {
+        int use_hidx = (world->hazard_floor_count <= FLOOR_INDEX_CACHE_CAP);
+        int h_lim = use_hidx ? (int)world->hazard_floor_count : (int)world->floor_count;
+        for (int hi = 0; hi < h_lim; ++hi) {
+            int fi = use_hidx ? (int)world->hazard_floor_indices[hi] : hi;
+            if (fi >= world->floor_count) continue;
+            if (floor_item_at(&world->floor_items[fi], nx, ny, z)) {
+                uint16_t tid = world->floor_items[fi].item.type;
+                if (tid == 3482) {
+                    world->floor_items[fi].item.type = 3481;
+                    g_floor_flags[fi] = 0u;
+                    recalc_floor_masks(world);
+                    broadcast_magic_effect(s, nx, ny, z, EFFECT_PUFF);
+                    broadcast_tile_refresh(world, nx, ny, z, 0);
+                    apply_player_damage(s, 30, now);
+                    if (!s->active || !s->logged_in) return;
+                    send_text(s, MESSAGE_EVENT_DEFAULT, "Ouch! You stepped on a trap.");
+                    break;
+                }
+                if (apply_tile_hazard(s, tid, nx, ny, z, now)) {
+                    if (!s->active || !s->logged_in) return;
+                    break;
+                }
             }
         }
     }
@@ -2559,51 +3833,123 @@ static void do_step(GameSession* s, uint8_t dir, uint32_t now)
         return;
     }
 
-    int8_t collision_dx;
-    int8_t collision_dy;
-    int8_t collision_dz;
-    if (tile_collision_displacement(s->world, nx, ny, z,
-                                    &collision_dx, &collision_dy,
-                                    &collision_dz)) {
-        teleport_player(s, nx + collision_dx, ny + collision_dy,
-                        z + collision_dz);
+    if (dest_tile_valid) {
+        int8_t collision_dx;
+        int8_t collision_dy;
+        int8_t collision_dz;
+        if (tile_collision_displacement_tile(&dest_tile,
+                                             &collision_dx, &collision_dy,
+                                             &collision_dz)) {
+            teleport_player(s, nx + collision_dx, ny + collision_dy,
+                            z + collision_dz);
+        }
     }
+}
+
+static int player_bot_cached_path_is_current(GameSession* bot)
+{
+    if (!bot || !bot->is_bot || bot->bot_cached_path_target_id == 0) {
+        return 1;
+    }
+    uint32_t current_target = bot->follow_target_id
+        ? bot->follow_target_id : bot->attack_target_id;
+    if (current_target != bot->bot_cached_path_target_id) return 0;
+
+    int target_x = 0;
+    int target_y = 0;
+    int target_z = -1;
+    GameSession* player = player_by_creature_id(bot->world, current_target);
+    if (player) {
+        if (player->dead || player->health == 0) return 0;
+        target_x = player->x;
+        target_y = player->y;
+        target_z = player->z;
+    } else {
+        Monster* monster = monster_by_id(bot->world, current_target, 0);
+        if (!monster || monster->health == 0) return 0;
+        target_x = monster->x;
+        target_y = monster->y;
+        target_z = monster->z;
+    }
+    /* Moving targets invalidate the remainder.  Static paths still amortize
+     * up to four steps, while followers and kiting bots never chase a stale
+     * position or walk past a target that approached them. */
+    return target_z == bot->bot_path_target_z &&
+           target_x == bot->bot_path_target_x &&
+           target_y == bot->bot_path_target_y;
 }
 
 static void process_walk_queue(GameSession* s, uint32_t now)
 {
     if (s->walk_count > 0 && (int32_t)(now - s->next_step_ms) >= 0) {
+        PERF_SCOPE(PERF_WALK_QUEUE);
+        if (s->is_bot && s->player_index >= ACCOUNT_COUNT &&
+            !player_bot_cached_path_is_current(s)) {
+            s->walk_count = 0;
+            s->bot_cached_path_target_id = 0;
+            return;
+        }
         uint8_t dir = s->walk_queue[0];
         --s->walk_count;
-        memmove(s->walk_queue, s->walk_queue + 1, (size_t)s->walk_count);
+        if (s->walk_count > 0) {
+            memmove(s->walk_queue, s->walk_queue + 1, (size_t)s->walk_count);
+        }
         do_step(s, dir, now);
+        if (s->walk_count == 0 && s->is_bot && s->player_index >= ACCOUNT_COUNT) {
+            s->bot_cached_path_target_id = 0;
+        }
+        if (s->is_bot && !g_virtual_tiny_world_active && s->level >= 8u &&
+            s->attack_target_id == 0u && s->health * 2u >= s->max_health) {
+            int32_t step_rem = (int32_t)(s->next_step_ms - now);
+            if (step_rem > 0 && step_rem <= 900 &&
+                (int32_t)(s->next_step_ms - s->bot_next_think_ms) > 0) {
+                s->bot_next_think_ms = s->next_step_ms + ((uint32_t)s->slot & 7u) * 4u;
+            }
+        }
     }
 }
 
 static void do_turn(GameSession* s, uint8_t dir)
 {
     s->dir = dir;
+    if (!g_human_transport_word_mask) return;
+    GameWorld* world = s->world;
+    if (!world || s->z >= 16u) return;
+    PlayerMask hmask = world->human_transport_mask & world->player_floor_mask[s->z];
+    if (!hmask) return;
     int stackpos = player_stack_position(s, s->x, s->y, s->z);
     if (stackpos < 0) {
         return;
     }
-    for (int pass = 0; pass < 2; ++pass) {
-        for (int i = 0; i < s->world->session_count; ++i) {
-            GameSession* viewer = &s->world->sessions[i];
-            if ((viewer == s) != (pass == 1) || !viewer->active ||
-                !position_visible(viewer, s->x, s->y, s->z)) {
-                continue;
-            }
-            NetMsgWriter w;
-            out_begin(&w);
-            nmw_u8(&w, SERVER_CREATURE_TURN);
-            add_position(&w, s->x, s->y, s->z);
-            nmw_u8(&w, (uint8_t)stackpos);
-            nmw_u16(&w, CREATURE_TURN_MARKER);
-            nmw_u32(&w, s->creature_id);
-            nmw_u8(&w, dir);
-            out_send(viewer, &w);
+    PlayerMask others = hmask & ~session_slot_bit(s->slot);
+    while (others) {
+        int i = ctz64(others);
+        others &= others - 1u;
+        GameSession* viewer = &world->sessions[i];
+        if (!has_client_transport(viewer) ||
+            !position_visible(viewer, s->x, s->y, s->z)) {
+            continue;
         }
+        NetMsgWriter w;
+        out_begin(&w);
+        nmw_u8(&w, SERVER_CREATURE_TURN);
+        add_position(&w, s->x, s->y, s->z);
+        nmw_u8(&w, (uint8_t)stackpos);
+        nmw_u16(&w, CREATURE_TURN_MARKER);
+        nmw_u32(&w, s->creature_id);
+        nmw_u8(&w, dir);
+        out_send(viewer, &w);
+    }
+    if (has_client_transport(s) && s->logged_in) {
+        NetMsgWriter w;
+        out_begin(&w);
+        nmw_u8(&w, SERVER_CREATURE_TURN);
+        add_position(&w, s->x, s->y, s->z);
+        nmw_u8(&w, (uint8_t)stackpos);
+        nmw_u16(&w, CREATURE_TURN_MARKER);
+        nmw_u32(&w, s->creature_id);
+        nmw_u8(&w, dir);
+        out_send(s, &w);
     }
 }
 
@@ -2644,38 +3990,55 @@ static void broadcast_spatial_speech(GameSession* s, uint8_t type,
                                      const char* text, uint32_t statement_id,
                                      const GameSession* exclude)
 {
+    if (!g_human_transport_word_mask) return;
+    GameWorld* world = s->world;
+    if (!world || s->z >= 16u) return;
+    PlayerMask hmask = world->human_transport_mask & world->player_floor_mask[s->z];
+    if (!hmask) return;
+
     uint8_t raw_pkt[512];
     NetMsgWriter rw;
     nmw_init(&rw, raw_pkt, sizeof(raw_pkt));
     add_spatial_speech(&rw, s, statement_id, type, text);
 
-    for (int pass = 0; pass < 2; ++pass) {
-        for (int i = 0; i < s->world->session_count; ++i) {
-            GameSession* viewer = &s->world->sessions[i];
-            if (viewer == exclude || (viewer == s) != (pass == 1) ||
-                !viewer->active ||
-                !viewer->logged_in || viewer->z != s->z) {
-                continue;
-            }
-            int dx = viewer->x > s->x ? viewer->x - s->x : s->x - viewer->x;
-            int dy = viewer->y > s->y ? viewer->y - s->y : s->y - viewer->y;
-            int in_range = type == TALKTYPE_YELL
-                ? dx <= 30 && dy <= 30 : dx <= 8 && dy <= 6;
-            if (!in_range) {
-                continue;
-            }
-            NetMsgWriter w;
-            out_begin(&w);
-            if (type == TALKTYPE_WHISPER && (dx > 1 || dy > 1)) {
-                add_spatial_speech(&w, s, statement_id, type, "pspsps");
-            } else if (!rw.error) {
-                memcpy(w.buf, raw_pkt, (size_t)rw.len);
-                w.len = rw.len;
-            } else {
-                add_spatial_speech(&w, s, statement_id, type, text);
-            }
-            out_send(viewer, &w);
+    PlayerMask others = hmask & ~session_slot_bit(s->slot);
+    while (others) {
+        int i = ctz64(others);
+        others &= others - 1u;
+        GameSession* viewer = &world->sessions[i];
+        if (viewer == exclude || !has_client_transport(viewer) ||
+            !viewer->logged_in || viewer->z != s->z) {
+            continue;
         }
+        int dx = viewer->x > s->x ? viewer->x - s->x : s->x - viewer->x;
+        int dy = viewer->y > s->y ? viewer->y - s->y : s->y - viewer->y;
+        int in_range = type == TALKTYPE_YELL
+            ? dx <= 30 && dy <= 30 : dx <= 8 && dy <= 6;
+        if (!in_range) {
+            continue;
+        }
+        NetMsgWriter w;
+        out_begin(&w);
+        if (type == TALKTYPE_WHISPER && (dx > 1 || dy > 1)) {
+            add_spatial_speech(&w, s, statement_id, type, "pspsps");
+        } else if (!rw.error) {
+            memcpy(w.buf, raw_pkt, (size_t)rw.len);
+            w.len = rw.len;
+        } else {
+            add_spatial_speech(&w, s, statement_id, type, text);
+        }
+        out_send(viewer, &w);
+    }
+    if (s != exclude && has_client_transport(s) && s->logged_in) {
+        NetMsgWriter w;
+        out_begin(&w);
+        if (!rw.error) {
+            memcpy(w.buf, raw_pkt, (size_t)rw.len);
+            w.len = rw.len;
+        } else {
+            add_spatial_speech(&w, s, statement_id, type, text);
+        }
+        out_send(s, &w);
     }
 }
 
@@ -2727,9 +4090,46 @@ static int npc_interlocutor_valid(const GameWorld* world, const Npc* npc,
     return dx <= 8 && dy <= 6;
 }
 
-static void npc_release_focus(Npc* npc)
+#define NPC_MASK_WORDS ((MAX_NPCS + 63) / 64)
+static const GameWorld* g_npc_focus_world = 0;
+static uint64_t g_npc_focused_mask[NPC_MASK_WORDS];
+
+static void npc_set_focus(GameWorld* world, Npc* npc, uint16_t slot,
+                          uint16_t generation, uint32_t now)
 {
-    npc->interlocutor_slot = 0xFF;
+    if (world) {
+        if (g_npc_focus_world != world) {
+            memset(g_npc_focused_mask, 0, sizeof(g_npc_focused_mask));
+            g_npc_focus_world = world;
+        }
+        unsigned idx = (unsigned)(npc - world->npcs);
+        if (idx < MAX_NPCS) {
+            g_npc_focused_mask[idx >> 6] |= ((uint64_t)1u) << (idx & 63u);
+        }
+        if (npc->interlocutor_slot == NO_SESSION_SLOT) {
+            ++world->npc_focused_count;
+        }
+    }
+    npc->interlocutor_slot = slot;
+    npc->interlocutor_generation = generation;
+    npc->last_talk_ms = now;
+}
+
+static void npc_release_focus(GameWorld* world, Npc* npc)
+{
+    if (world) {
+        if (g_npc_focus_world == world) {
+            unsigned idx = (unsigned)(npc - world->npcs);
+            if (idx < MAX_NPCS) {
+                g_npc_focused_mask[idx >> 6] &= ~(((uint64_t)1u) << (idx & 63u));
+            }
+        }
+        if (npc->interlocutor_slot != NO_SESSION_SLOT &&
+            world->npc_focused_count > 0) {
+            --world->npc_focused_count;
+        }
+    }
+    npc->interlocutor_slot = NO_SESSION_SLOT;
     npc->interlocutor_generation = 0;
     npc->last_talk_ms = 0;
     npc->topic = 0;
@@ -2740,11 +4140,39 @@ static void npc_release_focus(Npc* npc)
 
 static void release_stale_npc_focus(GameWorld* world, uint32_t now)
 {
+    if (!world || world->npc_focused_count == 0) {
+        return;
+    }
+    if (g_npc_focus_world == world) {
+        for (int nw = 0; nw < NPC_MASK_WORDS; ++nw) {
+            uint64_t nmask = g_npc_focused_mask[nw];
+            while (nmask) {
+                int i = (nw << 6) + ctz64(nmask);
+                nmask &= nmask - 1u;
+                if (i >= (int)world->npc_count) continue;
+                Npc* npc = &world->npcs[i];
+                if (!npc->active || npc->interlocutor_slot == NO_SESSION_SLOT) {
+                    g_npc_focused_mask[nw] &= ~(((uint64_t)1u) << (i & 63));
+                    continue;
+                }
+                if (!npc_interlocutor_valid(world, npc, now)) {
+                    npc_release_focus(world, npc);
+                    if (world->npc_focused_count == 0) {
+                        return;
+                    }
+                }
+            }
+        }
+        return;
+    }
     for (int i = 0; i < world->npc_count; ++i) {
         Npc* npc = &world->npcs[i];
-        if (npc->active && npc->interlocutor_slot != 0xFF &&
+        if (npc->active && npc->interlocutor_slot != NO_SESSION_SLOT &&
             !npc_interlocutor_valid(world, npc, now)) {
-            npc_release_focus(npc);
+            npc_release_focus(world, npc);
+            if (world->npc_focused_count == 0) {
+                break;
+            }
         }
     }
 }
@@ -2764,9 +4192,14 @@ static void broadcast_npc_speech(GameWorld* world, const Npc* npc,
                                  const char* text)
 {
     uint32_t statement_id = ++g_statement_id;
-    for (int i = 0; i < world->session_count; ++i) {
+    if (!g_human_transport_word_mask || !world || npc->z >= 16u) return;
+    PlayerMask hmask = world->human_transport_mask & world->player_floor_mask[npc->z];
+    while (hmask) {
+        int i = ctz64(hmask);
+        hmask &= hmask - 1u;
         GameSession* viewer = &world->sessions[i];
-        if (!viewer->active || !position_visible(viewer, npc->x, npc->y, npc->z)) {
+        if (!has_client_transport(viewer) ||
+            !position_visible(viewer, npc->x, npc->y, npc->z)) {
             continue;
         }
         NetMsgWriter w;
@@ -2778,15 +4211,21 @@ static void broadcast_npc_speech(GameWorld* world, const Npc* npc,
 
 static void broadcast_npc_turn(GameWorld* world, int slot, uint8_t dir)
 {
+    if (!g_human_transport_word_mask) return;
     Npc* npc = &world->npcs[slot];
+    if (!world || npc->z >= 16u) return;
+    PlayerMask hmask = world->human_transport_mask & world->player_floor_mask[npc->z];
+    if (!hmask) return;
     int stack = tile_stack_position(world, npc->x, npc->y, npc->z,
                                     TILE_THING_NPC, (uint16_t)slot);
     if (stack < 0) {
         return;
     }
-    for (int i = 0; i < world->session_count; ++i) {
+    while (hmask) {
+        int i = ctz64(hmask);
+        hmask &= hmask - 1u;
         GameSession* viewer = &world->sessions[i];
-        if (!viewer->active || !viewer->logged_in ||
+        if (!has_client_transport(viewer) || !viewer->logged_in ||
             !position_visible(viewer, npc->x, npc->y, npc->z)) {
             continue;
         }
@@ -3019,7 +4458,7 @@ static void sync_player_bank_to_character(GameSession* s)
 
 static void send_inventory_and_stats(GameSession* s, int refresh_windows)
 {
-    if (!s || !s->active || !s->logged_in) return;
+    if (!has_client_transport(s) || !s->logged_in) return;
     NetMsgWriter inv_w;
     out_begin(&inv_w);
     append_container_window_sync(s, &inv_w, refresh_windows);
@@ -3050,7 +4489,7 @@ static void handle_npc_speech(GameSession* speaker, const char* text,
         }
 
         uint8_t situation;
-        if (npc->interlocutor_slot == 0xFF) {
+        if (npc->interlocutor_slot == NO_SESSION_SLOT) {
             situation = NPC_SITUATION_ADDRESS;
         } else if (npc->interlocutor_slot == speaker->slot &&
                    npc->interlocutor_generation == speaker->generation) {
@@ -3123,9 +4562,8 @@ static void handle_npc_speech(GameSession* speaker, const char* text,
                 }
             }
             if (handled_bank) {
-                npc->interlocutor_slot = speaker->slot;
-                npc->interlocutor_generation = speaker->generation;
-                npc->last_talk_ms = now;
+                npc_set_focus(world, npc, speaker->slot,
+                              speaker->generation, now);
                 turn_npc_toward(world, i, speaker->x, speaker->y);
                 broadcast_npc_speech(world, npc, bank_reply);
                 continue;
@@ -3152,7 +4590,9 @@ static void handle_npc_speech(GameSession* speaker, const char* text,
         context.trade_type = npc->trade_type;
         context.trade_amount = npc->trade_amount;
         context.trade_price = npc->trade_price;
-        context.player_money = inventory_count_money(&speaker->inventory);
+        uint32_t cached_money = 0u;
+        context.player_money = (speaker->is_bot && rook_try_get_cached_money_fwd(speaker, &cached_money))
+            ? cached_money : inventory_count_money(&speaker->inventory);
         context.item_count = npc->trade_type ? inventory_count_item(&speaker->inventory, npc->trade_type) : 0;
         context.count_item_callback = npc_count_item_cb;
         context.get_quest_callback = npc_get_quest_cb;
@@ -3179,13 +4619,12 @@ static void handle_npc_speech(GameSession* speaker, const char* text,
         }
 
         if (situation == NPC_SITUATION_ADDRESS && !idle) {
-            npc->interlocutor_slot = speaker->slot;
-            npc->interlocutor_generation = speaker->generation;
-            npc->last_talk_ms = now;
+            npc_set_focus(world, npc, speaker->slot,
+                          speaker->generation, now);
         } else if (situation == NPC_SITUATION_DEFAULT) {
             npc->last_talk_ms = now;
             if (idle) {
-                npc_release_focus(npc);
+                npc_release_focus(world, npc);
             }
         }
 
@@ -3291,7 +4730,7 @@ static void handle_npc_speech(GameSession* speaker, const char* text,
             }
 
             if (idle) {
-                npc_release_focus(npc);
+                npc_release_focus(world, npc);
                 npc->topic = 0;
                 npc->data = 0;
                 npc->trade_type = 0;
@@ -3341,29 +4780,44 @@ static void add_magic_effect(NetMsgWriter* w, int x, int y, int z, uint8_t effec
 static void broadcast_magic_effect(GameSession* source, int x, int y, int z,
                                    uint8_t effect)
 {
-    if (!source || !source->world) return;
-    for (int pass = 0; pass < 2; ++pass) {
-        for (int i = 0; i < source->world->session_count; ++i) {
-            GameSession* viewer = &source->world->sessions[i];
-            if ((viewer == source) != (pass == 1) || !viewer->active ||
-                !position_visible(viewer, x, y, z)) {
-                continue;
-            }
-            NetMsgWriter w;
-            out_begin(&w);
-            add_magic_effect(&w, x, y, z, effect);
-            out_send(viewer, &w);
+    if (!g_human_transport_word_mask || !source || !source->world || (unsigned)z >= 16u) return;
+    GameWorld* world = source->world;
+    PlayerMask hmask = world->human_transport_mask & world->player_floor_mask[z];
+    if (!hmask) return;
+    PlayerMask others = hmask & ~session_slot_bit(source->slot);
+    while (others) {
+        int i = ctz64(others);
+        others &= others - 1u;
+        GameSession* viewer = &world->sessions[i];
+        if (!has_client_transport(viewer) ||
+            !position_visible(viewer, x, y, z)) {
+            continue;
         }
+        NetMsgWriter w;
+        out_begin(&w);
+        add_magic_effect(&w, x, y, z, effect);
+        out_send(viewer, &w);
+    }
+    if ((hmask & session_slot_bit(source->slot)) &&
+        has_client_transport(source) &&
+        position_visible(source, x, y, z)) {
+        NetMsgWriter w;
+        out_begin(&w);
+        add_magic_effect(&w, x, y, z, effect);
+        out_send(source, &w);
     }
 }
 
 static void broadcast_magic_effect_world(GameWorld* world, int x, int y, int z,
                                          uint8_t effect)
 {
-    if (!world) return;
-    for (int i = 0; i < world->session_count; ++i) {
+    if (!g_human_transport_word_mask || !world || (unsigned)z >= 16u) return;
+    PlayerMask hmask = world->human_transport_mask & world->player_floor_mask[z];
+    while (hmask) {
+        int i = ctz64(hmask);
+        hmask &= hmask - 1u;
         GameSession* viewer = &world->sessions[i];
-        if (!viewer->active || !viewer->logged_in) continue;
+        if (!has_client_transport(viewer) || !viewer->logged_in) continue;
         if (position_visible(viewer, x, y, z)) {
             NetMsgWriter w;
             out_begin(&w);
@@ -3378,10 +4832,17 @@ static void broadcast_distance_shoot(GameSession* source,
                                      uint16_t tx, uint16_t ty, uint8_t tz,
                                      uint8_t missile_type)
 {
-    if (!source || !source->world) return;
-    for (int i = 0; i < source->world->session_count; ++i) {
-        GameSession* viewer = &source->world->sessions[i];
-        if (!viewer->active || !viewer->logged_in) continue;
+    if (!g_human_transport_word_mask || !source || !source->world) return;
+    GameWorld* world = source->world;
+    PlayerMask fmask = pmask_zero();
+    if (fz < 16u) fmask |= world->player_floor_mask[fz];
+    if (tz < 16u) fmask |= world->player_floor_mask[tz];
+    PlayerMask hmask = world->human_transport_mask & fmask;
+    while (hmask) {
+        int i = ctz64(hmask);
+        hmask &= hmask - 1u;
+        GameSession* viewer = &world->sessions[i];
+        if (!has_client_transport(viewer) || !viewer->logged_in) continue;
         if (position_visible(viewer, fx, fy, fz) || position_visible(viewer, tx, ty, tz)) {
             NetMsgWriter w;
             out_begin(&w);
@@ -3399,10 +4860,16 @@ static void broadcast_distance_shoot_world(GameWorld* world,
                                            uint16_t tx, uint16_t ty, uint8_t tz,
                                            uint8_t missile_type)
 {
-    if (!world) return;
-    for (int i = 0; i < world->session_count; ++i) {
+    if (!g_human_transport_word_mask || !world) return;
+    PlayerMask fmask = pmask_zero();
+    if (fz < 16u) fmask |= world->player_floor_mask[fz];
+    if (tz < 16u) fmask |= world->player_floor_mask[tz];
+    PlayerMask hmask = world->human_transport_mask & fmask;
+    while (hmask) {
+        int i = ctz64(hmask);
+        hmask &= hmask - 1u;
         GameSession* viewer = &world->sessions[i];
-        if (!viewer->active || !viewer->logged_in) continue;
+        if (!has_client_transport(viewer) || !viewer->logged_in) continue;
         if (position_visible(viewer, fx, fy, fz) || position_visible(viewer, tx, ty, tz)) {
             NetMsgWriter w;
             out_begin(&w);
@@ -3418,13 +4885,18 @@ static void broadcast_distance_shoot_world(GameWorld* world,
 static void broadcast_monster_speech(GameWorld* world, const Monster* monster,
                                      const char* text, int is_yell)
 {
-    if (!world || !monster || !text || !text[0]) return;
+    if (!g_human_transport_word_mask || !world || !monster || !text || !text[0] || monster->z >= 16u) return;
+    uint32_t statement_id = ++g_statement_id;
+    PlayerMask hmask = world->human_transport_mask & world->player_floor_mask[monster->z];
+    if (!hmask) return;
     const MonsterDefinition* type = monster->definition ? monster->definition : monster_catalog_fallback();
     uint8_t talk_type = is_yell ? TALKTYPE_MONSTER_YELL : TALKTYPE_MONSTER_SAY;
-    uint32_t statement_id = ++g_statement_id;
-    for (int i = 0; i < world->session_count; ++i) {
+    while (hmask) {
+        int i = ctz64(hmask);
+        hmask &= hmask - 1u;
         GameSession* viewer = &world->sessions[i];
-        if (!viewer->active || !viewer->logged_in || viewer->z != monster->z) {
+        if (!has_client_transport(viewer) || !viewer->logged_in ||
+            viewer->z != monster->z) {
             continue;
         }
         int dx = viewer->x > monster->x ? viewer->x - monster->x : monster->x - viewer->x;
@@ -3625,11 +5097,20 @@ struct MonsterSpawnPoint {
 };
 
 #define MONSTER_SPAWN_RADIUS 5
+/* One /spawn creates at most this many monsters. */
 #define MAX_COMMAND_MONSTERS 16
+/* World-wide limit on /spawn monsters, shared by every player. The ESP32
+ * gives them all records the natural spawns do not use; the PC keeps the 16
+ * its tests expect. */
+#if defined(ESP_PLATFORM) || defined(ARDUINO) || defined(ESP32)
+#define MAX_COMMAND_MONSTERS_WORLD (MAX_MONSTERS - MAX_NATURAL_MONSTERS)
+#else
+#define MAX_COMMAND_MONSTERS_WORLD MAX_COMMAND_MONSTERS
+#endif
 
 static int append_monster_spawn_point(
     const GameSession* s, int x, int y,
-    MonsterSpawnPoint points[MAX_MONSTERS], uint8_t* count)
+    MonsterSpawnPoint points[MAX_MONSTERS], uint16_t* count)
 {
     if (x < 0 || x > 65535 || y < 0 || y > 65535 ||
         *count >= MAX_MONSTERS ||
@@ -3637,7 +5118,7 @@ static int append_monster_spawn_point(
         tile_has_creature(s->world, x, y, s->z)) {
         return 0;
     }
-    for (uint8_t i = 0; i < *count; ++i) {
+    for (uint16_t i = 0; i < *count; ++i) {
         if (points[i].x == x && points[i].y == y) {
             return 0;
         }
@@ -3652,7 +5133,7 @@ static uint8_t find_monster_spawn_points(
     const GameSession* s, uint8_t requested,
     MonsterSpawnPoint points[MAX_MONSTERS])
 {
-    uint8_t count = 0;
+    uint16_t count = 0;
     static const int8_t turn_offsets[4] = {
         0, 1, 3, 2                         /* front, right, left, back */
     };
@@ -3683,10 +5164,104 @@ static uint8_t find_monster_spawn_points(
             }
         }
     }
-    return count;
+    return (uint8_t)count;
 }
 
-static void initialize_monster_at(GameWorld* world, uint8_t slot,
+static uint32_t allocate_monster_id(GameWorld* world)
+{
+    for (unsigned attempt = 0; attempt < 0x10000u; ++attempt) {
+        if (world->next_monster_id < 0x40000001u ||
+            world->next_monster_id >= 0x7FFFFFFFu) {
+            world->next_monster_id = 0x40000001u;
+        }
+        if (world->next_monster_id >= 0x40010000u &&
+            world->next_monster_id < 0x40020000u) {
+            world->next_monster_id = 0x40020000u;
+        }
+        uint32_t candidate = world->next_monster_id++;
+        int in_use = 0;
+        for (int mw = 0; mw < MONSTER_MASK_WORDS && !in_use; ++mw) {
+            uint64_t mmask = world->monster_active_mask[mw];
+            while (mmask) {
+                int i = (mw << 6) + ctz64(mmask);
+                mmask &= mmask - 1u;
+                if (world->monsters[i].active &&
+                    world->monsters[i].id == candidate) {
+                    in_use = 1;
+                    break;
+                }
+            }
+        }
+        if (!in_use) {
+            return candidate;
+        }
+    }
+    return 0x40020000u;
+}
+
+static const GameWorld* s_mon_due_world = 0;
+static uint32_t s_mon_due_ms[MAX_MONSTERS];
+static uint32_t s_mon_word_due_ms[MONSTER_MASK_WORDS];
+static uint8_t  s_mon_word_dirty[MONSTER_MASK_WORDS];
+static uint32_t s_mon_global_due_ms = 0u;
+static uint8_t  s_mon_global_dirty = 1u;
+
+static inline void monster_invalidate_due(const GameWorld* world, int slot)
+{
+    if (s_mon_due_world == world && (unsigned)slot < (unsigned)MAX_MONSTERS) {
+        s_mon_due_ms[slot] = 0u;
+        s_mon_word_dirty[(unsigned)slot >> 6] = 1u;
+        s_mon_global_dirty = 1u;
+    }
+}
+
+static inline uint32_t monster_compute_next_due_ms(const GameWorld* world,
+                                                   const Monster* monster,
+                                                   uint32_t now)
+{
+    uint32_t due;
+    if (monster->master_slot != NO_SESSION_SLOT ||
+        monster->master_monster_slot != NO_MONSTER_SLOT) {
+        due = now + 100u;
+        if ((int32_t)(monster->next_step_ms - due) < 0) due = monster->next_step_ms;
+        if ((int32_t)(monster->next_attack_ms - due) < 0) due = monster->next_attack_ms;
+    } else {
+        due = monster->next_ai_ms;
+        if (monster->target_slot < world->session_count) {
+            if ((int32_t)(monster->next_step_ms - due) < 0) due = monster->next_step_ms;
+            if ((int32_t)(monster->next_attack_ms - due) < 0) due = monster->next_attack_ms;
+        }
+        if (g_human_transport_word_mask && (int32_t)(monster->next_yell_ms - due) < 0) {
+            due = monster->next_yell_ms;
+        }
+        if ((monster->burn_ticks | monster->poison_ticks | monster->energy_ticks) != 0 ||
+            monster->paralyze_until_ms != 0) {
+            if (monster->burn_ticks > 0 && (int32_t)(monster->next_burn_ms - due) < 0) {
+                due = monster->next_burn_ms;
+            }
+            if (monster->poison_ticks > 0 && (int32_t)(monster->next_poison_ms - due) < 0) {
+                due = monster->next_poison_ms;
+            }
+            if (monster->energy_ticks > 0 && (int32_t)(monster->next_energy_ms - due) < 0) {
+                due = monster->next_energy_ms;
+            }
+            if (monster->paralyze_until_ms != 0 && (int32_t)(monster->paralyze_until_ms - due) < 0) {
+                due = monster->paralyze_until_ms;
+            }
+        }
+    }
+    if ((int32_t)(due - now) <= 0) {
+        due = now + 50u;
+    }
+    /* Coalesce monster wakeups onto a 16ms (~62.5Hz) tick grid on live worlds so
+     * 1,600+ monsters wake in L1-warm batches instead of sub-ms 1-monster sweeps. */
+    if (!g_virtual_tiny_world_active) {
+        due = (due + 15u) & ~15u;
+    }
+    return due ? due : 1u;
+}
+
+static void initialize_monster_at(GameWorld* world, uint16_t slot,
                                   const MonsterDefinition* type,
                                   uint16_t x, uint16_t y, uint8_t z,
                                   uint16_t home_index, uint32_t now)
@@ -3696,19 +5271,16 @@ static void initialize_monster_at(GameWorld* world, uint8_t slot,
     monster->active = 1;
     monster->definition = type;
     monster->dir = DIR_SOUTH;
-    monster->target_slot = 0xFF;
-    monster->master_slot = 0xFF;
-    monster->master_monster_slot = 0xFF;
+    monster->target_slot = NO_SESSION_SLOT;
+    monster->master_slot = NO_SESSION_SLOT;
+    monster->master_monster_slot = NO_MONSTER_SLOT;
     monster->summon_target_id = 0;
     monster->home_index = home_index;
-    monster->id = world->next_monster_id++;
-    if (monster->id < 0x40000001u) {
-        monster->id = 0x40000001u;
-        world->next_monster_id = 0x40000002u;
-    }
+    monster->id = allocate_monster_id(world);
     monster->x = x;
     monster->y = y;
     monster->z = z;
+    world_sync_monster_index(world, slot);
     monster->health = type->hit_points > 0
         ? (uint32_t)type->hit_points
         : (type->max_hit_points > 0 ? (uint32_t)type->max_hit_points : 1u);
@@ -3717,10 +5289,11 @@ static void initialize_monster_at(GameWorld* world, uint8_t slot,
     monster->next_attack_ms = now + COMBAT_INTERVAL_MS;
     monster->next_step_ms = now + MONSTER_STEP_MS;
     monster->next_yell_ms = now + 1000u + (world_random(world) % 1500u);
+    monster_invalidate_due(world, slot);
     broadcast_tile_refresh(world, x, y, z, 0);
 }
 
-static void initialize_monster(GameSession* s, uint8_t slot,
+static void initialize_monster(GameSession* s, uint16_t slot,
                                const MonsterDefinition* type,
                                const MonsterSpawnPoint* point, uint32_t now)
 {
@@ -3734,11 +5307,11 @@ static void initialize_monster(GameSession* s, uint8_t slot,
 
 static int spawn_monsters_ext(GameSession* s, const MonsterDefinition* type,
                               uint8_t requested, uint8_t* spawned_count, uint32_t now,
-                              uint8_t master_slot)
+                              uint16_t master_slot)
 {
-    uint8_t free_slots[MAX_MONSTERS];
-    uint8_t free_count = 0;
-    uint8_t command_count = 0;
+    uint16_t free_slots[MAX_MONSTERS];
+    uint16_t free_count = 0;
+    uint16_t command_count = 0;
     MonsterSpawnPoint points[MAX_MONSTERS];
     if (spawned_count) {
         *spawned_count = 0;
@@ -3746,24 +5319,24 @@ static int spawn_monsters_ext(GameSession* s, const MonsterDefinition* type,
     if (!type || requested == 0 || requested > MAX_COMMAND_MONSTERS) {
         return 0;
     }
-    for (uint8_t i = 0; i < MAX_MONSTERS; ++i) {
+    for (uint16_t i = 0; i < MAX_MONSTERS; ++i) {
         if (!s->world->monsters[i].active) {
             free_slots[free_count++] = i;
         } else if (s->world->monsters[i].home_index == MONSTER_HOME_NONE &&
-                   s->world->monsters[i].master_slot == 0xFF) {
+                   s->world->monsters[i].master_slot == NO_SESSION_SLOT) {
             ++command_count;
         }
     }
     uint8_t available = requested;
-    if (master_slot == 0xFF) {
-        uint8_t max_command = command_count < MAX_COMMAND_MONSTERS
-            ? (uint8_t)(MAX_COMMAND_MONSTERS - command_count) : 0;
+    if (master_slot == NO_SESSION_SLOT) {
+        uint16_t max_command = command_count < MAX_COMMAND_MONSTERS_WORLD
+            ? (uint16_t)(MAX_COMMAND_MONSTERS_WORLD - command_count) : 0;
         if (available > max_command) {
-            available = max_command;
+            available = (uint8_t)max_command;
         }
     } else {
         uint8_t master_summons = 0;
-        for (uint8_t i = 0; i < MAX_MONSTERS; ++i) {
+        for (uint16_t i = 0; i < MAX_MONSTERS; ++i) {
             if (s->world->monsters[i].active && s->world->monsters[i].master_slot == master_slot) {
                 ++master_summons;
             }
@@ -3776,7 +5349,7 @@ static int spawn_monsters_ext(GameSession* s, const MonsterDefinition* type,
         }
     }
     if (available > free_count) {
-        available = free_count;
+        available = (uint8_t)free_count;
     }
     if (available == 0) {
         return 0;
@@ -3793,7 +5366,7 @@ static int spawn_monsters_ext(GameSession* s, const MonsterDefinition* type,
     for (uint8_t i = 0; i < available; ++i) {
         initialize_monster(s, free_slots[i], type, &points[i], now);
         s->world->monsters[free_slots[i]].master_slot = master_slot;
-        if (master_slot != 0xFF) {
+        if (master_slot != NO_SESSION_SLOT) {
             broadcast_magic_effect(s, points[i].x, points[i].y, s->z, EFFECT_PUFF);
         }
     }
@@ -3806,7 +5379,7 @@ static int spawn_monsters_ext(GameSession* s, const MonsterDefinition* type,
 static int spawn_monsters(GameSession* s, const MonsterDefinition* type,
                           uint8_t requested, uint8_t* spawned_count, uint32_t now)
 {
-    return spawn_monsters_ext(s, type, requested, spawned_count, now, 0xFF);
+    return spawn_monsters_ext(s, type, requested, spawned_count, now, NO_SESSION_SLOT);
 }
 
 static int summon_monsters(GameSession* s, const MonsterDefinition* type,
@@ -3865,7 +5438,8 @@ static int parse_spawn_arguments(const char* arguments, char* name,
 
 static int teleport_player(GameSession* s, int nx, int ny, int nz)
 {
-    if (nx < 0 || nx > 65535 || ny < 0 || ny > 65535 || nz < 0 || nz > 15 ||
+    if (!s || !s->active || !s->logged_in ||
+        nx < 0 || nx > 65535 || ny < 0 || ny > 65535 || nz < 0 || nz > 15 ||
         !tile_walkable_for_creature(s->world, nx, ny, nz) ||
         tile_has_creature(s->world, nx, ny, nz)) {
         return 0;
@@ -3874,37 +5448,52 @@ static int teleport_player(GameSession* s, int nx, int ny, int nz)
     int ox = s->x;
     int oy = s->y;
     int oz = s->z;
-    int old_stack = player_stack_position(s, ox, oy, oz);
-    if (old_stack < 0) {
-        return 0;
+    PlayerMask fmask = pmask_zero();
+    if ((unsigned)oz < 16u) fmask |= s->world->player_floor_mask[oz];
+    if ((unsigned)nz < 16u) fmask |= s->world->player_floor_mask[nz];
+    PlayerMask others_mask = s->world->human_transport_mask & fmask & ~session_slot_bit(s->slot);
+    int old_stack = 0;
+    if (!s->is_bot || (s->world->human_transport_mask & ((unsigned)oz < 16u ? s->world->player_floor_mask[oz] : pmask_zero()) & ~session_slot_bit(s->slot))) {
+        old_stack = player_stack_position(s, ox, oy, oz);
+        if (old_stack < 0) {
+            return 0;
+        }
     }
 
-    if (s->trade_partner_slot != 0xFF) {
+    if (s->trade_partner_slot != NO_SESSION_SLOT) {
         cancel_trade(s);
     }
     s->x = (uint16_t)nx;
     s->y = (uint16_t)ny;
     s->z = (uint8_t)nz;
+    world_sync_session_index(s);
     s->walk_count = 0;
+    s->bot_cached_path_target_id = 0;
     s->next_step_ms = net_now_ms();
 
-    NetMsgWriter self;
-    out_begin(&self);
-    nmw_u8(&self, SERVER_TILE_THING_REMOVE);
-    add_position(&self, ox, oy, oz);
-    nmw_u8(&self, (uint8_t)old_stack);
-    nmw_u8(&self, SERVER_MAP);
-    add_position(&self, nx, ny, nz);
-    add_map(&self, s, nx - 8, ny - 6, nz, VIEWPORT_WIDTH, VIEWPORT_HEIGHT);
-    if (!out_send(s, &self)) {
-        broadcast_tile_refresh(s->world, ox, oy, oz, s);
-        broadcast_tile_refresh(s->world, nx, ny, nz, s);
-        return 1;
+    if (!s->is_bot) {
+        NetMsgWriter self;
+        out_begin(&self);
+        nmw_u8(&self, SERVER_TILE_THING_REMOVE);
+        add_position(&self, ox, oy, oz);
+        nmw_u8(&self, (uint8_t)old_stack);
+        nmw_u8(&self, SERVER_MAP);
+        add_position(&self, nx, ny, nz);
+        add_map(&self, s, nx - 8, ny - 6, nz,
+                VIEWPORT_WIDTH, VIEWPORT_HEIGHT);
+        if (!out_send(s, &self)) {
+            broadcast_tile_refresh(s->world, ox, oy, oz, s);
+            broadcast_tile_refresh(s->world, nx, ny, nz, s);
+            return 1;
+        }
     }
 
-    for (int i = 0; i < s->world->session_count; ++i) {
+    while (others_mask) {
+        int i = ctz64(others_mask);
+        others_mask &= others_mask - 1u;
         GameSession* viewer = &s->world->sessions[i];
-        if (viewer == s || !viewer->active || !viewer->logged_in) {
+        if (viewer == s || !has_client_transport(viewer) ||
+            !viewer->logged_in) {
             continue;
         }
         int saw_old = position_visible(viewer, ox, oy, oz);
@@ -3926,7 +5515,7 @@ static int teleport_player(GameSession* s, int nx, int ny, int nz)
         }
         out_send(viewer, &w);
     }
-    sync_container_windows(s, 0);
+    if (!s->is_bot) sync_container_windows(s, 0);
     return 1;
 }
 
@@ -3979,19 +5568,25 @@ static int teleport_monster(GameWorld* world, int slot, int nx, int ny, int nz)
         tile_has_creature(world, nx, ny, nz)) {
         return 0;
     }
-    int old_stack = tile_stack_position(world, monster->x, monster->y, monster->z,
-                                        TILE_THING_MONSTER, (uint8_t)slot);
     uint16_t ox = monster->x, oy = monster->y, oz = monster->z;
-    if (old_stack >= 0) {
-        for (int i = 0; i < world->session_count; ++i) {
-            GameSession* viewer = &world->sessions[i];
-            if (viewer->active && position_visible(viewer, ox, oy, oz)) {
-                NetMsgWriter w;
-                out_begin(&w);
-                nmw_u8(&w, SERVER_TILE_THING_REMOVE);
-                add_position(&w, ox, oy, oz);
-                nmw_u8(&w, (uint8_t)old_stack);
-                out_send(viewer, &w);
+    PlayerMask hmask = (oz < 16u) ? (world->human_transport_mask & world->player_floor_mask[oz]) : pmask_zero();
+    if (hmask) {
+        int old_stack = tile_stack_position(world, ox, oy, oz,
+                                            TILE_THING_MONSTER, (uint16_t)slot);
+        if (old_stack >= 0) {
+            while (hmask) {
+                int i = ctz64(hmask);
+                hmask &= hmask - 1u;
+                GameSession* viewer = &world->sessions[i];
+                if (has_client_transport(viewer) &&
+                    position_visible(viewer, ox, oy, oz)) {
+                    NetMsgWriter w;
+                    out_begin(&w);
+                    nmw_u8(&w, SERVER_TILE_THING_REMOVE);
+                    add_position(&w, ox, oy, oz);
+                    nmw_u8(&w, (uint8_t)old_stack);
+                    out_send(viewer, &w);
+                }
             }
         }
     }
@@ -4001,6 +5596,7 @@ static int teleport_monster(GameWorld* world, int slot, int nx, int ny, int nz)
     monster->x = (uint16_t)nx;
     monster->y = (uint16_t)ny;
     monster->z = (uint8_t)nz;
+    world_sync_monster_index(world, slot);
 
     broadcast_magic_effect_world(world, nx, ny, nz, EFFECT_PUFF);
     broadcast_tile_refresh(world, nx, ny, nz, 0);
@@ -4018,19 +5614,25 @@ static int teleport_npc(GameWorld* world, int slot, int nx, int ny, int nz)
         tile_has_creature(world, nx, ny, nz)) {
         return 0;
     }
-    int old_stack = tile_stack_position(world, npc->x, npc->y, npc->z,
-                                        TILE_THING_NPC, (uint16_t)slot);
     uint16_t ox = npc->x, oy = npc->y, oz = npc->z;
-    if (old_stack >= 0) {
-        for (int i = 0; i < world->session_count; ++i) {
-            GameSession* viewer = &world->sessions[i];
-            if (viewer->active && position_visible(viewer, ox, oy, oz)) {
-                NetMsgWriter w;
-                out_begin(&w);
-                nmw_u8(&w, SERVER_TILE_THING_REMOVE);
-                add_position(&w, ox, oy, oz);
-                nmw_u8(&w, (uint8_t)old_stack);
-                out_send(viewer, &w);
+    PlayerMask hmask = (oz < 16u) ? (world->human_transport_mask & world->player_floor_mask[oz]) : pmask_zero();
+    if (hmask) {
+        int old_stack = tile_stack_position(world, ox, oy, oz,
+                                            TILE_THING_NPC, (uint16_t)slot);
+        if (old_stack >= 0) {
+            while (hmask) {
+                int i = ctz64(hmask);
+                hmask &= hmask - 1u;
+                GameSession* viewer = &world->sessions[i];
+                if (has_client_transport(viewer) &&
+                    position_visible(viewer, ox, oy, oz)) {
+                    NetMsgWriter w;
+                    out_begin(&w);
+                    nmw_u8(&w, SERVER_TILE_THING_REMOVE);
+                    add_position(&w, ox, oy, oz);
+                    nmw_u8(&w, (uint8_t)old_stack);
+                    out_send(viewer, &w);
+                }
             }
         }
     }
@@ -4642,9 +6244,800 @@ static void clear_negative_conditions(GameSession* s)
     broadcast_speed(s);
 }
 
+static int parse_play_arguments(const char* args, uint16_t* level, uint8_t* vocation)
+{
+    while (*args == ' ' || *args == '\t') ++args;
+    unsigned value = 0;
+    if (*args < '0' || *args > '9') return 0;
+    do {
+        value = value * 10u + (unsigned)(*args++ - '0');
+        if (value > 500u) return 0;
+    } while (*args >= '0' && *args <= '9');
+    if (value < 8u || (*args != ' ' && *args != '\t')) return 0;
+
+    /* Normalize full names as well as abbreviations, without accepting a
+     * valid prefix followed by garbage or overflowing a numeric conversion. */
+    char name[32];
+    unsigned length = 0;
+    while (*args) {
+        if (*args == ' ' || *args == '\t') {
+            do { ++args; } while (*args == ' ' || *args == '\t');
+            if (*args && length) {
+                if (length + 1 >= sizeof(name)) return 0;
+                name[length++] = ' ';
+            }
+        } else {
+            if (length + 1 >= sizeof(name)) return 0;
+            name[length++] = *args++;
+        }
+    }
+    name[length] = 0;
+    static const char* const aliases[8] = {"k", "p", "s", "d", "ek", "rp", "ms", "ed"};
+    for (uint8_t voc = 1; voc <= 8; ++voc) {
+        if (strcasecmp(name, aliases[voc - 1]) == 0 ||
+            strcasecmp(name, vocation_name(voc)) == 0 ||
+            (length == 1 && name[0] == '0' + voc)) {
+            *level = (uint16_t)value;
+            *vocation = voc;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int play_hunt_tile_safe(GameWorld* world, int x, int y, int z)
+{
+    if (x < 0 || y < 0 || x > 65535 || y > 65535 ||
+        !tile_walkable_for_creature(world, x, y, z) ||
+        tile_is_protection_zone(world, x, y, z) || house_find_by_tile(x, y, z)) return 0;
+    uint16_t tx, ty;
+    uint8_t tz, set_start;
+    if (world_map_find_portal(x, y, z, &tx, &ty, &tz, &set_start)) return 0;
+    WorldMapTile tile;
+    if (!get_tile(world, x, y, z, &tile)) return 0;
+    for (unsigned i = 0; i < tile.count; ++i) {
+        uint16_t id = tile.items[i].id;
+        int8_t dx, dy, dz;
+        if ((id >= 2118 && id <= 2135) ||
+            world_map_collision_displacement(id, &dx, &dy, &dz)) return 0;
+    }
+    for (int i = 0; i < world->floor_count; ++i) {
+        const FloorItem* item = &world->floor_items[i];
+        uint16_t id = item->item.type;
+        if (item->x == x && item->y == y && item->z == z &&
+            (id >= 2118 && id <= 2135)) return 0;
+    }
+    return 1;
+}
+
+static int find_play_hunt_arrival(const MonsterHomeDefinition* home, void* context,
+                                   uint16_t* out_x, uint16_t* out_y)
+{
+    GameWorld* world = (GameWorld*)context;
+    /* A small flood fill ensures the hunt is reachable on the arrival floor.
+     * Prefer four tiles of breathing room, with two for cramped caves. */
+    enum { RADIUS = 6, SIDE = 13, COUNT = SIDE * SIDE };
+    uint16_t queue[COUNT];
+    uint8_t visited[COUNT];
+    memset(visited, 0, sizeof(visited));
+    if (!play_hunt_tile_safe(world, home->x, home->y, home->z)) return 0;
+    unsigned head = 0, tail = 0;
+    queue[tail++] = RADIUS * SIDE + RADIUS;
+    visited[RADIUS * SIDE + RADIUS] = 1;
+    int best = -1, best_distance = 1;
+    static const int dx[4] = {0, 1, 0, -1};
+    static const int dy[4] = {-1, 0, 1, 0};
+    while (head < tail) {
+        int node = queue[head++];
+        int gx = node % SIDE, gy = node / SIDE;
+        int x = (int)home->x + gx - RADIUS;
+        int y = (int)home->y + gy - RADIUS;
+        int distance = abs(gx - RADIUS);
+        if (abs(gy - RADIUS) > distance) distance = abs(gy - RADIUS);
+        if (distance > best_distance && !tile_has_creature(world, x, y, home->z)) {
+            best = node;
+            best_distance = distance;
+            if (distance >= 4) break;
+        }
+        for (unsigned direction = 0; direction < 4; ++direction) {
+            int nx = gx + dx[direction], ny = gy + dy[direction];
+            if (nx < 0 || ny < 0 || nx >= SIDE || ny >= SIDE) continue;
+            unsigned next = (unsigned)(ny * SIDE + nx);
+            if (visited[next]) continue;
+            visited[next] = 1;
+            if (play_hunt_tile_safe(world, x + dx[direction], y + dy[direction], home->z)) {
+                queue[tail++] = (uint16_t)next;
+            }
+        }
+    }
+    if (best < 0) return 0;
+    *out_x = (uint16_t)((int)home->x + best % SIDE - RADIUS);
+    *out_y = (uint16_t)((int)home->y + best / SIDE - RADIUS);
+    return 1;
+}
+
+static void prepare_play_character(GameSession* s, uint16_t level,
+                                   uint8_t vocation, int notify)
+{
+    uint8_t base_voc = (uint8_t)((vocation - 1) % 4 + 1);
+    s->vocation = vocation;
+    s->level = level;
+    s->experience = (uint32_t)combat_experience_for_level(level);
+    s->level_percent = 0;
+    unsigned hp_gain = base_voc == 1 ? 15u : (base_voc == 2 ? 10u : 5u);
+    unsigned mana_gain = base_voc == 1 ? 5u : (base_voc == 2 ? 15u : 30u);
+    s->max_health = (uint16_t)(185u + (level - 8u) * hp_gain);
+    s->max_mana = (uint16_t)(35u + (level - 8u) * mana_gain);
+    s->health = s->max_health;
+    s->mana = s->max_mana;
+    memset(s->skills, 10, sizeof(s->skills));
+    memset(s->skill_tries, 0, sizeof(s->skill_tries));
+    memset(s->skill_percents, 0, sizeof(s->skill_percents));
+    unsigned trained = 35u + level * 3u / 5u;
+    if (trained > 105u) trained = 105u;
+    trained += world_random(s->world) % 6u;
+    if (base_voc == 1) {
+        s->skills[COMBAT_SKILL_CLUB] = (uint8_t)trained;
+        s->skills[COMBAT_SKILL_SWORD] = (uint8_t)trained;
+        s->skills[COMBAT_SKILL_AXE] = (uint8_t)trained;
+        s->skills[COMBAT_SKILL_SHIELDING] = (uint8_t)trained;
+    } else if (base_voc == 2) {
+        s->skills[COMBAT_SKILL_DISTANCE] = (uint8_t)(trained + 5u);
+        s->skills[COMBAT_SKILL_SHIELDING] = (uint8_t)(trained * 3u / 4u);
+    } else {
+        s->skills[COMBAT_SKILL_SHIELDING] = (uint8_t)(trained / 2u);
+    }
+    uint32_t now = net_now_ms();
+    s->food_seconds = FOOD_MAX_SECONDS;
+    s->food_regen_progress = 0;
+    s->next_food_tick_ms = now + 1000u;
+    s->next_spell_ms = 0;
+    s->next_attack_ms = 0;
+    s->next_defense_ms = 0;
+    s->attack_target_id = 0;
+    s->follow_target_id = 0;
+    s->haste_until_ms = 0;
+    s->haste_speed_bonus = 0;
+    s->magic_shield_until_ms = 0;
+    s->invisible_until_ms = 0;
+    s->illusion_until_ms = 0;
+    s->paralyze_until_ms = 0;
+    s->drunk_until_ms = 0;
+    s->poison_ticks = 0;
+    s->poison_damage = 0;
+    s->burn_ticks = 0;
+    s->energy_ticks = 0;
+    s->next_ring_hp_tick_ms = 0;
+    s->next_ring_mana_tick_ms = 0;
+    if (s->player_index < ACCOUNT_COUNT) {
+        s->world->characters[s->player_index].vocation = vocation;
+    }
+    /* Finish state changes before sending anything: a failed write can
+     * synchronously close the session and persist its inventory. */
+    refresh_player_equipment_modifiers(s);
+    refresh_player_light(s);
+    if (!notify) return;
+    if (!s->active || !s->logged_in) return;
+    broadcast_outfit(s);
+    if (!s->active || !s->logged_in) return;
+    broadcast_health(s);
+    if (!s->active || !s->logged_in) return;
+    send_inventory_and_stats(s, 0);
+    if (!s->active || !s->logged_in) return;
+    send_skills(s);
+    if (!s->active || !s->logged_in) return;
+    send_icons(s);
+}
+
+#define MAX_OWNED_PLAYER_BOTS 8
+#define MAX_WORLD_PLAYER_BOTS 16
+#define PLAYER_BOT_RESERVED_HUMAN_SLOTS 2
+#define PLAYER_BOT_THINK_MS 250u
+#define PLAYER_BOT_PERCEPTION_MIN_MS 750u
+#define PLAYER_BOT_PERCEPTION_SPREAD_MS 251u
+#define PLAYER_BOT_PATH_CACHE_STEPS 4u
+#define PLAYER_BOT_DIALOGUE_MS 30000u
+#define PLAYER_BOT_SPAWN_COOLDOWN_MS 3000u
+#define PLAYER_BOT_KIT_CAPACITY_HUNDREDTHS 65000u
+#define PLAYER_BOT_PATH_FAILURE_LIMIT 4u
+#define PLAYER_BOT_TARGET_RETRY_MS 5000u
+
+static int parse_bot_vocation(const char* token, uint8_t* vocation)
+{
+    static const char* const aliases[8][4] = {
+        {"k", "knight", "1", 0},
+        {"p", "paladin", "2", 0},
+        {"s", "sorcerer", "3", 0},
+        {"d", "druid", "4", 0},
+        {"ek", "eliteknight", "5", "elite-knight"},
+        {"rp", "royalpaladin", "6", "royal-paladin"},
+        {"ms", "mastersorcerer", "7", "master-sorcerer"},
+        {"ed", "elderdruid", "8", "elder-druid"}
+    };
+    if (!token || !vocation) return 0;
+    for (uint8_t i = 0; i < 8; ++i) {
+        for (uint8_t j = 0; j < 4 && aliases[i][j]; ++j) {
+            if (strcasecmp(token, aliases[i][j]) == 0) {
+                *vocation = (uint8_t)(i + 1);
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static int valid_bot_name(const char* name)
+{
+    if (!name) return 0;
+    size_t length = strlen(name);
+    if (length < 2 || length >= sizeof(((GameSession*)0)->name) ||
+        !isalpha((unsigned char)name[0]) || name[length - 1] == ' ') {
+        return 0;
+    }
+    int previous_space = 0;
+    for (size_t i = 0; i < length; ++i) {
+        unsigned char ch = (unsigned char)name[i];
+        if (ch == ' ') {
+            if (previous_space) return 0;
+            previous_space = 1;
+        } else {
+            previous_space = 0;
+            if (!isalnum(ch) && ch != '-' && ch != '\'') return 0;
+        }
+    }
+    return 1;
+}
+
+static int parse_spawnbot_arguments(const char* args, uint8_t* vocation,
+                                    uint16_t* level, char* name,
+                                    size_t name_capacity)
+{
+    if (!args || !vocation || !level || !name || name_capacity < 2) return 0;
+    while (*args == ' ' || *args == '\t') ++args;
+    char vocation_token[32];
+    size_t vlen = 0;
+    while (*args && *args != ' ' && *args != '\t') {
+        if (vlen + 1 >= sizeof(vocation_token)) return 0;
+        vocation_token[vlen++] = *args++;
+    }
+    vocation_token[vlen] = 0;
+    if (!parse_bot_vocation(vocation_token, vocation)) return 0;
+    while (*args == ' ' || *args == '\t') ++args;
+    if (!isdigit((unsigned char)*args)) return 0;
+    unsigned parsed_level = 0;
+    do {
+        parsed_level = parsed_level * 10u + (unsigned)(*args++ - '0');
+        if (parsed_level > 500u) return 0;
+    } while (isdigit((unsigned char)*args));
+    if (parsed_level < 8u || (*args && *args != ' ' && *args != '\t')) return 0;
+    while (*args == ' ' || *args == '\t') ++args;
+    size_t length = strlen(args);
+    while (length && (args[length - 1] == ' ' || args[length - 1] == '\t')) --length;
+    if (length >= name_capacity) return 0;
+    memcpy(name, args, length);
+    name[length] = 0;
+    if (length && !valid_bot_name(name)) return 0;
+    *level = (uint16_t)parsed_level;
+    return 1;
+}
+
+static int player_bot_name_in_use(const GameWorld* world, const char* name)
+{
+    if (!world || !name || !name[0] || account_by_name(name)) return 1;
+    for (int i = 0; i < world->session_count; ++i) {
+        const GameSession* player = &world->sessions[i];
+        if (player->active && player->logged_in &&
+            strcasecmp(player->name, name) == 0) return 1;
+    }
+    return 0;
+}
+
+static int player_bot_count(const GameWorld* world, uint32_t owner_id)
+{
+    int count = 0;
+    if (!world) return 0;
+    for (int i = 0; i < world->session_count; ++i) {
+        const GameSession* bot = &world->sessions[i];
+        if (bot->active && bot->logged_in && is_ephemeral_bot(bot) &&
+            (owner_id == 0 || bot->bot_owner_id == owner_id)) ++count;
+    }
+    return count;
+}
+
+static int autonomous_player_bot_count(const GameWorld* world)
+{
+    int count = 0;
+    if (!world) return 0;
+    for (int i = 0; i < world->session_count; ++i) {
+        const GameSession* bot = &world->sessions[i];
+        if (bot->active && bot->logged_in && is_ephemeral_bot(bot) &&
+            bot->bot_owner_id == 0) ++count;
+    }
+    return count;
+}
+
+static unsigned player_bot_max_autonomous_target(const GameWorld* world)
+{
+    if (!world) return 0;
+    int autonomous = autonomous_player_bot_count(world);
+    int total_bots = player_bot_count(world, 0);
+    int owned = total_bots - autonomous;
+    int free_count = 0;
+    for (int i = 0; i < world->session_count; ++i) {
+        if (!world->sessions[i].active) ++free_count;
+    }
+
+    int by_world_cap = MAX_WORLD_PLAYER_BOTS - owned;
+    int additional_slots = free_count - PLAYER_BOT_RESERVED_HUMAN_SLOTS;
+    if (additional_slots < 0) additional_slots = 0;
+    int by_session_cap = autonomous + additional_slots;
+    int maximum = by_world_cap < by_session_cap
+        ? by_world_cap : by_session_cap;
+    if (maximum < autonomous) maximum = autonomous;
+    if (maximum < 0) maximum = 0;
+    return (unsigned)maximum;
+}
+
+static uint32_t allocate_player_bot_id(GameWorld* world)
+{
+    if (!world) return 0;
+    for (unsigned attempt = 0; attempt < 0x10000u; ++attempt) {
+        uint32_t candidate = world->next_bot_id++;
+        if (world->next_bot_id < 0x10010000u ||
+            world->next_bot_id >= 0x3FFFFFFFu) {
+            world->next_bot_id = 0x10010000u;
+        }
+        int in_use = 0;
+        PlayerMask pmask = world->logged_in_mask;
+        while (pmask) {
+            int i = ctz64(pmask);
+            pmask &= pmask - 1u;
+            const GameSession* player = &world->sessions[i];
+            if (player->active && player->logged_in &&
+                player->creature_id == candidate) {
+                in_use = 1;
+                break;
+            }
+        }
+        if (!in_use) return candidate;
+    }
+    return 0;
+}
+
+static void player_bot_default_name(GameWorld* world, uint8_t vocation,
+                                    char* name, size_t capacity)
+{
+    do {
+        unsigned serial = world->next_bot_serial++;
+        if (world->next_bot_serial == 0) world->next_bot_serial = 1;
+        snprintf(name, capacity, "%s Bot %u", vocation_name(vocation), serial);
+        name[capacity - 1] = 0;
+    } while (player_bot_name_in_use(world, name));
+}
+
+static GameSession* spawn_player_bot(GameSession* anchor, uint8_t vocation,
+                                     uint16_t level, const char* requested_name,
+                                     uint32_t owner_id, uint32_t now)
+{
+    if (!anchor || !anchor->world || vocation < 1 || vocation > 8 ||
+        level < 8 || level > 500) return 0;
+    GameWorld* world = anchor->world;
+    int free_slot = -1;
+    int free_count = 0;
+    for (int i = 0; i < world->session_count; ++i) {
+        if (!world->sessions[i].active) {
+            if (free_slot < 0) free_slot = i;
+            ++free_count;
+        }
+    }
+    /* Preserve capacity for real logins even under a large bot population. */
+    if (free_slot < 0 || free_count <= PLAYER_BOT_RESERVED_HUMAN_SLOTS ||
+        player_bot_count(world, 0) >= MAX_WORLD_PLAYER_BOTS ||
+        (owner_id && player_bot_count(world, owner_id) >= MAX_OWNED_PLAYER_BOTS)) {
+        return 0;
+    }
+
+    char name[32];
+    if (requested_name && requested_name[0]) {
+        strncpy(name, requested_name, sizeof(name) - 1);
+        name[sizeof(name) - 1] = 0;
+    } else {
+        player_bot_default_name(world, vocation, name, sizeof(name));
+    }
+    if (!valid_bot_name(name) || player_bot_name_in_use(world, name)) return 0;
+
+    MonsterSpawnPoint points[MAX_MONSTERS];
+    if (find_monster_spawn_points(anchor, 1, points) != 1) return 0;
+    uint32_t capacity = combat_capacity_hundredths(level, vocation,
+        world->player_capacity_base, world->player_capacity_per_level);
+    /* High-level player capacity can exceed twelve thousand ounces. Filling
+     * 95% of that for every simulated actor is unnecessary and can consume
+     * hundreds of shared container records. Keep tier-appropriate equipment
+     * and a useful supply kit, but bound the generated carrying budget. */
+    if (capacity > PLAYER_BOT_KIT_CAPACITY_HUNDREDTHS) {
+        capacity = PLAYER_BOT_KIT_CAPACITY_HUNDREDTHS;
+    }
+    InventoryState loadout;
+    if (!inventory_build_play_loadout(&loadout, &world->inventory_store,
+                                      level, vocation, world_random(world),
+                                      capacity)) return 0;
+
+    GameSession* bot = &world->sessions[free_slot];
+    uint16_t generation = (uint16_t)(bot->generation + 1);
+    game_session_init(bot, world, (uint16_t)free_slot);
+    bot->generation = generation;
+    bot->is_bot = 1;
+    bot->player_index = NO_PLAYER_INDEX;
+    bot->sock = NET_INVALID_SOCK;
+    bot->account_number = 0;
+    bot->creature_id = allocate_player_bot_id(world);
+    if (!bot->creature_id) {
+        inventory_state_clear(&loadout);
+        game_session_init(bot, world, (uint16_t)free_slot);
+        bot->generation = generation;
+        return 0;
+    }
+    snprintf(bot->name, sizeof(bot->name), "%s", name);
+    strncpy(bot->peer_ip, "player-ai", sizeof(bot->peer_ip) - 1);
+    bot->x = points[0].x;
+    bot->y = points[0].y;
+    bot->z = anchor->z;
+    bot->dir = anchor->dir;
+    bot->looktype = PLAYER_LOOKTYPE;
+    bot->look_head = (uint8_t)(20u + world_random(world) % 80u);
+    bot->look_body = (uint8_t)(20u + world_random(world) % 80u);
+    bot->look_legs = (uint8_t)(20u + world_random(world) % 80u);
+    bot->look_feet = (uint8_t)(20u + world_random(world) % 80u);
+    bot->inventory = loadout;
+    bot->inventory_ready = 1;
+    bot->bot_owner_id = owner_id;
+    bot->bot_mode = owner_id ? PLAYER_BOT_FOLLOW : PLAYER_BOT_ROAM;
+    bot->bot_home_x = bot->x;
+    bot->bot_home_y = bot->y;
+    bot->bot_home_z = bot->z;
+    /* Autonomous spawns are exactly 3000 ms apart, a multiple of the think
+     * period.  A per-slot phase prevents their work landing in one loop. */
+    bot->bot_next_think_ms = now +
+        ((uint32_t)free_slot * 37u) % PLAYER_BOT_THINK_MS;
+    bot->bot_next_perception_ms = bot->bot_next_think_ms;
+    bot->bot_next_roam_ms = now + 750u;
+    bot->bot_next_talk_ms = now + 12000u + world_random(world) % 12000u;
+    bot->bot_next_rune_ms = now + 8000u;
+    bot->last_activity_ms = now;
+    bot->next_ping_ms = 0;
+    bot->fight_mode = COMBAT_FIGHT_BALANCED;
+    bot->chase_mode = 1;
+    bot->secure_mode = 0;
+    prepare_play_character(bot, level, vocation, 0);
+
+    /* Caster bots carry real blank runes and use the ordinary spell/inventory
+     * path to transform them while idle. */
+    uint8_t base_vocation = (uint8_t)((vocation - 1u) % 4u + 1u);
+    if (base_vocation >= 3u) {
+        for (int i = 0; i < 12; ++i) {
+            InventoryItem blank;
+            if (!inventory_make_item(3147, 1, &blank) ||
+                !inventory_give_item(&bot->inventory, blank)) break;
+        }
+    }
+
+    /* Publish only fully initialized actors. This keeps every world scan from
+     * observing a half-built inventory, identity, or combat state. */
+    bot->active = 1;
+    bot->logged_in = 1;
+    world_sync_session_index(bot);
+
+    broadcast_tile_refresh(world, bot->x, bot->y, bot->z, bot);
+    broadcast_magic_effect_world(world, bot->x, bot->y, bot->z,
+                                 EFFECT_TELEPORT);
+    trace("[BOT] spawned %s, level %u %s (%u) at %u,%u,%u owner=%u\n",
+          bot->name, (unsigned)bot->level, vocation_name(bot->vocation),
+          (unsigned)bot->creature_id, (unsigned)bot->x, (unsigned)bot->y,
+          (unsigned)bot->z, (unsigned)owner_id);
+    return bot;
+}
+
+static const char* player_bot_mode_name(uint8_t mode)
+{
+    switch (mode) {
+    case PLAYER_BOT_FOLLOW: return "follow/assist";
+    case PLAYER_BOT_ROAM: return "roam";
+    case PLAYER_BOT_STAY: return "stay";
+    case PLAYER_BOT_ATTACK_OWNER: return "attack owner";
+    default: return "unknown";
+    }
+}
+
+static int player_bot_matches(const GameSession* bot,
+                              const GameSession* owner,
+                              const char* selector)
+{
+    return bot && owner && selector && bot->active && bot->logged_in &&
+           bot->is_bot && bot->bot_owner_id == owner->creature_id &&
+           (strcmp(selector, "*") == 0 || strcasecmp(bot->name, selector) == 0);
+}
+
+static int order_player_bots(GameSession* owner, const char* selector,
+                             uint8_t mode, int speak)
+{
+    if (!owner || !selector) return 0;
+    while (*selector == ' ' || *selector == '\t') ++selector;
+    size_t selector_len = strlen(selector);
+    while (selector_len &&
+           (selector[selector_len - 1] == ' ' || selector[selector_len - 1] == '\t')) {
+        --selector_len;
+    }
+    char clean[32];
+    if (selector_len == 0 || selector_len >= sizeof(clean)) return 0;
+    memcpy(clean, selector, selector_len);
+    clean[selector_len] = 0;
+
+    int matched = 0;
+    uint32_t now = net_now_ms();
+    for (int i = 0; i < owner->world->session_count; ++i) {
+        GameSession* bot = &owner->world->sessions[i];
+        if (!player_bot_matches(bot, owner, clean)) continue;
+        int mode_changed = bot->bot_mode != mode;
+        bot->bot_mode = mode;
+        bot->walk_count = 0;
+        bot->bot_cached_path_target_id = 0;
+        if ((int32_t)(now - bot->next_step_ms) >= 0) {
+            bot->next_step_ms = now;
+        }
+        bot->bot_next_think_ms = now;
+        bot->bot_next_perception_ms = now;
+        world_invalidate_session_due(bot->world, bot->slot);
+        if (mode_changed) {
+            /* A failed route belongs to the old behavior.  Do not carry its
+             * retry suppression into a newly requested follow/roam/attack
+             * mode, but preserve it when an identical order is repeated. */
+            bot->bot_path_failures = 0;
+            bot->bot_ignored_target_id = 0;
+            bot->bot_ignore_target_until_ms = 0;
+        }
+        if (mode == PLAYER_BOT_FOLLOW) {
+            bot->attack_target_id = 0;
+            bot->follow_target_id = owner->creature_id;
+        } else if (mode == PLAYER_BOT_ATTACK_OWNER) {
+            bot->follow_target_id = 0;
+            int owner_is_ignored =
+                bot->bot_ignored_target_id == owner->creature_id &&
+                (int32_t)(now - bot->bot_ignore_target_until_ms) < 0;
+            bot->attack_target_id = owner_is_ignored ? 0 : owner->creature_id;
+            /* Match handle_attack(): selecting the same target may make an
+             * expired timer ready, but must never erase a future cooldown. */
+            if ((int32_t)(now - bot->next_attack_ms) >= 0) {
+                bot->next_attack_ms = now;
+            }
+        } else {
+            bot->follow_target_id = 0;
+            bot->attack_target_id = 0;
+        }
+        if (speak) {
+            const char* reply = mode == PLAYER_BOT_FOLLOW ? "Following and assisting you."
+                : mode == PLAYER_BOT_ROAM ? "I will roam and hunt."
+                : mode == PLAYER_BOT_STAY ? "I will hold this position."
+                : "Sparring mode. I am attacking you.";
+            send_spatial_speech(bot, TALKTYPE_SAY, reply);
+        }
+        ++matched;
+    }
+    return matched;
+}
+
+static int dismiss_player_bots(GameSession* owner, const char* selector)
+{
+    if (!owner || !selector) return 0;
+    while (*selector == ' ' || *selector == '\t') ++selector;
+    size_t selector_len = strlen(selector);
+    while (selector_len &&
+           (selector[selector_len - 1] == ' ' || selector[selector_len - 1] == '\t')) {
+        --selector_len;
+    }
+    char clean[32];
+    if (selector_len == 0 || selector_len >= sizeof(clean)) return 0;
+    memcpy(clean, selector, selector_len);
+    clean[selector_len] = 0;
+
+    int matched = 0;
+    for (int i = 0; i < owner->world->session_count; ++i) {
+        GameSession* bot = &owner->world->sessions[i];
+        if (!player_bot_matches(bot, owner, clean)) continue;
+        game_session_close(bot);
+        ++matched;
+    }
+    return matched;
+}
+
+static void send_player_bot_list(GameSession* owner)
+{
+    char message[512];
+    size_t used = (size_t)snprintf(message, sizeof(message), "Your bots:");
+    int count = 0;
+    for (int i = 0; i < owner->world->session_count; ++i) {
+        GameSession* bot = &owner->world->sessions[i];
+        if (!bot->active || !bot->logged_in || !bot->is_bot ||
+            bot->bot_owner_id != owner->creature_id) continue;
+        int wrote = snprintf(message + used, sizeof(message) - used,
+            " %s [%s %u, %s];", bot->name, vocation_name(bot->vocation),
+            (unsigned)bot->level, player_bot_mode_name(bot->bot_mode));
+        if (wrote < 0 || (size_t)wrote >= sizeof(message) - used) break;
+        used += (size_t)wrote;
+        ++count;
+    }
+    if (!count) strcpy(message, "You do not own any active bots.");
+    send_text(owner, MESSAGE_EVENT_DEFAULT, message);
+}
+
+static int handle_player_bot_slash(GameSession* s, const char* text)
+{
+    if (strncmp(text, "/spawnbot", 9) == 0 &&
+        (text[9] == 0 || text[9] == ' ' || text[9] == '\t')) {
+        uint32_t now = net_now_ms();
+        if ((int32_t)(now - s->bot_spawn_ready_ms) < 0) {
+            send_text(s, MESSAGE_FAILURE,
+                      "Please wait before creating another player bot.");
+            return 1;
+        }
+        uint8_t vocation = 0;
+        uint16_t level = 0;
+        char name[32];
+        if (!parse_spawnbot_arguments(text + 9, &vocation, &level,
+                                      name, sizeof(name))) {
+            send_text(s, MESSAGE_EVENT_DEFAULT,
+                "Usage: /spawnbot <k|ek|p|rp|s|ms|d|ed> <8-500> [name]");
+            return 1;
+        }
+        GameSession* bot = spawn_player_bot(s, vocation, level, name,
+                                             s->creature_id, now);
+        if (!bot) {
+            send_text(s, MESSAGE_FAILURE,
+                "Could not spawn bot: name, room, inventory pool, owner limit, or reserved player slot unavailable.");
+        } else {
+            s->bot_spawn_ready_ms = now + PLAYER_BOT_SPAWN_COOLDOWN_MS;
+            char message[160];
+            snprintf(message, sizeof(message),
+                "Spawned %s: level %u %s with vocation equipment. Say 'follow me %s' or use '/roam %s'.",
+                bot->name, (unsigned)bot->level, vocation_name(bot->vocation),
+                bot->name, bot->name);
+            send_text(s, MESSAGE_EVENT_DEFAULT, message);
+        }
+        return 1;
+    }
+    if (strcmp(text, "/bots") == 0 || strcmp(text, "/botlist") == 0) {
+        send_player_bot_list(s);
+        return 1;
+    }
+    if (strncmp(text, "/dismissbot", 11) == 0 &&
+        (text[11] == 0 || text[11] == ' ' || text[11] == '\t')) {
+        const char* selector = text + 11;
+        if (!dismiss_player_bots(s, selector)) {
+            send_text(s, MESSAGE_FAILURE,
+                      "Usage: /dismissbot <owned bot name|*>");
+        } else {
+            send_text(s, MESSAGE_EVENT_DEFAULT, "Selected bot(s) dismissed.");
+        }
+        return 1;
+    }
+    struct BotSlashOrder { const char* command; uint8_t mode; };
+    static const BotSlashOrder orders[] = {
+        {"/roam", PLAYER_BOT_ROAM}, {"/followbot", PLAYER_BOT_FOLLOW},
+        {"/staybot", PLAYER_BOT_STAY}, {"/attackbot", PLAYER_BOT_ATTACK_OWNER}
+    };
+    for (size_t i = 0; i < sizeof(orders) / sizeof(orders[0]); ++i) {
+        size_t length = strlen(orders[i].command);
+        if (strncmp(text, orders[i].command, length) == 0 &&
+            (text[length] == 0 || text[length] == ' ' || text[length] == '\t')) {
+            const char* selector = text + length;
+            while (*selector == ' ' || *selector == '\t') ++selector;
+            if (!*selector || !order_player_bots(s, selector, orders[i].mode, 1)) {
+                char usage[96];
+                snprintf(usage, sizeof(usage), "Usage: %s <owned bot name|*>", orders[i].command);
+                send_text(s, MESSAGE_FAILURE, usage);
+            }
+            return 1;
+        }
+    }
+    if (strncmp(text, "/botauto", 8) == 0 &&
+        (text[8] == 0 || text[8] == ' ' || text[8] == '\t')) {
+        unsigned target = 0;
+        char extra = 0;
+        unsigned maximum = player_bot_max_autonomous_target(s->world);
+        if (sscanf(text + 8, "%u %c", &target, &extra) != 1 || target > maximum) {
+            char usage[80];
+            snprintf(usage, sizeof(usage), "Usage: /botauto <0..%u>", maximum);
+            send_text(s, MESSAGE_FAILURE, usage);
+        } else {
+            s->world->bot_population_target = (uint16_t)target;
+            s->world->next_bot_spawn_ms = net_now_ms();
+            char message[96];
+            snprintf(message, sizeof(message), "Autonomous bot population target: %u.", target);
+            send_text(s, MESSAGE_EVENT_DEFAULT, message);
+        }
+        return 1;
+    }
+    return 0;
+}
+
+static void handle_play_command(GameSession* s, const char* args)
+{
+    uint16_t level;
+    uint8_t vocation;
+    if (!parse_play_arguments(args, &level, &vocation)) {
+        send_text(s, MESSAGE_EVENT_DEFAULT,
+                  "Usage: /play <8-500> <k|ek|p|rp|s|ms|d|ed> (or full vocation name).");
+        return;
+    }
+    MonsterHuntDestination hunt;
+    if (!monster_home_catalog_find_hunt(level, world_random(s->world),
+                                        find_play_hunt_arrival, s->world, &hunt)) {
+        send_text(s, MESSAGE_EVENT_DEFAULT, "No suitable reachable hunt is available on this map.");
+        return;
+    }
+    const MonsterDefinition* monster = monster_catalog_find_race(hunt.race_number);
+    if (!monster) {
+        send_text(s, MESSAGE_EVENT_DEFAULT, "The hunt's monster definition is unavailable.");
+        return;
+    }
+    uint32_t capacity = combat_capacity_hundredths(level, vocation,
+        s->world->player_capacity_base, s->world->player_capacity_per_level);
+    InventoryState loadout;
+    if (!inventory_build_play_loadout(&loadout, &s->world->inventory_store,
+                                      level, vocation, world_random(s->world),
+                                      capacity)) {
+        send_text(s, MESSAGE_EVENT_DEFAULT, "Could not prepare the equipment and supplies. Try again later.");
+        return;
+    }
+    if (inventory_total_weight(&loadout) >= capacity ||
+        !teleport_player(s, hunt.x, hunt.y, hunt.z)) {
+        inventory_state_clear(&loadout);
+        send_text(s, MESSAGE_EVENT_DEFAULT, "Could not prepare a usable loadout or reach the hunt. Try again.");
+        return;
+    }
+    if (!s->active || !s->logged_in) {
+        inventory_state_clear(&loadout);
+        return;
+    }
+    NetMsgWriter close;
+    out_begin(&close);
+    for (unsigned i = 0; i < INVENTORY_WINDOW_COUNT; ++i) {
+        if (s->inventory.open[i] != INVENTORY_NO_CONTAINER) {
+            nmw_u8(&close, 0x6F); /* SERVER_CLOSE_CONTAINER */
+            nmw_u8(&close, (uint8_t)i);
+        }
+    }
+    nmw_u8(&close, SERVER_CANCEL_TARGET);
+    if (!out_send(s, &close)) {
+        inventory_state_clear(&loadout);
+        return;
+    }
+    inventory_state_clear(&s->inventory);
+    s->inventory = loadout;
+    s->inventory_ready = 1;
+    recompute_item_decay_deadline(s->world);
+    prepare_play_character(s, level, vocation, 1);
+    if (!s->active || !s->logged_in) return;
+    char message[180];
+    snprintf(message, sizeof(message), "Ready: level %u %s. Hunting %s at %u, %u, %u. Equipment and supplies replaced.",
+             (unsigned)level, vocation_name(vocation), monster->name,
+             (unsigned)hunt.x, (unsigned)hunt.y, (unsigned)hunt.z);
+    send_text(s, MESSAGE_EVENT_DEFAULT, message);
+}
+
 static int handle_slash_command(GameSession* s, const char* text)
 {
     char extra;
+    if (handle_ai_director_slash(s, text)) {
+        return 1;
+    }
+    if (handle_player_bot_slash(s, text)) {
+        return 1;
+    }
+    if (strncmp(text, "/play", 5) == 0 &&
+        (text[5] == 0 || text[5] == ' ' || text[5] == '\t')) {
+        handle_play_command(s, text + 5);
+        return 1;
+    }
     if (strcmp(text, "/fx") == 0) {
         send_sample_effects(s);
         return 1;
@@ -4682,7 +7075,8 @@ static int handle_slash_command(GameSession* s, const char* text)
     if (strcmp(text, "/clearfight") == 0 || strcmp(text, "/unskull") == 0 || strcmp(text, "/pk clear") == 0) {
         s->skull = SKULL_NONE;
         s->infight_deadline_ms = 0;
-        s->attacked_by_players_mask = 0;
+        s->pvp_pz_lock_until_ms = 0;
+        s->attacked_by_players_mask = pmask_zero();
         send_icons(s);
         broadcast_creature_skull(s);
         send_text(s, MESSAGE_EVENT_DEFAULT, "Combat status and skulls cleared.");
@@ -5227,6 +7621,8 @@ static int handle_slash_command(GameSession* s, const char* text)
 
 static void award_experience(GameSession* player, uint32_t amount);
 static GameSession* find_player_at(GameWorld* world, int x, int y, int z);
+static int find_adjacent_walkable(GameWorld* world, int x, int y, int z, uint16_t* out_x, uint16_t* out_y);
+static void force_move_player_to(GameSession* p, int nx, int ny, int nz);
 static Monster* find_monster_at(GameWorld* world, int x, int y, int z, int* slot_out);
 static void apply_combat_damage_at(GameSession* attacker, int x, int y, int z,
                                    uint32_t damage, uint32_t now);
@@ -5331,7 +7727,7 @@ static int handle_bank_command(GameSession* s, const char* text)
         }
         int found_idx = -1;
         const AccountRecord* recipient_acc = 0;
-        for (uint8_t i = 0; i < ACCOUNT_COUNT; ++i) {
+        for (uint16_t i = 0; i < ACCOUNT_COUNT; ++i) {
             const AccountRecord* acc = account_by_index(i);
             if (acc && strcasecmp(acc->character, target_name) == 0) {
                 found_idx = (int)i;
@@ -5346,12 +7742,12 @@ static int handle_bank_command(GameSession* s, const char* text)
         s->bank_balance -= amount;
         sync_player_bank_to_character(s);
         if (!s->world->characters[found_idx].initialized) {
-            initialize_character(s->world, (uint8_t)found_idx);
+            initialize_character(s->world, (uint16_t)found_idx);
         }
         s->world->characters[found_idx].bank_balance += amount;
         for (int i = 0; i < s->world->session_count; ++i) {
             GameSession* other = &s->world->sessions[i];
-            if (other->active && other->logged_in && other->player_index == (uint8_t)found_idx) {
+            if (other->active && other->logged_in && other->player_index == (uint16_t)found_idx) {
                 other->bank_balance += amount;
                 char nmsg[128];
                 snprintf(nmsg, sizeof(nmsg), "%s has transferred %u gold to your bank account.",
@@ -5360,7 +7756,7 @@ static int handle_bank_command(GameSession* s, const char* text)
                 break;
             }
         }
-        player_store_save(s->world, (uint8_t)found_idx);
+        player_store_save(s->world, (uint16_t)found_idx);
         char msg[128];
         snprintf(msg, sizeof(msg),
                  "You have transferred %u gold to %s. Your bank balance is now %u gold.",
@@ -5606,20 +8002,41 @@ static int handle_debug_command(GameSession* s, const char* text)
         /* 1. !online / /online / !who / /who */
         if (strcasecmp(cmd, "online") == 0 || strcasecmp(cmd, "who") == 0) {
             char msg[240];
-            int count = 0;
-            size_t pos = 0;
+            int humans = 0;
+            int bots = 0;
             for (int i = 0; i < s->world->session_count; ++i) {
                 const GameSession* p = &s->world->sessions[i];
-                if (p->active && p->logged_in) ++count;
+                if (!p->active || !p->logged_in) continue;
+                if (p->is_bot) ++bots;
+                else ++humans;
             }
-            pos = (size_t)snprintf(msg, sizeof(msg), "Players online (%d): ", count);
+            size_t pos = (size_t)snprintf(msg, sizeof(msg),
+                "Players online (%d, %d player bot%s): ",
+                humans, bots, bots == 1 ? "" : "s");
             int first = 1;
-            for (int i = 0; i < s->world->session_count && pos + 32 < sizeof(msg); ++i) {
+            for (int i = 0; i < s->world->session_count &&
+                            pos + 36 < sizeof(msg); ++i) {
                 const GameSession* p = &s->world->sessions[i];
-                if (p->active && p->logged_in) {
-                    int n = snprintf(msg + pos, sizeof(msg) - pos, "%s%s [%u]",
-                                     first ? "" : ", ", p->name, (unsigned)p->level);
-                    if (n > 0) pos += (size_t)n;
+                if (!p->active || !p->logged_in || p->is_bot) continue;
+                int n = snprintf(msg + pos, sizeof(msg) - pos, "%s%s [%u]",
+                                 first ? "" : ", ", p->name,
+                                 (unsigned)p->level);
+                if (n < 0 || (size_t)n >= sizeof(msg) - pos) break;
+                pos += (size_t)n;
+                first = 0;
+            }
+            if (bots && pos + 9 < sizeof(msg)) {
+                int n = snprintf(msg + pos, sizeof(msg) - pos, ". Bots: ");
+                if (n > 0 && (size_t)n < sizeof(msg) - pos) pos += (size_t)n;
+                first = 1;
+                for (int i = 0; i < s->world->session_count &&
+                                pos + 34 < sizeof(msg); ++i) {
+                    const GameSession* p = &s->world->sessions[i];
+                    if (!p->active || !p->logged_in || !p->is_bot) continue;
+                    n = snprintf(msg + pos, sizeof(msg) - pos, "%s%s",
+                                 first ? "" : ", ", p->name);
+                    if (n < 0 || (size_t)n >= sizeof(msg) - pos) break;
+                    pos += (size_t)n;
                     first = 0;
                 }
             }
@@ -5811,15 +8228,67 @@ static int handle_debug_command(GameSession* s, const char* text)
             send_text(s, MESSAGE_EVENT_DEFAULT, msg);
             return 1;
         }
-        /* 10. !save / /save */
-        if (strcasecmp(cmd, "save") == 0) {
-            save_character_state(s);
-            int psaved = player_store_save_all(s->world);
-            houses_save();
-            int dsaved = world_map_save_all_dirty();
-            char msg[128];
-            snprintf(msg, sizeof(msg), "World state saved (%d characters, %d dirty sectors).", psaved, dsaved);
+        /* 10. !save / /save [snapshot_name], !snapshots, !load, !restore */
+        if (strncasecmp(cmd, "save", 4) == 0 &&
+            (cmd[4] == '\0' || cmd[4] == ' ' || cmd[4] == '\t')) {
+            char snap[48];
+            if (extract_spell_or_cmd_arg(cmd, 4, snap, sizeof(snap))) {
+                int copied = game_world_snapshot_save(s->world, snap);
+                char msg[128];
+                if (copied > 0) {
+                    snprintf(msg, sizeof(msg), "Saved world snapshot '%s' (%d character files).", snap, copied);
+                } else {
+                    snprintf(msg, sizeof(msg), "Invalid snapshot name '%s' (use letters, digits, _ or -).", snap);
+                }
+                send_text(s, MESSAGE_EVENT_DEFAULT, msg);
+            } else {
+                int psaved = game_world_server_save(s->world);
+                char msg[128];
+                snprintf(msg, sizeof(msg), "World state saved (%d characters, houses, floor & AI state).", psaved);
+                send_text(s, MESSAGE_EVENT_DEFAULT, msg);
+            }
+            return 1;
+        }
+        if (strcasecmp(cmd, "snapshots") == 0) {
+            char names[16][48];
+            int n = game_world_snapshot_list(names, 16);
+            char msg[240];
+            if (n <= 0) {
+                snprintf(msg, sizeof(msg), "No saved world snapshots found.");
+            } else {
+                size_t pos = (size_t)snprintf(msg, sizeof(msg), "World snapshots (%d): ", n);
+                for (int i = 0; i < n && pos + 50 < sizeof(msg); ++i) {
+                    int w = snprintf(msg + pos, sizeof(msg) - pos, "%s%s", i > 0 ? ", " : "", names[i]);
+                    if (w > 0) pos += (size_t)w;
+                }
+            }
             send_text(s, MESSAGE_EVENT_DEFAULT, msg);
+            return 1;
+        }
+        if (strncasecmp(cmd, "restore", 7) == 0 &&
+            (cmd[7] == ' ' || cmd[7] == '\t')) {
+            char snap[48];
+            if (extract_spell_or_cmd_arg(cmd, 7, snap, sizeof(snap))) {
+                if (!game_world_snapshot_restore(s->world, snap)) {
+                    char msg[128];
+                    snprintf(msg, sizeof(msg), "Snapshot '%s' not found.", snap);
+                    send_text(s, MESSAGE_FAILURE, msg);
+                }
+                return 1;
+            }
+        }
+        if (strncasecmp(cmd, "load", 4) == 0 &&
+            (cmd[4] == '\0' || cmd[4] == ' ' || cmd[4] == '\t')) {
+            char snap[48];
+            if (extract_spell_or_cmd_arg(cmd, 4, snap, sizeof(snap))) {
+                if (!game_world_snapshot_restore(s->world, snap)) {
+                    char msg[128];
+                    snprintf(msg, sizeof(msg), "Snapshot '%s' not found.", snap);
+                    send_text(s, MESSAGE_FAILURE, msg);
+                }
+            } else {
+                game_world_live_reload(s->world);
+            }
             return 1;
         }
         /* 11. !inspect / /inspect [target] */
@@ -5943,7 +8412,7 @@ static int handle_debug_command(GameSession* s, const char* text)
                 if (col > 255) col = 255;
                 for (int i = 0; i < s->world->session_count; ++i) {
                     GameSession* viewer = &s->world->sessions[i];
-                    if (viewer->active && viewer->logged_in) {
+                    if (has_client_transport(viewer) && viewer->logged_in) {
                         NetMsgWriter w;
                         out_begin(&w);
                         nmw_u8(&w, SERVER_WORLD_LIGHT);
@@ -6297,7 +8766,9 @@ static int handle_spell(GameSession* s, const char* text, uint32_t now)
             return spell_fail_puff(s, "You do not have enough mana.");
         }
         uint8_t master_summons = 0;
-        for (int i = 0; i < MAX_MONSTERS; ++i) {
+        int mlim = (int)s->world->monster_limit;
+        if (mlim > MAX_MONSTERS) mlim = MAX_MONSTERS;
+        for (int i = 0; i < mlim; ++i) {
             if (s->world->monsters[i].active && s->world->monsters[i].master_slot == s->slot) {
                 master_summons++;
             }
@@ -6315,8 +8786,10 @@ static int handle_spell(GameSession* s, const char* text, uint32_t now)
         broadcast_magic_effect(s, s->x, s->y, s->z, EFFECT_MAGIC_ENERGY);
         send_stats(s);
         send_icons(s);
-        trace("[%s] %s casts %s (%u mana)\n", s->peer_ip, s->name,
-               text, (unsigned)mdef->summon_cost);
+        if (!s->is_bot) {
+            trace("[%s] %s casts %s (%u mana)\n", s->peer_ip, s->name,
+                   text, (unsigned)mdef->summon_cost);
+        }
         return 1;
     }
 
@@ -6522,9 +8995,230 @@ static int handle_spell(GameSession* s, const char* text, uint32_t now)
     }
     send_stats(s);
     send_icons(s);
-    trace("[%s] %s casts %s (%u mana)\n", s->peer_ip, s->name,
-           spell->words, (unsigned)spell->mana_cost);
+    if (!s->is_bot) {
+        trace("[%s] %s casts %s (%u mana)\n", s->peer_ip, s->name,
+               spell->words, (unsigned)spell->mana_cost);
+    }
     return 1;
+}
+
+static uint16_t player_bot_preferred_rune(const GameSession* bot,
+                                          const char** words)
+{
+    if (words) *words = 0;
+    if (!bot) return 0;
+    uint8_t base = (uint8_t)((bot->vocation - 1u) % 4u + 1u);
+    if (base == 3u) {
+        if (bot->level >= 45) {
+            if (words) *words = "adori vita vis";
+            return 3155;
+        }
+        if (bot->level >= 25) {
+            if (words) *words = "adori gran";
+            return 3198;
+        }
+        if (bot->level >= 15) {
+            if (words) *words = "adori";
+            return 3174;
+        }
+    } else if (base == 4u) {
+        if (bot->level >= 24) {
+            if (words) *words = "adura vita";
+            return 3160;
+        }
+        if (bot->level >= 15) {
+            if (words) *words = "adura gran";
+            return 3152;
+        }
+    }
+    return 0;
+}
+
+static int player_bot_in_talk_range(const GameSession* speaker,
+                                    const GameSession* bot)
+{
+    return speaker && bot && bot->active && bot->logged_in && bot->is_bot &&
+           speaker->z == bot->z &&
+           abs((int)speaker->x - (int)bot->x) <= 8 &&
+           abs((int)speaker->y - (int)bot->y) <= 6;
+}
+
+static void player_bot_equipment_text(const GameSession* bot,
+                                      char* out, size_t out_capacity)
+{
+    char weapon[64] = "fists";
+    char armor[64] = "ordinary clothes";
+    if (bot->inventory.slots[5].type) {
+        world_map_item_name(bot->inventory.slots[5].type,
+                            weapon, sizeof(weapon));
+    } else if (bot->inventory.slots[6].type) {
+        world_map_item_name(bot->inventory.slots[6].type,
+                            weapon, sizeof(weapon));
+    }
+    if (bot->inventory.slots[4].type) {
+        world_map_item_name(bot->inventory.slots[4].type,
+                            armor, sizeof(armor));
+    }
+    snprintf(out, out_capacity, "I am equipped with %s and %s, plus a vocation hunting backpack.",
+             weapon, armor);
+    out[out_capacity - 1] = 0;
+}
+
+static int player_bot_phrase_in_text(const char* text, const char* phrase)
+{
+    if (!text || !phrase || !phrase[0]) return 0;
+    size_t length = strlen(phrase);
+    for (const char* at = text; *at; ++at) {
+        if (strncasecmp(at, phrase, length) != 0) continue;
+        unsigned char before = at == text ? 0 : (unsigned char)at[-1];
+        unsigned char after = (unsigned char)at[length];
+        if ((before == 0 || !isalnum(before)) &&
+            (after == 0 || !isalnum(after))) return 1;
+    }
+    return 0;
+}
+
+static int handle_player_bot_speech(GameSession* speaker, const char* text,
+                                    uint32_t now)
+{
+    if (!speaker || !text || !text[0] || text[0] == '/') return 0;
+    struct SpokenOrder { const char* words; uint8_t mode; };
+    static const SpokenOrder commands[] = {
+        {"follow me", PLAYER_BOT_FOLLOW},
+        {"followme", PLAYER_BOT_FOLLOW},
+        {"attack me", PLAYER_BOT_ATTACK_OWNER},
+        {"attackme", PLAYER_BOT_ATTACK_OWNER},
+        {"roam", PLAYER_BOT_ROAM},
+        {"stay", PLAYER_BOT_STAY},
+        {"stop", PLAYER_BOT_STAY}
+    };
+    for (size_t i = 0; i < sizeof(commands) / sizeof(commands[0]); ++i) {
+        size_t length = strlen(commands[i].words);
+        if (strncasecmp(text, commands[i].words, length) == 0 &&
+            (text[length] == 0 || text[length] == ' ' || text[length] == '\t')) {
+            const char* selector = text + length;
+            while (*selector == ' ' || *selector == '\t') ++selector;
+            if (!*selector || !order_player_bots(speaker, selector,
+                                                  commands[i].mode, 1)) {
+                send_text(speaker, MESSAGE_FAILURE,
+                          "Name one of your bots, or use * for all owned bots.");
+            }
+            return 1;
+        }
+    }
+
+    enum DialogueTopic {
+        BOT_TOPIC_NONE, BOT_TOPIC_HI, BOT_TOPIC_JOB, BOT_TOPIC_LEVEL,
+        BOT_TOPIC_VOCATION, BOT_TOPIC_EQUIPMENT, BOT_TOPIC_RUNES,
+        BOT_TOPIC_HELP, BOT_TOPIC_BYE
+    } topic = BOT_TOPIC_NONE;
+    if (player_bot_phrase_in_text(text, "hi") ||
+        player_bot_phrase_in_text(text, "hello") ||
+        player_bot_phrase_in_text(text, "hey")) topic = BOT_TOPIC_HI;
+    else if (ci_contains(text, "job")) topic = BOT_TOPIC_JOB;
+    else if (ci_contains(text, "level")) topic = BOT_TOPIC_LEVEL;
+    else if (ci_contains(text, "vocation") || ci_contains(text, "profession")) topic = BOT_TOPIC_VOCATION;
+    else if (ci_contains(text, "equipment") || ci_contains(text, "items") || ci_contains(text, "gear")) topic = BOT_TOPIC_EQUIPMENT;
+    else if (ci_contains(text, "rune")) topic = BOT_TOPIC_RUNES;
+    else if (ci_contains(text, "help") || ci_contains(text, "command")) topic = BOT_TOPIC_HELP;
+    else if (ci_contains(text, "bye") || ci_contains(text, "farewell")) topic = BOT_TOPIC_BYE;
+    if (topic == BOT_TOPIC_NONE) return 0;
+
+    int wildcard = strchr(text, '*') != 0;
+    int addressed_by_name = 0;
+    int explicit_slot = -1;
+    size_t explicit_length = 0;
+    int focused = 0;
+    int nearest_slot = -1;
+    int nearest_distance = 0x7FFFFFFF;
+    for (int i = 0; i < speaker->world->session_count; ++i) {
+        GameSession* bot = &speaker->world->sessions[i];
+        if (!bot->active || !bot->logged_in || !bot->is_bot ||
+            is_persistent_ai_player(bot)) continue;
+        if (player_bot_phrase_in_text(text, bot->name)) {
+            size_t length = strlen(bot->name);
+            addressed_by_name = 1;
+            /* Prefer the longest complete name, so "hi My Bot" cannot also
+             * select a nearby bot whose whole name is just "Bot". */
+            if (player_bot_in_talk_range(speaker, bot) &&
+                length > explicit_length) {
+                explicit_length = length;
+                explicit_slot = i;
+            }
+        }
+        if (!player_bot_in_talk_range(speaker, bot)) continue;
+        int has_focus = bot->bot_dialogue_slot == speaker->slot &&
+            bot->bot_dialogue_generation == speaker->generation &&
+            (int32_t)(bot->bot_dialogue_deadline_ms - now) > 0;
+        if (has_focus) focused = 1;
+        int distance = chebyshev_distance(speaker->x, speaker->y,
+                                          bot->x, bot->y);
+        if (distance < nearest_distance) {
+            nearest_distance = distance;
+            nearest_slot = i;
+        }
+    }
+
+    int replies = 0;
+    for (int i = 0; i < speaker->world->session_count; ++i) {
+        GameSession* bot = &speaker->world->sessions[i];
+        if (is_persistent_ai_player(bot) ||
+            !player_bot_in_talk_range(speaker, bot)) continue;
+        int has_focus = bot->bot_dialogue_slot == speaker->slot &&
+            bot->bot_dialogue_generation == speaker->generation &&
+            (int32_t)(bot->bot_dialogue_deadline_ms - now) > 0;
+        int selected = wildcard
+            ? (bot->bot_owner_id == speaker->creature_id)
+            : addressed_by_name ? i == explicit_slot
+            : (topic == BOT_TOPIC_HI ? i == nearest_slot : (focused && has_focus));
+        if (!selected) continue;
+
+        char reply[256];
+        reply[0] = 0;
+        if (topic == BOT_TOPIC_HI) {
+            snprintf(reply, sizeof(reply),
+                "Hello, %s. I am %s, a level %u %s. Ask about my job, equipment, runes or commands.",
+                speaker->name, bot->name, (unsigned)bot->level,
+                vocation_name(bot->vocation));
+            bot->bot_dialogue_slot = speaker->slot;
+            bot->bot_dialogue_generation = speaker->generation;
+            bot->bot_dialogue_deadline_ms = now + PLAYER_BOT_DIALOGUE_MS;
+        } else if (topic == BOT_TOPIC_JOB) {
+            uint8_t base = (uint8_t)((bot->vocation - 1u) % 4u + 1u);
+            snprintf(reply, sizeof(reply), base >= 3u
+                ? "I hunt, assist my controller, heal when needed, and make runes while idle."
+                : "I hunt, assist my controller, defend myself, follow and roam on command.");
+        } else if (topic == BOT_TOPIC_LEVEL) {
+            snprintf(reply, sizeof(reply), "I am level %u.", (unsigned)bot->level);
+        } else if (topic == BOT_TOPIC_VOCATION) {
+            snprintf(reply, sizeof(reply), "My vocation is %s.", vocation_name(bot->vocation));
+        } else if (topic == BOT_TOPIC_EQUIPMENT) {
+            player_bot_equipment_text(bot, reply, sizeof(reply));
+        } else if (topic == BOT_TOPIC_RUNES) {
+            const char* rune_words = 0;
+            uint16_t rune = player_bot_preferred_rune(bot, &rune_words);
+            if (!rune) {
+                snprintf(reply, sizeof(reply), "My vocation does not make runes while idle.");
+            } else {
+                char rune_name[64] = "runes";
+                world_map_item_name(rune, rune_name, sizeof(rune_name));
+                snprintf(reply, sizeof(reply), "I make %s with '%s'. I currently carry %u charges or rune items.",
+                    rune_name, rune_words,
+                    (unsigned)inventory_count_item(&bot->inventory, rune));
+            }
+        } else if (topic == BOT_TOPIC_HELP) {
+            snprintf(reply, sizeof(reply),
+                "My owner can say 'follow me %s', 'attack me %s', 'stay %s', or use '/roam %s'. Use * for all bots.",
+                bot->name, bot->name, bot->name, bot->name);
+        } else {
+            snprintf(reply, sizeof(reply), "Farewell, %s.", speaker->name);
+            bot->bot_dialogue_slot = NO_SESSION_SLOT;
+            bot->bot_dialogue_deadline_ms = 0;
+        }
+        send_spatial_speech(bot, TALKTYPE_SAY, reply);
+        ++replies;
+    }
+    return replies > 0;
 }
 
 static void handle_say(GameSession* s, NetMsgReader* r)
@@ -6551,7 +9245,8 @@ static void handle_say(GameSession* s, NetMsgReader* r)
         uint32_t statement_id = ++g_statement_id;
         for (int i = 0; i < s->world->session_count; ++i) {
             GameSession* viewer = &s->world->sessions[i];
-            if (viewer->active && viewer->logged_in && channel_joined(viewer, channel_id)) {
+            if (has_client_transport(viewer) && viewer->logged_in &&
+                channel_joined(viewer, channel_id)) {
                 NetMsgWriter w;
                 out_begin(&w);
                 nmw_u8(&w, SERVER_CREATURE_SPEAK);
@@ -6564,6 +9259,9 @@ static void handle_say(GameSession* s, NetMsgReader* r)
             }
         }
         trace("[%s] %s channel %u: %s\n", s->peer_ip, s->name, (unsigned)channel_id, text);
+        if (s->active && s->logged_in) {
+            ai_director_on_heard_speech(s, type, channel_id, 0, text, net_now_ms());
+        }
         return;
     }
 
@@ -6571,6 +9269,16 @@ static void handle_say(GameSession* s, NetMsgReader* r)
         GameSession* target = find_online_player_by_name(s->world, receiver);
         if (!target) {
             send_text(s, MESSAGE_FAILURE, "A player with this name is not online.");
+            return;
+        }
+        if (target->is_bot) {
+            if (is_persistent_ai_player(target)) {
+                trace("[%s] %s -> %s (private->ai): %s\n", s->peer_ip, s->name, target->name, text);
+                ai_director_on_heard_speech(s, type, 0, target->name, text, net_now_ms());
+                return;
+            }
+            send_text(s, MESSAGE_FAILURE,
+                      "Player bots answer nearby speech; address one by name or use *.");
             return;
         }
         uint32_t statement_id = ++g_statement_id;
@@ -6618,7 +9326,13 @@ static void handle_say(GameSession* s, NetMsgReader* r)
     printf("[%s] %s %s: %s\n", s->peer_ip, s->name, talk_type_name(type), spoken);
     send_spatial_speech(s, type, spoken);
     if (type == TALKTYPE_SAY && s->active && s->logged_in) {
+        handle_player_bot_speech(s, spoken, net_now_ms());
+    }
+    if (type == TALKTYPE_SAY && s->active && s->logged_in) {
         handle_npc_speech(s, spoken, net_now_ms());
+    }
+    if (s->active && s->logged_in) {
+        ai_director_on_heard_speech(s, type, 0, 0, spoken, net_now_ms());
     }
 }
 
@@ -6738,7 +9452,7 @@ static int append_container_window_sync(GameSession* s, NetMsgWriter* w,
 
 static void sync_container_windows(GameSession* s, int refresh)
 {
-    if (!s->active || !s->logged_in) {
+    if (!has_client_transport(s) || !s->logged_in) {
         return;
     }
     NetMsgWriter w;
@@ -6751,7 +9465,11 @@ static void sync_container_windows(GameSession* s, int refresh)
 static void broadcast_world_container_windows(GameWorld* world,
                                               const GameSession* exclude)
 {
-    for (int i = 0; i < world->session_count; ++i) {
+    if (!g_human_transport_word_mask) return;
+    PlayerMask hmask = world->human_transport_mask;
+    while (hmask) {
+        int i = ctz64(hmask);
+        hmask &= hmask - 1u;
         GameSession* viewer = &world->sessions[i];
         if (viewer != exclude) {
             sync_container_windows(viewer, 1);
@@ -6770,11 +9488,17 @@ static int floor_can_add(const GameSession* s, int x, int y, int z,
             ++visible_prefix;
         }
     }
-    for (int i = 0; i < MAX_MONSTERS; ++i) {
-        const Monster* monster = &world->monsters[i];
-        if (monster->active && monster->x == x && monster->y == y &&
-            monster->z == z) {
-            ++visible_prefix;
+    if ((unsigned)z < 16u) {
+        for (int mw = 0; mw < MONSTER_MASK_WORDS; ++mw) {
+            uint64_t mmask = world->monster_floor_mask[z][mw];
+            while (mmask) {
+                int i = (mw << 6) + ctz64(mmask);
+                mmask &= mmask - 1u;
+                if (world->monster_x[i] == (uint16_t)x && world->monster_y[i] == (uint16_t)y &&
+                    world->monsters[i].active) {
+                    ++visible_prefix;
+                }
+            }
         }
     }
     int npc_start = 0, npc_end = 0;
@@ -6785,11 +9509,17 @@ static int floor_can_add(const GameSession* s, int x, int y, int z,
             ++visible_prefix;
         }
     }
-    for (int i = 0; i < world->session_count; ++i) {
-        const GameSession* player = &world->sessions[i];
-        if (player->logged_in && player->x == x && player->y == y &&
-            player->z == z) {
-            ++visible_prefix;
+    if ((unsigned)z < 16u) {
+        for (int pw = 0; pw < PLAYER_MASK_WORDS; ++pw) {
+            uint64_t pmask = world->player_floor_mask[z].w[pw];
+            while (pmask) {
+                int i = (pw << 6) + ctz64(pmask);
+                pmask &= pmask - 1u;
+                if (world->session_x[i] == (uint16_t)x && world->session_y[i] == (uint16_t)y &&
+                    world->sessions[i].logged_in) {
+                    ++visible_prefix;
+                }
+            }
         }
     }
     if (visible_prefix >= WORLD_MAP_TILE_ITEMS) {
@@ -6835,14 +9565,67 @@ static int floor_add(GameWorld* world, int x, int y, int z,
         return 0;
     }
 
-    FloorItem* floor = &world->floor_items[world->floor_count++];
+    uint16_t added_idx = world->floor_count++;
+    FloorItem* floor = &world->floor_items[added_idx];
     floor->x = (uint16_t)x;
     floor->y = (uint16_t)y;
     floor->z = (uint8_t)z;
     floor->item = item;
     if ((unsigned)z < 16) {
-        world->floor_z_mask |= (uint16_t)(1u << z);
-        world->floor_hash_mask |= spatial_tile_bit(x, y);
+        uint8_t fz = (uint8_t)z;
+        uint16_t zb = (uint16_t)(1u << fz);
+        uint64_t hb = spatial_tile_bit(x, y);
+        uint64_t cb = floor_chunk_bit(x, y);
+        world->floor_z_mask |= zb;
+        world->floor_hash_mask |= hb;
+        uint8_t fl = compute_floor_item_flags(x, y, fz, item.type);
+        g_floor_flags[added_idx] = fl;
+        if (g_floor_idx_world != world) {
+            recalc_floor_masks(world);
+        } else if (fl & FLOOR_FL_CORPSE) {
+            if (item.container < INVENTORY_CONTAINER_COUNT &&
+                world->inventory_store.containers[item.container].used &&
+                world->inventory_store.containers[item.container].size > 0u) {
+                g_corpse_floor_z_mask |= zb;
+                g_corpse_chunk_mask[fz] |= cb;
+                floor_grid_set(g_corpse_grid_mask[fz], x, y);
+                if (g_corpse_z_count[fz] < FLOOR_ITEM_CAPACITY) {
+                    uint16_t cpos = g_corpse_z_count[fz]++;
+                    g_corpse_z_indices[fz][cpos] = added_idx;
+                    g_corpse_z_x[fz][cpos] = (uint16_t)x;
+                    g_corpse_z_y[fz][cpos] = (uint16_t)y;
+                    g_corpse_z_cid[fz][cpos] = item.container;
+                }
+            }
+        } else if ((fl & (FLOOR_FL_TAKEABLE | FLOOR_FL_IN_HOUSE)) == FLOOR_FL_TAKEABLE) {
+            g_loose_floor_z_mask |= zb;
+            if (fl & FLOOR_FL_THROWN) {
+                g_thrown_floor_z_mask |= zb;
+            }
+            g_loose_chunk_mask[fz] |= cb;
+            floor_grid_set(g_loose_grid_mask[fz], x, y);
+            if (g_loose_z_count[fz] < FLOOR_ITEM_CAPACITY) {
+                g_loose_z_indices[fz][g_loose_z_count[fz]++] = added_idx;
+            }
+        }
+        if (fl & FLOOR_FL_BLOCKING) {
+            if (world->blocking_floor_count < FLOOR_INDEX_CACHE_CAP) {
+                world->blocking_floor_indices[world->blocking_floor_count] = added_idx;
+            }
+            ++world->blocking_floor_count;
+            world->blocking_floor_z_mask |= zb;
+            world->blocking_floor_hash_mask |= hb;
+            ++world->floor_blocker_gen;
+        }
+        if (fl & FLOOR_FL_HAZARD) {
+            if (world->hazard_floor_count < FLOOR_INDEX_CACHE_CAP) {
+                world->hazard_floor_indices[world->hazard_floor_count] = added_idx;
+            }
+            ++world->hazard_floor_count;
+            world->hazard_floor_z_mask |= zb;
+            world->hazard_floor_hash_mask |= hb;
+            ++world->floor_blocker_gen;
+        }
     }
     return 1;
 }
@@ -6877,12 +9660,30 @@ static void floor_remove_world(GameWorld* world, int index)
     if (index < 0 || index >= world->floor_count) {
         return;
     }
-    for (int i = index; i + 1 < world->floor_count; ++i) {
-        world->floor_items[i] = world->floor_items[i + 1];
+    uint8_t rem_z = world->floor_items[index].z;
+    uint8_t rem_fl = g_floor_flags[index];
+    int tail = (int)world->floor_count - index - 1;
+    if (tail > 0) {
+        memmove(&world->floor_items[index], &world->floor_items[index + 1],
+                (size_t)tail * sizeof(world->floor_items[0]));
+        memmove(&g_floor_flags[index], &g_floor_flags[index + 1],
+                (size_t)tail * sizeof(g_floor_flags[0]));
     }
     --world->floor_count;
     memset(&world->floor_items[world->floor_count], 0,
            sizeof(world->floor_items[0]));
+    g_floor_flags[world->floor_count] = 0u;
+    if (tail == 0 && g_floor_idx_world == world && (rem_fl & FLOOR_FL_VALID) &&
+        !(rem_fl & (FLOOR_FL_CORPSE | FLOOR_FL_BLOCKING | FLOOR_FL_HAZARD)) &&
+        world->floor_count > 0u) {
+        if (rem_z < 16u && (rem_fl & (FLOOR_FL_TAKEABLE | FLOOR_FL_IN_HOUSE)) == FLOOR_FL_TAKEABLE) {
+            uint16_t lc = g_loose_z_count[rem_z];
+            if (lc > 0u && g_loose_z_indices[rem_z][lc - 1u] == (uint16_t)index) {
+                --g_loose_z_count[rem_z];
+            }
+        }
+        return;
+    }
     recalc_floor_masks(world);
 }
 
@@ -6952,38 +9753,75 @@ static void consider_item_decay(uint32_t candidate, uint32_t* earliest)
     }
 }
 
-static void recompute_item_decay_deadline(GameWorld* world)
+static const GameWorld* s_decay_cache_world = 0;
+static uint32_t s_decay_store_ms = 0u;
+static uint32_t s_decay_equip_ms = 0u;
+static uint32_t s_decay_floor_ms = 0u;
+
+static uint32_t compute_equip_decay_deadline(const GameWorld* world)
 {
-    uint32_t earliest = inventory_store_next_decay(&world->inventory_store);
+    uint32_t earliest = 0u;
     for (int i = 0; i < world->session_count; ++i) {
         const GameSession* player = &world->sessions[i];
-        if (!player->inventory_ready) {
-            continue;
-        }
-        for (int slot = INVENTORY_FIRST_SLOT;
-             slot <= INVENTORY_LAST_SLOT; ++slot) {
-            consider_item_decay(inventory_item_decay_deadline(
-                                    &player->inventory.slots[slot]),
-                                &earliest);
+        if (!player->inventory_ready) continue;
+        for (int slot = INVENTORY_FIRST_SLOT; slot <= INVENTORY_LAST_SLOT; ++slot) {
+            uint32_t exp_ms = player->inventory.slots[slot].expires_at_ms;
+            if (exp_ms != 0u &&
+                (!earliest || (int32_t)(exp_ms - earliest) < 0) &&
+                inventory_item_decay_deadline(&player->inventory.slots[slot]) != 0u) {
+                earliest = exp_ms;
+            }
         }
     }
     for (int i = 0; i < ACCOUNT_COUNT; ++i) {
         const CharacterRuntimeState* character = &world->characters[i];
-        if (!character->inventory_ready) {
-            continue;
-        }
-        for (int slot = INVENTORY_FIRST_SLOT;
-             slot <= INVENTORY_LAST_SLOT; ++slot) {
-            consider_item_decay(inventory_item_decay_deadline(
-                                    &character->inventory.slots[slot]),
-                                &earliest);
+        if (!character->inventory_ready) continue;
+        for (int slot = INVENTORY_FIRST_SLOT; slot <= INVENTORY_LAST_SLOT; ++slot) {
+            uint32_t exp_ms = character->inventory.slots[slot].expires_at_ms;
+            if (exp_ms != 0u &&
+                (!earliest || (int32_t)(exp_ms - earliest) < 0) &&
+                inventory_item_decay_deadline(&character->inventory.slots[slot]) != 0u) {
+                earliest = exp_ms;
+            }
         }
     }
+    return earliest;
+}
+
+static uint32_t compute_floor_decay_deadline(const GameWorld* world)
+{
+    uint32_t earliest = 0u;
     for (int i = 0; i < world->floor_count; ++i) {
-        consider_item_decay(inventory_item_decay_deadline(
-                                &world->floor_items[i].item),
-                            &earliest);
+        const FloorItem* fl = &world->floor_items[i];
+        uint32_t exp_ms = fl->item.expires_at_ms;
+        if (exp_ms != 0u &&
+            (!earliest || (int32_t)(exp_ms - earliest) < 0) &&
+            inventory_item_decay_deadline(&fl->item) != 0u &&
+            !house_is_tile_inside(fl->x, fl->y, fl->z)) {
+            earliest = exp_ms;
+        }
     }
+    return earliest;
+}
+
+static void note_equip_decay_deadline(GameWorld* world, uint32_t exp_ms)
+{
+    if (!world || exp_ms == 0u) return;
+    if (s_decay_cache_world == world) {
+        consider_item_decay(exp_ms, &s_decay_equip_ms);
+    }
+    consider_item_decay(exp_ms, &world->next_item_decay_ms);
+}
+
+static void recompute_item_decay_deadline(GameWorld* world)
+{
+    s_decay_cache_world = world;
+    s_decay_store_ms = inventory_store_next_decay(&world->inventory_store);
+    s_decay_equip_ms = compute_equip_decay_deadline(world);
+    s_decay_floor_ms = compute_floor_decay_deadline(world);
+    uint32_t earliest = s_decay_store_ms;
+    consider_item_decay(s_decay_equip_ms, &earliest);
+    consider_item_decay(s_decay_floor_ms, &earliest);
     world->next_item_decay_ms = earliest;
 }
 
@@ -7001,7 +9839,7 @@ static void remember_decay_tile(DecayTileRefresh* tiles, uint8_t* count,
             return;
         }
     }
-    if (*count < ITEM_DECAY_BATCH) {
+    if (*count < 32u) {
         DecayTileRefresh* tile = &tiles[(*count)++];
         tile->x = (uint16_t)x;
         tile->y = (uint16_t)y;
@@ -7013,11 +9851,15 @@ static void broadcast_decay_tiles(GameWorld* world,
                                   const DecayTileRefresh* tiles,
                                   uint8_t count)
 {
+    if (!g_human_transport_word_mask) return;
     /* Eight complete tile descriptions remain comfortably below the fixed
      * 16 KiB packet buffer. */
-    for (int i = 0; i < world->session_count; ++i) {
+    PlayerMask hmask = world->human_transport_mask;
+    while (hmask) {
+        int i = ctz64(hmask);
+        hmask &= hmask - 1u;
         GameSession* viewer = &world->sessions[i];
-        if (!viewer->active || !viewer->logged_in) {
+        if (!has_client_transport(viewer) || !viewer->logged_in) {
             continue;
         }
         NetMsgWriter w;
@@ -7051,88 +9893,135 @@ static void process_item_decay(GameWorld* world, uint32_t now)
         return;
     }
 
-    int container_changed =
-        inventory_decay_store(&world->inventory_store, now) != 0;
+    int full_scan = (s_decay_cache_world != world);
+    int need_store = full_scan ||
+                     (s_decay_store_ms != 0u && (int32_t)(now - s_decay_store_ms) >= 0);
+    int need_equip = full_scan ||
+                     (s_decay_equip_ms != 0u && (int32_t)(now - s_decay_equip_ms) >= 0);
+
+    int container_changed = need_store
+        ? (inventory_decay_store(&world->inventory_store, now) != 0) : 0;
     int any_changed = container_changed;
-    for (int i = 0; i < world->session_count; ++i) {
-        GameSession* player = &world->sessions[i];
-        int inventory_changed = 0;
-        if (!player->inventory_ready) {
-            continue;
-        }
-        for (int slot = INVENTORY_FIRST_SLOT;
-             slot <= INVENTORY_LAST_SLOT; ++slot) {
-            if (inventory_decay_item(&world->inventory_store,
-                                     &player->inventory.slots[slot], now) !=
-                INVENTORY_DECAY_NONE) {
-                inventory_changed = 1;
-                any_changed = 1;
+    if (need_equip || container_changed) {
+        for (int i = 0; i < world->session_count; ++i) {
+            GameSession* player = &world->sessions[i];
+            int inventory_changed = 0;
+            if (!player->inventory_ready) {
+                continue;
+            }
+            if (need_equip) {
+                for (int slot = INVENTORY_FIRST_SLOT;
+                     slot <= INVENTORY_LAST_SLOT; ++slot) {
+                    if (player->inventory.slots[slot].expires_at_ms == 0u) continue;
+                    if (inventory_decay_item(&world->inventory_store,
+                                             &player->inventory.slots[slot], now) !=
+                        INVENTORY_DECAY_NONE) {
+                        inventory_changed = 1;
+                        any_changed = 1;
+                    }
+                }
+            }
+            if ((inventory_changed || container_changed) &&
+                player->active && player->logged_in) {
+                if (has_client_transport(player)) {
+                    NetMsgWriter w;
+                    out_begin(&w);
+                    inventory_write_state(&player->inventory, &w);
+                    add_stats(&w, player);
+                    out_send(player, &w);
+                }
+                refresh_player_light(player);
             }
         }
-        /* A store mutation may be inside this player's open backpack even
-         * when no equipment root changed. The full bounded state refreshes
-         * owned windows; the world-window pass below then closes stale
-         * handles and refreshes accessible floor containers. */
-        if ((inventory_changed || container_changed) &&
-            player->active && player->logged_in) {
-            NetMsgWriter w;
-            out_begin(&w);
-            inventory_write_state(&player->inventory, &w);
-            add_stats(&w, player);
-            out_send(player, &w);
-            refresh_player_light(player);
-        }
     }
-    for (int i = 0; i < ACCOUNT_COUNT; ++i) {
-        CharacterRuntimeState* character = &world->characters[i];
-        if (!character->inventory_ready) {
-            continue;
-        }
-        for (int slot = INVENTORY_FIRST_SLOT;
-             slot <= INVENTORY_LAST_SLOT; ++slot) {
-            if (inventory_decay_item(&world->inventory_store,
-                                     &character->inventory.slots[slot], now) !=
-                INVENTORY_DECAY_NONE) {
-                any_changed = 1;
+    if (need_equip) {
+        for (int i = 0; i < ACCOUNT_COUNT; ++i) {
+            CharacterRuntimeState* character = &world->characters[i];
+            if (!character->inventory_ready) {
+                continue;
+            }
+            for (int slot = INVENTORY_FIRST_SLOT;
+                 slot <= INVENTORY_LAST_SLOT; ++slot) {
+                if (character->inventory.slots[slot].expires_at_ms == 0u) continue;
+                if (inventory_decay_item(&world->inventory_store,
+                                         &character->inventory.slots[slot], now) !=
+                    INVENTORY_DECAY_NONE) {
+                    any_changed = 1;
+                }
             }
         }
     }
 
-    DecayTileRefresh changed_tiles[ITEM_DECAY_BATCH];
+#if defined(ESP_PLATFORM) || defined(ARDUINO) || defined(ESP32)
+    const int decay_limit = ITEM_DECAY_BATCH;
+#else
+    const int decay_limit = 32;
+#endif
+    DecayTileRefresh changed_tiles[32];
     uint8_t changed_tile_count = 0;
-    uint8_t floor_changes = 0;
-    int index = 0;
-    while (index < world->floor_count && floor_changes < ITEM_DECAY_BATCH) {
-        FloorItem* floor = &world->floor_items[index];
-        int x = floor->x;
-        int y = floor->y;
-        int z = floor->z;
-        if (house_is_tile_inside(x, y, z)) {
-            ++index;
-            continue;
+    int floor_changes = 0;
+    int removed_any = 0;
+    int write_idx = 0;
+    int old_count = world->floor_count;
+    for (int i = 0; i < old_count; ++i) {
+        FloorItem* floor = &world->floor_items[i];
+        if (floor_changes < decay_limit &&
+            floor->item.expires_at_ms != 0u &&
+            (int32_t)(now - floor->item.expires_at_ms) >= 0) {
+            int x = floor->x;
+            int y = floor->y;
+            int z = floor->z;
+            if (!house_is_tile_inside(x, y, z)) {
+                int result = inventory_decay_item(&world->inventory_store,
+                                                  &floor->item, now);
+                if (result == INVENTORY_DECAY_REMOVED) {
+                    if (changed_tile_count < 32u) {
+                        remember_decay_tile(changed_tiles, &changed_tile_count, x, y, z);
+                    }
+                    any_changed = 1;
+                    removed_any = 1;
+                    ++floor_changes;
+                    continue;
+                }
+                if (result == INVENTORY_DECAY_TRANSFORMED) {
+                    g_floor_flags[i] = 0u;
+                    if (changed_tile_count < 32u) {
+                        remember_decay_tile(changed_tiles, &changed_tile_count, x, y, z);
+                    }
+                    any_changed = 1;
+                    ++floor_changes;
+                }
+            }
         }
-        int result = inventory_decay_item(&world->inventory_store,
-                                          &floor->item, now);
-        if (result == INVENTORY_DECAY_REMOVED) {
-            floor_remove_world(world, index);
-            remember_decay_tile(changed_tiles, &changed_tile_count, x, y, z);
-            any_changed = 1;
-            ++floor_changes;
-            continue;
+        if (write_idx != i) {
+            world->floor_items[write_idx] = *floor;
+            g_floor_flags[write_idx] = g_floor_flags[i];
         }
-        if (result == INVENTORY_DECAY_TRANSFORMED) {
-            remember_decay_tile(changed_tiles, &changed_tile_count, x, y, z);
-            any_changed = 1;
-            ++floor_changes;
+        ++write_idx;
+    }
+    if (removed_any) {
+        for (int i = write_idx; i < old_count; ++i) {
+            memset(&world->floor_items[i], 0, sizeof(world->floor_items[0]));
+            g_floor_flags[i] = 0u;
         }
-        ++index;
+        world->floor_count = (uint16_t)write_idx;
+        recalc_floor_masks(world);
     }
 
-    broadcast_decay_tiles(world, changed_tiles, changed_tile_count);
+    if (changed_tile_count > 0u) {
+        broadcast_decay_tiles(world, changed_tiles, changed_tile_count);
+    }
     if (any_changed) {
         broadcast_world_container_windows(world, 0);
     }
-    recompute_item_decay_deadline(world);
+    s_decay_cache_world = world;
+    if (need_store) s_decay_store_ms = inventory_store_next_decay(&world->inventory_store);
+    if (need_equip) s_decay_equip_ms = compute_equip_decay_deadline(world);
+    s_decay_floor_ms = compute_floor_decay_deadline(world);
+    uint32_t earliest = s_decay_store_ms;
+    consider_item_decay(s_decay_equip_ms, &earliest);
+    consider_item_decay(s_decay_floor_ms, &earliest);
+    world->next_item_decay_ms = earliest;
 }
 
 static void add_not_possible(NetMsgWriter* w)
@@ -7663,6 +10552,7 @@ static void recalc_item_change_limit(GameWorld* world)
     world->item_change_limit = limit;
     world->item_change_z_mask = z_mask;
     world->item_change_hash_mask = h_mask;
+    ++world->item_change_gen;
 }
 
 static WorldItemChange* find_world_item_change(GameWorld* world,
@@ -7732,6 +10622,7 @@ static int transform_world_item(GameWorld* world, int x, int y, int z,
     change->current_id = to_id;
     change->expires_at_ms = world_item_change_deadline(
         now, world_map_total_expire_time(to_id));
+    ++world->item_change_gen;
     return 1;
 }
 
@@ -7906,7 +10797,7 @@ static int collect_rat_bridge_players(
 static void send_rat_bridge_player_map(const RatBridgePlayerMove* move)
 {
     GameSession* player = move->player;
-    if (!player->active || !player->logged_in) {
+    if (!player->active || !player->logged_in || player->is_bot) {
         return;
     }
     NetMsgWriter w;
@@ -7937,18 +10828,26 @@ static void evacuate_rookgaard_rat_bridge(
         player->y = ROOKGAARD_RAT_BRIDGE_Y;
         player->z = ROOKGAARD_RAT_BRIDGE_Z;
         player->walk_count = 0;
+        player->bot_cached_path_target_id = 0;
         player->next_step_ms = now;
+        world_sync_session_index(player);
     }
-    for (int i = 0; i < MAX_MONSTERS; ++i) {
-        Monster* monster = &world->monsters[i];
-        if (!monster->active ||
-            !rookgaard_rat_bridge_tile(monster->x, monster->y, monster->z)) {
-            continue;
+    for (int mw = 0; mw < MONSTER_MASK_WORDS; ++mw) {
+        uint64_t mmask = world->monster_active_mask[mw];
+        while (mmask) {
+            int i = (mw << 6) + ctz64(mmask);
+            mmask &= mmask - 1u;
+            Monster* monster = &world->monsters[i];
+            if (!monster->active ||
+                !rookgaard_rat_bridge_tile(monster->x, monster->y, monster->z)) {
+                continue;
+            }
+            monster->x = ROOKGAARD_RAT_BRIDGE_SAFE_X;
+            monster->y = ROOKGAARD_RAT_BRIDGE_Y;
+            monster->z = ROOKGAARD_RAT_BRIDGE_Z;
+            monster->next_step_ms = now + MONSTER_STEP_MS;
+            world_sync_monster_index(world, i);
         }
-        monster->x = ROOKGAARD_RAT_BRIDGE_SAFE_X;
-        monster->y = ROOKGAARD_RAT_BRIDGE_Y;
-        monster->z = ROOKGAARD_RAT_BRIDGE_Z;
-        monster->next_step_ms = now + MONSTER_STEP_MS;
     }
     for (int i = 0; i < world->floor_count; ++i) {
         FloorItem* floor = &world->floor_items[i];
@@ -8028,28 +10927,7 @@ static void send_map_text_window(GameSession* s, const WorldMapItem* item,
 
 static int tile_has_creature_at(const GameWorld* world, int x, int y, int z)
 {
-    for (int i = 0; i < world->session_count; ++i) {
-        const GameSession* player = &world->sessions[i];
-        if (player->active && player->logged_in && !player->dead &&
-            player->x == x && player->y == y && player->z == z) {
-            return 1;
-        }
-    }
-    for (int i = 0; i < MAX_MONSTERS; ++i) {
-        const Monster* m = &world->monsters[i];
-        if (m->active && m->x == x && m->y == y && m->z == z) {
-            return 1;
-        }
-    }
-    int npc_start = 0, npc_end = 0;
-    get_npc_x_range(world, z, x, x, &npc_start, &npc_end);
-    for (int i = npc_start; i < npc_end; ++i) {
-        const Npc* npc = &world->npcs[i];
-        if (npc->active && npc->x == x && npc->y == y && npc->z == z) {
-            return 1;
-        }
-    }
-    return 0;
+    return tile_has_creature(world, x, y, z);
 }
 
 struct QuestChestDef {
@@ -8309,48 +11187,62 @@ static void force_move_player_to(GameSession* p, int nx, int ny, int nz)
         return;
     }
     int ox = p->x, oy = p->y, oz = p->z;
-    int old_stack = player_stack_position(p, ox, oy, oz);
-    if (p->trade_partner_slot != 0xFF) {
+    int old_stack = !p->is_bot ? player_stack_position(p, ox, oy, oz) : -1;
+    if (p->trade_partner_slot != NO_SESSION_SLOT) {
         cancel_trade(p);
     }
     p->x = (uint16_t)nx;
     p->y = (uint16_t)ny;
     p->z = (uint8_t)nz;
+    world_sync_session_index(p);
     p->walk_count = 0;
+    p->bot_cached_path_target_id = 0;
     p->next_step_ms = net_now_ms();
-    NetMsgWriter self;
-    out_begin(&self);
-    if (old_stack >= 0) {
-        nmw_u8(&self, SERVER_TILE_THING_REMOVE);
-        add_position(&self, ox, oy, oz);
-        nmw_u8(&self, (uint8_t)old_stack);
+    if (!p->is_bot) {
+        NetMsgWriter self;
+        out_begin(&self);
+        if (old_stack >= 0) {
+            nmw_u8(&self, SERVER_TILE_THING_REMOVE);
+            add_position(&self, ox, oy, oz);
+            nmw_u8(&self, (uint8_t)old_stack);
+        }
+        nmw_u8(&self, SERVER_MAP);
+        add_position(&self, nx, ny, nz);
+        add_map(&self, p, nx - 8, ny - 6, nz, VIEWPORT_WIDTH, VIEWPORT_HEIGHT);
+        out_send(p, &self);
     }
-    nmw_u8(&self, SERVER_MAP);
-    add_position(&self, nx, ny, nz);
-    add_map(&self, p, nx - 8, ny - 6, nz, VIEWPORT_WIDTH, VIEWPORT_HEIGHT);
-    out_send(p, &self);
     broadcast_tile_refresh(p->world, ox, oy, oz, p);
     broadcast_tile_refresh(p->world, nx, ny, nz, p);
-    sync_container_windows(p, 0);
+    if (!p->is_bot) {
+        sync_container_windows(p, 0);
+    }
 }
 
 static void move_top_on_map_action(GameWorld* world, int sx, int sy, int sz,
                                    uint16_t under_id, int dx, int dy, int dz)
 {
     (void)under_id;
-    if (!world) return;
+    if (!world || (unsigned)sz >= 16u) return;
     int changed = 0;
-    for (int i = 0; i < world->session_count; ++i) {
+    PlayerMask pmask = world->player_floor_mask[sz];
+    while (pmask) {
+        int i = ctz64(pmask);
+        pmask &= pmask - 1u;
         GameSession* p = &world->sessions[i];
         if (p->active && p->logged_in && !p->dead &&
             p->x == sx && p->y == sy && p->z == sz) {
             force_move_player_to(p, dx, dy, dz);
         }
     }
-    for (int m = 0; m < MAX_MONSTERS; ++m) {
-        Monster* mon = &world->monsters[m];
-        if (mon->active && mon->x == sx && mon->y == sy && mon->z == sz) {
-            teleport_monster(world, m, dx, dy, dz);
+    for (int mw = 0; mw < MONSTER_MASK_WORDS; ++mw) {
+        uint64_t mmask = world->monster_floor_mask[sz][mw];
+        while (mmask) {
+            int m = (mw << 6) + ctz64(mmask);
+            mmask &= mmask - 1u;
+            Monster* mon = &world->monsters[m];
+            if (mon->active && mon->x == sx && mon->y == sy && mon->z == sz) {
+                teleport_monster(world, m, dx, dy, dz);
+            }
         }
     }
     for (int fi = 0; fi < world->floor_count; ++fi) {
@@ -8359,6 +11251,7 @@ static void move_top_on_map_action(GameWorld* world, int sx, int sy, int sz,
             fl->x = (uint16_t)dx;
             fl->y = (uint16_t)dy;
             fl->z = (uint8_t)dz;
+            g_floor_flags[fi] = 0u;
             changed = 1;
         }
     }
@@ -8842,7 +11735,7 @@ static int execute_moveuse_coord_rules(GameSession* s, int x, int y, int z,
                     if (mdef) {
                         for (int m = 0; m < MAX_MONSTERS; ++m) {
                             if (!s->world->monsters[m].active) {
-                                initialize_monster_at(s->world, (uint8_t)m, mdef,
+                                initialize_monster_at(s->world, (uint16_t)m, mdef,
                                                       (uint16_t)mx, (uint16_t)my, (uint8_t)mz,
                                                       MONSTER_HOME_NONE, now);
                                 broadcast_tile_refresh(s->world, (int)mx, (int)my, (int)mz, 0);
@@ -8930,7 +11823,7 @@ static int trigger_special_lever_quest(GameSession* s, int x, int y, int z, uint
                 for (int d = 0; d < 4; ++d) {
                     for (int m = 0; m < MAX_MONSTERS; ++m) {
                         if (!s->world->monsters[m].active) {
-                            initialize_monster_at(s->world, (uint8_t)m, demon,
+                            initialize_monster_at(s->world, (uint16_t)m, demon,
                                                   demon_coords[d][0], demon_coords[d][1], 13,
                                                   MONSTER_HOME_NONE, now);
                             broadcast_tile_refresh(s->world, demon_coords[d][0], demon_coords[d][1], 13, 0);
@@ -9311,6 +12204,8 @@ static void handle_use_item(GameSession* s, NetMsgReader* r, uint32_t now)
                                 return;
                             }
                             fl->item.type = house->doors[house_door_idx].open_id;
+                            g_floor_flags[fi] = 0u;
+                            recalc_floor_masks(s->world);
                             broadcast_tile_refresh(s->world, x, y, z, 0);
                             return;
                         } else {
@@ -9319,6 +12214,8 @@ static void handle_use_item(GameSession* s, NetMsgReader* r, uint32_t now)
                                 return;
                             }
                             fl->item.type = house->doors[house_door_idx].closed_id;
+                            g_floor_flags[fi] = 0u;
+                            recalc_floor_masks(s->world);
                             broadcast_tile_refresh(s->world, x, y, z, 0);
                             return;
                         }
@@ -9366,6 +12263,8 @@ static void handle_use_item(GameSession* s, NetMsgReader* r, uint32_t now)
                     uint16_t target = world_map_rotate_target(fl_item->type);
                     if (target) {
                         fl_item->type = target;
+                        g_floor_flags[index] = 0u;
+                        recalc_floor_masks(s->world);
                         broadcast_tile_refresh(s->world, x, y, z, 0);
                         return;
                     }
@@ -9379,6 +12278,8 @@ static void handle_use_item(GameSession* s, NetMsgReader* r, uint32_t now)
                 }
                 if (s->world->floor_items[index].item.type == 3481) {
                     s->world->floor_items[index].item.type = 3482;
+                    g_floor_flags[index] = 0u;
+                    recalc_floor_masks(s->world);
                     NetMsgWriter trap_out;
                     out_begin(&trap_out);
                     add_tile_refresh(&trap_out, s, x, y, z);
@@ -9388,6 +12289,8 @@ static void handle_use_item(GameSession* s, NetMsgReader* r, uint32_t now)
                 }
                 if (s->world->floor_items[index].item.type == 3482) {
                     s->world->floor_items[index].item.type = 3481;
+                    g_floor_flags[index] = 0u;
+                    recalc_floor_masks(s->world);
                     broadcast_magic_effect(s, x, y, z, EFFECT_PUFF);
                     NetMsgWriter trap_out;
                     out_begin(&trap_out);
@@ -9657,11 +12560,34 @@ static int is_liquid_container(uint16_t id)
 
 static GameSession* find_player_at(GameWorld* world, int x, int y, int z)
 {
-    if (!world) return 0;
-    for (int i = 0; i < world->session_count; ++i) {
-        GameSession* p = &world->sessions[i];
-        if (p->active && p->logged_in && !p->dead && p->x == x && p->y == y && p->z == z) {
-            return p;
+    if (!world || (unsigned)z >= 16u) return 0;
+    const uint16_t ux = (uint16_t)x;
+    const uint16_t uy = (uint16_t)y;
+    if (!g_virtual_tiny_world_active && g_spatial_idx_world == world) {
+        uint16_t tb = spatial_tile_bucket(ux, uy, (uint8_t)z);
+        for (uint16_t i = g_tile_occ_head_p[tb]; i != SPATIAL_INVALID_SLOT; i = g_session_tile_next[i]) {
+            if (world->session_x[i] == ux && world->session_y[i] == uy &&
+                world->session_z[i] == (uint8_t)z) {
+                GameSession* p = &world->sessions[i];
+                if (p->active && p->logged_in && !p->dead && p->z == z) {
+                    return p;
+                }
+            }
+        }
+        return 0;
+    }
+    const PlayerMask* fmask = &world->player_floor_mask[z];
+    for (int pw = 0; pw < PLAYER_MASK_WORDS; ++pw) {
+        uint64_t w = fmask->w[pw];
+        while (w) {
+            int i = (pw << 6) + ctz64(w);
+            w &= w - 1u;
+            if (world->session_x[i] == ux && world->session_y[i] == uy) {
+                GameSession* p = &world->sessions[i];
+                if (p->active && p->logged_in && !p->dead && p->z == z) {
+                    return p;
+                }
+            }
         }
     }
     return 0;
@@ -9669,12 +12595,35 @@ static GameSession* find_player_at(GameWorld* world, int x, int y, int z)
 
 static Monster* find_monster_at(GameWorld* world, int x, int y, int z, int* slot_out)
 {
-    if (!world) return 0;
-    for (int i = 0; i < MAX_MONSTERS; ++i) {
-        Monster* m = &world->monsters[i];
-        if (m->active && m->x == x && m->y == y && m->z == z) {
-            if (slot_out) *slot_out = i;
-            return m;
+    if (!world || (unsigned)z >= 16u) return 0;
+    const uint16_t ux = (uint16_t)x;
+    const uint16_t uy = (uint16_t)y;
+    if (!g_virtual_tiny_world_active && g_spatial_idx_world == world) {
+        uint16_t tb = spatial_tile_bucket(ux, uy, (uint8_t)z);
+        for (uint16_t i = g_tile_occ_head_m[tb]; i != SPATIAL_INVALID_SLOT; i = g_monster_tile_next[i]) {
+            if (world->monster_x[i] == ux && world->monster_y[i] == uy &&
+                world->monster_z[i] == (uint8_t)z) {
+                Monster* m = &world->monsters[i];
+                if (m->active && m->z == z) {
+                    if (slot_out) *slot_out = (int)i;
+                    return m;
+                }
+            }
+        }
+        return 0;
+    }
+    for (int mw = 0; mw < MONSTER_MASK_WORDS; ++mw) {
+        uint64_t mmask = world->monster_floor_mask[z][mw];
+        while (mmask) {
+            int i = (mw << 6) + ctz64(mmask);
+            mmask &= mmask - 1u;
+            if (world->monster_x[i] == ux && world->monster_y[i] == uy) {
+                Monster* m = &world->monsters[i];
+                if (m->active && m->z == z) {
+                    if (slot_out) *slot_out = i;
+                    return m;
+                }
+            }
         }
     }
     return 0;
@@ -9687,24 +12636,25 @@ static void apply_combat_damage_at(GameSession* attacker, int x, int y, int z,
     GameSession* victim_p = find_player_at(attacker->world, x, y, z);
     if (victim_p && victim_p != attacker) {
         if (pvp_combat_allowed(attacker, victim_p)) {
-            apply_player_damage_from(victim_p, attacker, damage, now);
+            apply_player_damage_from(victim_p, attacker, damage, now, 1);
         }
         return;
     }
     int mslot = -1;
     Monster* victim_m = find_monster_at(attacker->world, x, y, z, &mslot);
     if (victim_m) {
+        ai_director_on_player_attack_monster(attacker, victim_m, now);
         uint32_t dealt = damage < victim_m->health ? damage : victim_m->health;
-        uint32_t recorded = victim_m->damage_by_slot[attacker->slot];
-        victim_m->damage_by_slot[attacker->slot] =
-            dealt > 0xFFFFFFFFu - recorded ? 0xFFFFFFFFu : recorded + dealt;
+        monster_add_damage(victim_m, attacker->slot, dealt);
         victim_m->next_ai_ms = now;
-        if (victim_m->target_slot == 0xFF) {
+        monster_invalidate_due(attacker->world, mslot);
+        if (victim_m->target_slot == NO_SESSION_SLOT) {
             victim_m->target_slot = attacker->slot;
         } else if (victim_m->target_slot != attacker->slot) {
             const MonsterDefinition* vm_def = victim_m->definition ? victim_m->definition : monster_catalog_fallback();
             if (vm_def && vm_def->strategy[2] > 0 &&
-                victim_m->damage_by_slot[attacker->slot] > victim_m->damage_by_slot[victim_m->target_slot]) {
+                monster_get_damage(victim_m, attacker->slot) >
+                monster_get_damage(victim_m, victim_m->target_slot)) {
                 victim_m->target_slot = attacker->slot;
             }
         }
@@ -9749,7 +12699,7 @@ static int create_ground_field(GameSession* caster, uint16_t x, uint16_t y, uint
         FloorItem* fi = &world->floor_items[i];
         if (fi->x == x && fi->y == y && fi->z == z) {
             uint16_t tid = fi->item.type;
-            if ((tid >= 2118 && tid <= 2130) || (tid >= 1487 && tid <= 1510)) {
+            if (tid >= 2118 && tid <= 2135) {
                 floor_remove_world(world, i);
                 break;
             }
@@ -9774,6 +12724,7 @@ static int create_ground_field(GameSession* caster, uint16_t x, uint16_t y, uint
             p->burn_ticks = 5;
             p->burn_damage = 10;
             p->next_burn_ms = now + 3000;
+            world_invalidate_session_due(world, p->slot);
         }
         int mslot = -1;
         Monster* m = find_monster_at(world, x, y, z, &mslot);
@@ -9781,6 +12732,7 @@ static int create_ground_field(GameSession* caster, uint16_t x, uint16_t y, uint
             m->burn_ticks = 5;
             m->burn_damage = 10;
             m->next_burn_ms = now + 3000;
+            monster_invalidate_due(world, mslot);
         }
     } else if (field_id == 2121) { /* poison field */
         apply_combat_damage_at(caster, x, y, z, 20, now);
@@ -9789,6 +12741,7 @@ static int create_ground_field(GameSession* caster, uint16_t x, uint16_t y, uint
             p->poison_ticks = 8;
             p->poison_damage = 5;
             p->next_poison_ms = now + 4000;
+            world_invalidate_session_due(world, p->slot);
         }
         int mslot = -1;
         Monster* m = find_monster_at(world, x, y, z, &mslot);
@@ -9796,6 +12749,7 @@ static int create_ground_field(GameSession* caster, uint16_t x, uint16_t y, uint
             m->poison_ticks = 8;
             m->poison_damage = 5;
             m->next_poison_ms = now + 4000;
+            monster_invalidate_due(world, mslot);
         }
     } else if (field_id == 2122) { /* energy field */
         apply_combat_damage_at(caster, x, y, z, 30, now);
@@ -9804,6 +12758,7 @@ static int create_ground_field(GameSession* caster, uint16_t x, uint16_t y, uint
             p->energy_ticks = 4;
             p->energy_damage = 25;
             p->next_energy_ms = now + 2500;
+            world_invalidate_session_due(world, p->slot);
         }
         int mslot = -1;
         Monster* m = find_monster_at(world, x, y, z, &mslot);
@@ -9811,6 +12766,7 @@ static int create_ground_field(GameSession* caster, uint16_t x, uint16_t y, uint
             m->energy_ticks = 4;
             m->energy_damage = 25;
             m->next_energy_ms = now + 2500;
+            monster_invalidate_due(world, mslot);
         }
     }
     return 1;
@@ -9946,7 +12902,7 @@ static void handle_use_item_ex(GameSession* s, NetMsgReader* r, uint32_t now)
             if (get_tile(s->world, to_x, to_y, to_z, &tile)) {
                 for (int i = 0; i < tile.count; ++i) {
                     uint16_t tid = tile.items[i].id;
-                    if ((tid >= 1487 && tid <= 1510) || (tid >= 2118 && tid <= 2135) || tid == 1497) {
+                    if (tid >= 2118 && tid <= 2135) {
                         transform_world_item(s->world, to_x, to_y, to_z, (uint8_t)i, tid, 0, now);
                         removed = 1;
                         break;
@@ -9957,7 +12913,7 @@ static void handle_use_item_ex(GameSession* s, NetMsgReader* r, uint32_t now)
                 for (int fi = 0; fi < s->world->floor_count; ++fi) {
                     if (floor_item_at(&s->world->floor_items[fi], to_x, to_y, to_z)) {
                         uint16_t tid = s->world->floor_items[fi].item.type;
-                        if ((tid >= 1487 && tid <= 1510) || (tid >= 2118 && tid <= 2135) || tid == 1497) {
+                        if (tid >= 2118 && tid <= 2135) {
                             floor_remove(s, fi);
                             removed = 1;
                             break;
@@ -9996,10 +12952,12 @@ static void handle_use_item_ex(GameSession* s, NetMsgReader* r, uint32_t now)
                 broadcast_speed(target_player);
                 send_icons(target_player);
                 register_pvp_combat(s, target_player, now);
+                world_invalidate_session_due(target_player->world, target_player->slot);
             } else if (target_monster) {
                 const MonsterDefinition* tm_type = target_monster->definition ? target_monster->definition : monster_catalog_fallback();
                 if (!tm_type || !tm_type->immune_paralyze) {
                     target_monster->paralyze_until_ms = now + 20000u;
+                    monster_invalidate_due(s->world, (int)(target_monster - s->world->monsters));
                 }
             }
         }
@@ -10067,7 +13025,7 @@ static void handle_use_item_ex(GameSession* s, NetMsgReader* r, uint32_t now)
         else if (source_id == 3177) {
             int mslot = -1;
             Monster* target_m = find_monster_at(s->world, to_x, to_y, to_z, &mslot);
-            if (!target_m || target_m->master_slot != 0xFF || target_m->master_monster_slot != 0xFF) {
+            if (!target_m || target_m->master_slot != NO_SESSION_SLOT || target_m->master_monster_slot != NO_MONSTER_SLOT) {
                 send_text(s, MESSAGE_EVENT_DEFAULT, "You cannot convince this creature.");
                 return;
             }
@@ -10102,7 +13060,7 @@ static void handle_use_item_ex(GameSession* s, NetMsgReader* r, uint32_t now)
                 target_m->home_index = MONSTER_HOME_NONE;
             }
             target_m->master_slot = s->slot;
-            target_m->target_slot = 0xFF;
+            target_m->target_slot = NO_SESSION_SLOT;
             target_m->summon_target_id = s->attack_target_id;
             s->mana = (uint16_t)(s->mana - mdef->summon_cost);
             send_stats(s);
@@ -10206,7 +13164,7 @@ static void handle_use_item_ex(GameSession* s, NetMsgReader* r, uint32_t now)
                         const MonsterDefinition* scarab = monster_catalog_find_race(83);
                         if (scarab && tile_is_walkable(s->world, to_x, to_y, to_z) &&
                             !tile_has_creature(s->world, to_x, to_y, to_z)) {
-                            initialize_monster_at(s->world, (uint8_t)sm, scarab,
+                            initialize_monster_at(s->world, (uint16_t)sm, scarab,
                                                   (uint16_t)to_x, (uint16_t)to_y, (uint8_t)to_z,
                                                   MONSTER_HOME_NONE, now);
                         }
@@ -10729,8 +13687,10 @@ static void handle_use_item_ex(GameSession* s, NetMsgReader* r, uint32_t now)
                 return;
             }
 
-            /* Check if poured on fire field (2118..2120, 1487..1496) */
-            int is_fire = (target_id >= 2118 && target_id <= 2120) || (target_id >= 1487 && target_id <= 1496);
+            /* Check if poured on fire field (2118..2120, 2123..2125, 2131..2133) */
+            int is_fire = (target_id >= 2118 && target_id <= 2120) ||
+                          (target_id >= 2123 && target_id <= 2125) ||
+                          (target_id >= 2131 && target_id <= 2133);
             if (is_fire && src_fluid == 1 /* water */) {
                 if (has_dst_ground) {
                     if (dst_ground.floor_index >= 0) {
@@ -10910,10 +13870,10 @@ static void handle_look(GameSession* s, NetMsgReader* r)
             case 2:  voc_str = "a paladin"; break;
             case 3:  voc_str = "a sorcerer"; break;
             case 4:  voc_str = "a druid"; break;
-            case 11: voc_str = "an elite knight"; break;
-            case 12: voc_str = "a royal paladin"; break;
-            case 13: voc_str = "a master sorcerer"; break;
-            case 14: voc_str = "an elder druid"; break;
+            case 5:  voc_str = "an elite knight"; break;
+            case 6:  voc_str = "a royal paladin"; break;
+            case 7:  voc_str = "a master sorcerer"; break;
+            case 8:  voc_str = "an elder druid"; break;
             default: break;
             }
             int female = subject->looktype >= 136 && subject->looktype <= 142;
@@ -11079,11 +14039,11 @@ static void apply_edited_text(GameSession* s, uint32_t window_id, const char* te
 
 static void cancel_trade(GameSession* s)
 {
-    if (!s || s->trade_partner_slot == 0xFF) {
+    if (!s || s->trade_partner_slot == NO_SESSION_SLOT) {
         return;
     }
-    uint8_t partner_slot = s->trade_partner_slot;
-    s->trade_partner_slot = 0xFF;
+    uint16_t partner_slot = s->trade_partner_slot;
+    s->trade_partner_slot = NO_SESSION_SLOT;
     s->trade_state = 0;
     s->trade_count = 0;
 
@@ -11095,7 +14055,7 @@ static void cancel_trade(GameSession* s)
     if (partner_slot < s->world->session_count) {
         GameSession* partner = &s->world->sessions[partner_slot];
         if (partner->active && partner->logged_in && partner->trade_partner_slot == s->slot) {
-            partner->trade_partner_slot = 0xFF;
+            partner->trade_partner_slot = NO_SESSION_SLOT;
             partner->trade_state = 0;
             partner->trade_count = 0;
             NetMsgWriter pw;
@@ -11138,7 +14098,7 @@ static void handle_trade_request(GameSession* s, NetMsgReader* r)
         send_text(s, MESSAGE_EVENT_DEFAULT, "You are too far away.");
         return;
     }
-    if (partner->trade_partner_slot != 0xFF && partner->trade_partner_slot != s->slot) {
+    if (partner->trade_partner_slot != NO_SESSION_SLOT && partner->trade_partner_slot != s->slot) {
         send_text(s, MESSAGE_EVENT_DEFAULT, "This player is already trading.");
         return;
     }
@@ -11231,6 +14191,8 @@ static void handle_trade_look(GameSession* s, NetMsgReader* r)
     }
 }
 
+static void ai_director_on_trade_completed(GameSession* a, GameSession* b, uint32_t now);
+
 static void handle_trade_accept(GameSession* s)
 {
     if (s->trade_partner_slot >= s->world->session_count) {
@@ -11274,11 +14236,13 @@ static void handle_trade_accept(GameSession* s)
 
         if (s->trade_count > 0) {
             NetMsgWriter w;
+            out_begin(&w);
             inventory_take(&s->inventory, &w, s->trade_from_x, s->trade_from_y, s->trade_from_z,
                            s->trade_item.type, s->trade_item.subtype ? s->trade_item.subtype : 1, &taken_s);
         }
         if (partner->trade_count > 0) {
             NetMsgWriter w;
+            out_begin(&w);
             inventory_take(&partner->inventory, &w, partner->trade_from_x, partner->trade_from_y, partner->trade_from_z,
                            partner->trade_item.type, partner->trade_item.subtype ? partner->trade_item.subtype : 1, &taken_p);
         }
@@ -11294,11 +14258,11 @@ static void handle_trade_accept(GameSession* s)
             }
         }
 
-        s->trade_partner_slot = 0xFF;
+        s->trade_partner_slot = NO_SESSION_SLOT;
         s->trade_state = 0;
         s->trade_count = 0;
 
-        partner->trade_partner_slot = 0xFF;
+        partner->trade_partner_slot = NO_SESSION_SLOT;
         partner->trade_state = 0;
         partner->trade_count = 0;
 
@@ -11319,6 +14283,7 @@ static void handle_trade_accept(GameSession* s)
         nmw_u8(&wp, SERVER_TRADE_CLOSE);
         out_send(partner, &wp);
         send_text(partner, MESSAGE_EVENT_DEFAULT, "Trade acknowledged.");
+        ai_director_on_trade_completed(s, partner, net_now_ms());
     }
 }
 
@@ -11372,7 +14337,7 @@ static int channel_available(GameSession* s, uint16_t id, char* name, size_t cap
     }
     GameSession* owner = private_channel_owner(s->world, id);
     if (!owner || (owner != s &&
-                   !(owner->private_invited_mask & ((uint64_t)1 << s->slot)))) {
+                   !(owner->private_invited_mask & slot_bit(s->slot)))) {
         return 0;
     }
     private_channel_name(owner, name, cap);
@@ -11388,11 +14353,14 @@ static int channel_joined(const GameSession* s, uint16_t id)
     if (owner_slot == s->slot) {
         return s->owns_private_channel;
     }
-    return owner_slot < 64 && ((s->private_joined_mask >> owner_slot) & 1);
+    return owner_slot < MAX_GAME_SESSIONS && (bool)(s->private_joined_mask & slot_bit((uint16_t)owner_slot));
 }
 
 static void send_close_channel(GameSession* s, uint16_t id)
 {
+    if (!has_client_transport(s) || !s->logged_in) {
+        return;
+    }
     NetMsgWriter w;
     out_begin(&w);
     nmw_u8(&w, SERVER_CLOSE_CHANNEL);
@@ -11406,7 +14374,7 @@ static void close_private_channel(GameSession* owner)
         return;
     }
     uint16_t id = (uint16_t)(CHANNEL_FIRST_PRIVATE + owner->slot);
-    uint64_t bit = (uint64_t)1 << owner->slot;
+    PlayerMask bit = slot_bit(owner->slot);
     for (int i = 0; i < owner->world->session_count; ++i) {
         GameSession* member = &owner->world->sessions[i];
         if (member != owner && (member->private_joined_mask & bit)) {
@@ -11417,20 +14385,25 @@ static void close_private_channel(GameSession* owner)
         }
     }
     owner->owns_private_channel = 0;
-    owner->private_invited_mask = 0;
+    owner->private_invited_mask = pmask_zero();
 }
 
 /* Drop every channel membership of a player leaving the world. */
 static void leave_all_channels(GameSession* s)
 {
     close_private_channel(s);
-    uint64_t bit = (uint64_t)1 << s->slot;
-    for (int i = 0; i < s->world->session_count; ++i) {
-        GameSession* other = &s->world->sessions[i];
-        other->private_invited_mask &= ~bit;
+    if (g_human_transport_word_mask && s->world) {
+        PlayerMask bit = slot_bit(s->slot);
+        PlayerMask hmask = s->world->human_transport_mask;
+        while (hmask) {
+            int i = ctz64(hmask);
+            hmask &= hmask - 1u;
+            GameSession* other = &s->world->sessions[i];
+            other->private_invited_mask &= ~bit;
+        }
     }
     s->joined_channels_mask = 0;
-    s->private_joined_mask = 0;
+    s->private_joined_mask = pmask_zero();
 }
 
 /* 0x97 -> 0xAB: CipSoft SendChannels() lists "Private Chat Channel" (0xFFFF)
@@ -11469,8 +14442,9 @@ static void handle_open_channel(GameSession* s, NetMsgReader* r)
     }
     if (channel_id < CHANNEL_FIRST_PRIVATE) {
         s->joined_channels_mask |= (uint8_t)(1u << channel_id);
-    } else if (channel_id - CHANNEL_FIRST_PRIVATE != s->slot) {
-        s->private_joined_mask |= (uint64_t)1 << (channel_id - CHANNEL_FIRST_PRIVATE);
+    } else if (channel_id - CHANNEL_FIRST_PRIVATE != s->slot &&
+               channel_id - CHANNEL_FIRST_PRIVATE < MAX_GAME_SESSIONS) {
+        s->private_joined_mask |= slot_bit((uint16_t)(channel_id - CHANNEL_FIRST_PRIVATE));
     }
     NetMsgWriter w;
     out_begin(&w);
@@ -11490,8 +14464,8 @@ static void handle_close_channel(GameSession* s, NetMsgReader* r)
         s->joined_channels_mask &= (uint8_t)~(1u << channel_id);
     } else if (channel_id - CHANNEL_FIRST_PRIVATE == s->slot) {
         close_private_channel(s);
-    } else if (channel_id - CHANNEL_FIRST_PRIVATE < 64) {
-        s->private_joined_mask &= ~((uint64_t)1 << (channel_id - CHANNEL_FIRST_PRIVATE));
+    } else if (channel_id - CHANNEL_FIRST_PRIVATE < MAX_GAME_SESSIONS) {
+        s->private_joined_mask &= ~slot_bit((uint16_t)(channel_id - CHANNEL_FIRST_PRIVATE));
     }
 }
 
@@ -11503,7 +14477,7 @@ static void handle_create_channel(GameSession* s)
         return;
     }
     s->owns_private_channel = 1;
-    s->private_invited_mask = 0;
+    s->private_invited_mask = pmask_zero();
     char name[48];
     private_channel_name(s, name, sizeof(name));
     NetMsgWriter w;
@@ -11534,7 +14508,7 @@ static void handle_channel_invite(GameSession* s, NetMsgReader* r, int invite)
         return;
     }
     char msg[128];
-    uint64_t target_bit = (uint64_t)1 << target->slot;
+    PlayerMask target_bit = slot_bit(target->slot);
     if (invite) {
         if (s->private_invited_mask & target_bit) {
             snprintf(msg, sizeof(msg), "%s has already been invited.", target->name);
@@ -11555,7 +14529,7 @@ static void handle_channel_invite(GameSession* s, NetMsgReader* r, int invite)
         return;
     }
     s->private_invited_mask &= ~target_bit;
-    uint64_t owner_bit = (uint64_t)1 << s->slot;
+    PlayerMask owner_bit = slot_bit(s->slot);
     if (target->private_joined_mask & owner_bit) {
         target->private_joined_mask &= ~owner_bit;
         send_close_channel(target, (uint16_t)(CHANNEL_FIRST_PRIVATE + s->slot));
@@ -11589,10 +14563,22 @@ static void handle_open_privatelog(GameSession* s, NetMsgReader* r)
 
 static GameSession* player_by_creature_id(GameWorld* world, uint32_t id)
 {
-    if (!world || id == 0) return 0;
-    for (int i = 0; i < world->session_count; ++i) {
+    if (!world || id < 0x10000001u || id >= 0x40000000u) return 0;
+    uint32_t h = id & (PLAYER_ID_HINT_SIZE - 1u);
+    uint16_t hint = world->player_slot_hint[h];
+    if (hint < world->session_count) {
+        GameSession* p = &world->sessions[hint];
+        if (p->active && p->logged_in && p->creature_id == id) {
+            return p;
+        }
+    }
+    PlayerMask pmask = world->logged_in_mask;
+    while (pmask) {
+        int i = ctz64(pmask);
+        pmask &= pmask - 1u;
         GameSession* player = &world->sessions[i];
         if (player->active && player->logged_in && player->creature_id == id) {
+            world->player_slot_hint[h] = (uint16_t)i;
             return player;
         }
     }
@@ -11606,13 +14592,30 @@ static int is_player_online_by_creature_id(GameWorld* world, uint32_t id)
 
 static Monster* monster_by_id(GameWorld* world, uint32_t id, int* slot)
 {
-    for (int i = 0; i < MAX_MONSTERS; ++i) {
-        Monster* monster = &world->monsters[i];
-        if (monster->active && monster->id == id) {
-            if (slot) {
-                *slot = i;
+    if (!world || id < 0x40000001u || id >= 0x80000000u ||
+        (id >= 0x40010000u && id < 0x40020000u)) {
+        return 0;
+    }
+    uint32_t h = id & (MONSTER_ID_HINT_SIZE - 1u);
+    uint16_t hint = world->monster_slot_hint[h];
+    if (hint < MAX_MONSTERS && world->monsters[hint].active &&
+        world->monsters[hint].id == id) {
+        if (slot) *slot = (int)hint;
+        return &world->monsters[hint];
+    }
+    for (int mw = 0; mw < MONSTER_MASK_WORDS; ++mw) {
+        uint64_t mmask = world->monster_active_mask[mw];
+        while (mmask) {
+            int i = (mw << 6) + ctz64(mmask);
+            mmask &= mmask - 1u;
+            Monster* monster = &world->monsters[i];
+            if (monster->active && monster->id == id) {
+                world->monster_slot_hint[h] = (uint16_t)i;
+                if (slot) {
+                    *slot = i;
+                }
+                return monster;
             }
-            return monster;
         }
     }
     return 0;
@@ -11620,9 +14623,10 @@ static Monster* monster_by_id(GameWorld* world, uint32_t id, int* slot)
 
 static Npc* npc_by_id(GameWorld* world, uint32_t id)
 {
-    if (!world || id == 0) return 0;
-    for (uint16_t i = 0; i < world->npc_count; ++i) {
-        Npc* npc = &world->npcs[i];
+    if (!world || id < 0x40010000u) return 0;
+    uint32_t idx = id - 0x40010000u;
+    if (idx < world->npc_count) {
+        Npc* npc = &world->npcs[idx];
         if (npc->active && npc->id == id) {
             return npc;
         }
@@ -11632,6 +14636,7 @@ static Npc* npc_by_id(GameWorld* world, uint32_t id)
 
 static void send_cancel_target(GameSession* s)
 {
+    if (!has_client_transport(s)) return;
     NetMsgWriter w;
     out_begin(&w);
     nmw_u8(&w, SERVER_CANCEL_TARGET);
@@ -11643,6 +14648,10 @@ static void clear_target(GameSession* s, int notify)
     int had_target = (s->attack_target_id != 0 || s->follow_target_id != 0);
     s->attack_target_id = 0;
     s->follow_target_id = 0;
+    if (s->is_bot) {
+        s->walk_count = 0;
+        s->bot_cached_path_target_id = 0;
+    }
     if (notify && (had_target || s->active)) {
         send_cancel_target(s);
     }
@@ -11712,10 +14721,13 @@ static void handle_fight_modes(GameSession* s, NetMsgReader* r, uint32_t now)
     }
 }
 
-static void broadcast_party_message(GameWorld* world, uint8_t leader_slot, const char* msg)
+static void broadcast_party_message(GameWorld* world, uint16_t leader_slot, const char* msg)
 {
-    if (!world || !msg || leader_slot >= world->session_count) return;
-    for (int i = 0; i < world->session_count; ++i) {
+    if (!g_human_transport_word_mask || !world || !msg || leader_slot >= world->session_count) return;
+    PlayerMask hmask = world->human_transport_mask;
+    while (hmask) {
+        int i = ctz64(hmask);
+        hmask &= hmask - 1u;
         GameSession* other = &world->sessions[i];
         if (other->active && other->logged_in && other->party_leader_slot == leader_slot) {
             send_text(other, MESSAGE_EVENT_DEFAULT, msg);
@@ -11727,33 +14739,51 @@ static void leave_party_internal(GameSession* s)
 {
     if (!s || !s->world) return;
     GameWorld* world = s->world;
+    PlayerMask self_bit = slot_bit(s->slot);
 
-    for (int i = 0; i < world->session_count; ++i) {
-        GameSession* other = &world->sessions[i];
-        other->party_invites_mask &= ~slot_bit(s->slot);
-        other->party_invited_by_mask &= ~slot_bit(s->slot);
+    PlayerMask inv_out = s->party_invites_mask;
+    while (inv_out) {
+        int i = ctz64(inv_out);
+        inv_out &= inv_out - 1u;
+        if (i < world->session_count) {
+            world->sessions[i].party_invited_by_mask &= ~self_bit;
+        }
     }
-    s->party_invites_mask = 0;
-    s->party_invited_by_mask = 0;
+    PlayerMask inv_in = s->party_invited_by_mask;
+    while (inv_in) {
+        int i = ctz64(inv_in);
+        inv_in &= inv_in - 1u;
+        if (i < world->session_count) {
+            world->sessions[i].party_invites_mask &= ~self_bit;
+        }
+    }
+    s->party_invites_mask = pmask_zero();
+    s->party_invited_by_mask = pmask_zero();
 
-    if (s->party_leader_slot == 0xFF) {
+    if (s->party_leader_slot == NO_SESSION_SLOT) {
         return;
     }
 
     if (s->party_leader_slot == s->slot) {
-        uint8_t new_leader_slot = 0xFF;
+        uint16_t new_leader_slot = NO_SESSION_SLOT;
         int other_members = 0;
-        for (int i = 0; i < world->session_count; ++i) {
+        PlayerMask pmask = world->logged_in_mask;
+        while (pmask) {
+            int i = ctz64(pmask);
+            pmask &= pmask - 1u;
             GameSession* other = &world->sessions[i];
             if (other != s && other->active && other->logged_in && other->party_leader_slot == s->slot) {
-                if (new_leader_slot == 0xFF) {
-                    new_leader_slot = (uint8_t)i;
+                if (new_leader_slot == NO_SESSION_SLOT) {
+                    new_leader_slot = (uint16_t)i;
                 }
                 other_members++;
             }
         }
-        if (other_members >= 2 && new_leader_slot != 0xFF) {
-            for (int i = 0; i < world->session_count; ++i) {
+        if (other_members >= 2 && new_leader_slot != NO_SESSION_SLOT) {
+            pmask = world->logged_in_mask;
+            while (pmask) {
+                int i = ctz64(pmask);
+                pmask &= pmask - 1u;
                 GameSession* other = &world->sessions[i];
                 if (other->active && other->logged_in && other->party_leader_slot == s->slot) {
                     other->party_leader_slot = new_leader_slot;
@@ -11762,20 +14792,26 @@ static void leave_party_internal(GameSession* s)
             broadcast_party_message(world, new_leader_slot, "Party leadership has been transferred.");
         } else {
             broadcast_party_message(world, s->slot, "The party has been disbanded.");
-            for (int i = 0; i < world->session_count; ++i) {
+            pmask = world->logged_in_mask;
+            while (pmask) {
+                int i = ctz64(pmask);
+                pmask &= pmask - 1u;
                 GameSession* other = &world->sessions[i];
                 if (other != s && other->active && other->logged_in && other->party_leader_slot == s->slot) {
-                    other->party_leader_slot = 0xFF;
+                    other->party_leader_slot = NO_SESSION_SLOT;
                     other->party_shared_exp = 0;
                 }
             }
         }
     } else {
-        uint8_t leader_slot = s->party_leader_slot;
-        s->party_leader_slot = 0xFF;
+        uint16_t leader_slot = s->party_leader_slot;
+        s->party_leader_slot = NO_SESSION_SLOT;
         s->party_shared_exp = 0;
         int remaining_members = 0;
-        for (int i = 0; i < world->session_count; ++i) {
+        PlayerMask pmask = world->logged_in_mask;
+        while (pmask) {
+            int i = ctz64(pmask);
+            pmask &= pmask - 1u;
             GameSession* other = &world->sessions[i];
             if (other->active && other->logged_in && other->party_leader_slot == leader_slot) {
                 remaining_members++;
@@ -11788,14 +14824,14 @@ static void leave_party_internal(GameSession* s)
         }
         if (remaining_members <= 1 && leader_slot < world->session_count) {
             GameSession* leader = &world->sessions[leader_slot];
-            if (leader->party_invites_mask == 0) {
-                leader->party_leader_slot = 0xFF;
+            if (!leader->party_invites_mask) {
+                leader->party_leader_slot = NO_SESSION_SLOT;
                 leader->party_shared_exp = 0;
                 send_text(leader, MESSAGE_EVENT_DEFAULT, "The party has been disbanded.");
             }
         }
     }
-    s->party_leader_slot = 0xFF;
+    s->party_leader_slot = NO_SESSION_SLOT;
     s->party_shared_exp = 0;
     broadcast_party_shields(world);
 }
@@ -11811,17 +14847,17 @@ static void handle_party_invite(GameSession* s, NetMsgReader* r)
         return;
     }
 
-    if (target->party_leader_slot != 0xFF) {
+    if (target->party_leader_slot != NO_SESSION_SLOT) {
         send_text(s, MESSAGE_FAILURE, "This player is already in a party.");
         return;
     }
 
-    if (s->party_leader_slot != 0xFF && s->party_leader_slot != s->slot) {
+    if (s->party_leader_slot != NO_SESSION_SLOT && s->party_leader_slot != s->slot) {
         send_text(s, MESSAGE_FAILURE, "Only the party leader can invite players.");
         return;
     }
 
-    if (s->party_leader_slot == 0xFF) {
+    if (s->party_leader_slot == NO_SESSION_SLOT) {
         s->party_leader_slot = s->slot;
         s->party_shared_exp = 0;
     }
@@ -11883,8 +14919,8 @@ static void handle_party_revoke(GameSession* s, NetMsgReader* r)
             member_count++;
         }
     }
-    if (member_count == 0 && s->party_invites_mask == 0) {
-        s->party_leader_slot = 0xFF;
+    if (member_count == 0 && !s->party_invites_mask) {
+        s->party_leader_slot = NO_SESSION_SLOT;
         s->party_shared_exp = 0;
     }
 
@@ -11924,7 +14960,7 @@ static void handle_party_pass(GameSession* s, NetMsgReader* r)
 
 static void handle_party_leave(GameSession* s)
 {
-    if (s->party_leader_slot == 0xFF) return;
+    if (s->party_leader_slot == NO_SESSION_SLOT) return;
     leave_party_internal(s);
 }
 
@@ -11996,6 +15032,20 @@ static void handle_vip_remove(GameSession* s, NetMsgReader* r)
     }
 }
 
+static void wake_owned_assist_bots(GameSession* owner, uint32_t now)
+{
+    if (!owner || !owner->world) return;
+    for (int i = 0; i < owner->world->session_count; ++i) {
+        GameSession* bot = &owner->world->sessions[i];
+        if (bot->active && bot->logged_in && bot->is_bot &&
+            bot->bot_mode == PLAYER_BOT_FOLLOW &&
+            bot->bot_owner_id == owner->creature_id) {
+            bot->bot_next_think_ms = now;
+            world_invalidate_session_due(bot->world, bot->slot);
+        }
+    }
+}
+
 static void handle_attack(GameSession* s, NetMsgReader* r, uint32_t now)
 {
     uint32_t id = nmr_u32(r);
@@ -12012,9 +15062,11 @@ static void handle_attack(GameSession* s, NetMsgReader* r, uint32_t now)
     }
     if (!valid) {
         clear_target(s, 1);
+        wake_owned_assist_bots(s, now);
         return;
     }
     if (player && secure_mode_blocks(s, player, 1)) {
+        wake_owned_assist_bots(s, now);
         return;
     }
     s->walk_count = 0;
@@ -12029,7 +15081,10 @@ static void handle_attack(GameSession* s, NetMsgReader* r, uint32_t now)
         if (pvp_combat_allowed(s, player)) {
             register_pvp_combat(s, player, now);
         }
+    } else if (monster) {
+        ai_director_on_player_attack_monster(s, monster, now);
     }
+    wake_owned_assist_bots(s, now);
 }
 
 static int positions_in_attack_range(int ax, int ay, int az,
@@ -12041,101 +15096,580 @@ static int positions_in_attack_range(int ax, int ay, int az,
     return distance > 0 && distance <= range;
 }
 
-static int chase_next_direction(GameSession* s, int target_x, int target_y,
-                                int target_z, uint8_t range,
-                                uint8_t* result_dir)
+enum {
+    CHASE_CELL_BLOCKED  = 1,
+    CHASE_CELL_WALKABLE = 2,
+    CHASE_CELL_VISITED  = 3,
+    CHASE_CELL_POCKET   = 4
+};
+
+static int chase_path_directions(GameSession* s, int target_x, int target_y,
+                                 int target_z, uint8_t range, uint32_t now,
+                                 uint8_t* result_dirs, uint8_t result_capacity,
+                                 uint8_t* result_count)
 {
-    static const uint8_t directions[8] = {
-        DIR_NORTH, DIR_EAST, DIR_SOUTH, DIR_WEST,
-        DIR_SOUTHWEST, DIR_SOUTHEAST, DIR_NORTHWEST, DIR_NORTHEAST
+    static const int8_t kDirDx[8] = { 0, 1, 0, -1, -1, 1, -1, 1 };
+    static const int8_t kDirDy[8] = { -1, 0, 1, 0, 1, 1, -1, -1 };
+    static const uint8_t kOrderedDirs[9][8] = {
+        { DIR_NORTH, DIR_WEST, DIR_EAST, DIR_SOUTH, DIR_NORTHWEST, DIR_NORTHEAST, DIR_SOUTHWEST, DIR_SOUTHEAST },
+        { DIR_NORTH, DIR_EAST, DIR_WEST, DIR_SOUTH, DIR_NORTHWEST, DIR_NORTHEAST, DIR_SOUTHWEST, DIR_SOUTHEAST },
+        { DIR_NORTH, DIR_EAST, DIR_WEST, DIR_SOUTH, DIR_NORTHEAST, DIR_NORTHWEST, DIR_SOUTHEAST, DIR_SOUTHWEST },
+        { DIR_WEST, DIR_NORTH, DIR_SOUTH, DIR_EAST, DIR_NORTHWEST, DIR_SOUTHWEST, DIR_NORTHEAST, DIR_SOUTHEAST },
+        { DIR_NORTH, DIR_EAST, DIR_SOUTH, DIR_WEST, DIR_SOUTHWEST, DIR_SOUTHEAST, DIR_NORTHWEST, DIR_NORTHEAST },
+        { DIR_EAST, DIR_NORTH, DIR_SOUTH, DIR_WEST, DIR_NORTHEAST, DIR_SOUTHEAST, DIR_NORTHWEST, DIR_SOUTHWEST },
+        { DIR_SOUTH, DIR_WEST, DIR_EAST, DIR_NORTH, DIR_SOUTHWEST, DIR_NORTHWEST, DIR_SOUTHEAST, DIR_NORTHEAST },
+        { DIR_SOUTH, DIR_EAST, DIR_WEST, DIR_NORTH, DIR_SOUTHWEST, DIR_SOUTHEAST, DIR_NORTHWEST, DIR_NORTHEAST },
+        { DIR_SOUTH, DIR_EAST, DIR_WEST, DIR_NORTH, DIR_SOUTHEAST, DIR_SOUTHWEST, DIR_NORTHEAST, DIR_NORTHWEST }
     };
-    if (!result_dir || target_z != s->z) {
+    if (!result_dirs || result_capacity == 0 || !result_count ||
+        target_z != s->z) {
+        return 0;
+    }
+    *result_count = 0;
+    uint32_t path_started_us = s->is_bot ? perf_now_us() : 0u;
+    uint32_t visited_nodes = 0;
+    int found_path = 0;
+
+    const GameWorld* world = s->world;
+    const int pz_block = is_player_pz_locked(s, now);
+    const int base_x = (int)s->x - 8;
+    const int base_y = (int)s->y - 6;
+    const uint16_t start = (uint16_t)((6 << 5) | 8);
+
+    int gx_min = target_x - (int)range;
+    int gx_max = target_x + (int)range;
+    int gy_min = target_y - (int)range;
+    int gy_max = target_y + (int)range;
+    if (gx_min < base_x) gx_min = base_x;
+    if (gx_max > base_x + VIEWPORT_WIDTH - 1) gx_max = base_x + VIEWPORT_WIDTH - 1;
+    if (gy_min < base_y) gy_min = base_y;
+    if (gy_max > base_y + VIEWPORT_HEIGHT - 1) gy_max = base_y + VIEWPORT_HEIGHT - 1;
+    if (gx_min > gx_max || gy_min > gy_max) {
+        if (s->is_bot) {
+            perf_add(PERF_PLAYER_BOT_PATHFIND, perf_now_us() - path_started_us);
+            perf_add_bot_bfs(0, 0);
+        }
         return 0;
     }
 
-    memset(g_chase_visited, 0, sizeof(g_chase_visited));
-    memset(g_chase_first_dir, 0xFF, sizeof(g_chase_first_dir));
-    const uint16_t start = (uint16_t)(CHASE_RADIUS * CHASE_DIAMETER +
-                                      CHASE_RADIUS);
-    const GameWorld* world = s->world;
-    const int base_x = (int)s->x - CHASE_RADIUS;
-    const int base_y = (int)s->y - CHASE_RADIUS;
-    for (int i = 0; i < world->session_count; ++i) {
-        const GameSession* player = &world->sessions[i];
-        if (player->logged_in && player->z == s->z) {
-            int lx = (int)player->x - base_x;
-            int ly = (int)player->y - base_y;
-            if ((unsigned)lx < CHASE_DIAMETER && (unsigned)ly < CHASE_DIAMETER) {
-                g_chase_visited[ly * CHASE_DIAMETER + lx] = 1;
-            }
-        }
+    uint16_t cur_gen = ++g_chase_cur_gen;
+    if (cur_gen == 0) {
+        memset(g_chase_gen, 0, sizeof(g_chase_gen));
+        memset(g_chase_bucket_gen, 0, sizeof(g_chase_bucket_gen));
+        cur_gen = g_chase_cur_gen = 1;
     }
-    int npc_start = 0, npc_end = 0;
-    get_npc_x_range(world, s->z, base_x, base_x + CHASE_DIAMETER - 1, &npc_start, &npc_end);
-    for (int i = npc_start; i < npc_end; ++i) {
-        const Npc* npc = &world->npcs[i];
-        if (npc->active && npc->z == s->z) {
-            int lx = (int)npc->x - base_x;
-            int ly = (int)npc->y - base_y;
-            if ((unsigned)lx < CHASE_DIAMETER && (unsigned)ly < CHASE_DIAMETER) {
-                g_chase_visited[ly * CHASE_DIAMETER + lx] = 1;
-            }
-        }
-    }
-    for (int i = 0; i < MAX_MONSTERS; ++i) {
-        const Monster* monster = &world->monsters[i];
-        if (monster->active && monster->z == s->z) {
-            int lx = (int)monster->x - base_x;
-            int ly = (int)monster->y - base_y;
-            if ((unsigned)lx < CHASE_DIAMETER && (unsigned)ly < CHASE_DIAMETER) {
-                g_chase_visited[ly * CHASE_DIAMETER + lx] = 1;
-            }
-        }
-    }
-    uint16_t head = 0;
-    uint16_t tail = 0;
-    g_chase_queue[tail++] = start;
-    g_chase_visited[start] = 1;
 
-    while (head < tail) {
-        uint16_t node = g_chase_queue[head++];
-        int local_x = node % CHASE_DIAMETER;
-        int local_y = node / CHASE_DIAMETER;
-        int world_x = base_x + local_x;
-        int world_y = base_y + local_y;
-        if (node != start &&
-            positions_in_attack_range(world_x, world_y, s->z,
-                                      target_x, target_y, target_z, range)) {
-            *result_dir = g_chase_first_dir[node];
+    if (s->z < 16u) {
+        const PlayerMask* fmask = &world->player_floor_mask[s->z];
+        for (int pw = 0; pw < PLAYER_MASK_WORDS; ++pw) {
+            uint64_t w = fmask->w[pw];
+            while (w) {
+                int i = (pw << 6) + ctz64(w);
+                w &= w - 1u;
+                const GameSession* player = &world->sessions[i];
+                int lx = (int)player->x - base_x;
+                int ly = (int)player->y - base_y;
+                if ((unsigned)lx < VIEWPORT_WIDTH && (unsigned)ly < VIEWPORT_HEIGHT &&
+                    player->logged_in && player->z == s->z) {
+                    uint16_t idx = (uint16_t)((ly << 5) | lx);
+                    g_chase_gen[idx] = cur_gen;
+                    g_chase_state[idx] = CHASE_CELL_BLOCKED;
+                }
+            }
+        }
+        for (int mw = 0; mw < MONSTER_MASK_WORDS; ++mw) {
+            uint64_t mmask = world->monster_floor_mask[s->z][mw];
+            while (mmask) {
+                int i = (mw << 6) + ctz64(mmask);
+                mmask &= mmask - 1u;
+                const Monster* monster = &world->monsters[i];
+                int lx = (int)monster->x - base_x;
+                int ly = (int)monster->y - base_y;
+                if ((unsigned)lx < VIEWPORT_WIDTH && (unsigned)ly < VIEWPORT_HEIGHT &&
+                    monster->active && monster->z == s->z) {
+                    uint16_t idx = (uint16_t)((ly << 5) | lx);
+                    g_chase_gen[idx] = cur_gen;
+                    g_chase_state[idx] = CHASE_CELL_BLOCKED;
+                }
+            }
+        }
+    }
+    if (ai_window_may_have_npc(world, s->z, base_x, base_y,
+                               base_x + VIEWPORT_WIDTH - 1,
+                               base_y + VIEWPORT_HEIGHT - 1)) {
+        int npc_start = 0, npc_end = 0;
+        get_npc_x_range(world, s->z, base_x, base_x + VIEWPORT_WIDTH - 1, &npc_start, &npc_end);
+        for (int i = npc_start; i < npc_end; ++i) {
+            const Npc* npc = &world->npcs[i];
+            if (npc->active && npc->z == s->z) {
+                int lx = (int)npc->x - base_x;
+                int ly = (int)npc->y - base_y;
+                if ((unsigned)lx < VIEWPORT_WIDTH && (unsigned)ly < VIEWPORT_HEIGHT) {
+                    uint16_t idx = (uint16_t)((ly << 5) | lx);
+                    g_chase_gen[idx] = cur_gen;
+                    g_chase_state[idx] = CHASE_CELL_BLOCKED;
+                }
+            }
+        }
+    }
+
+    g_chase_gen[start] = cur_gen;
+    g_chase_state[start] = CHASE_CELL_VISITED;
+
+    /* Fast goal-ring feasibility gate: if every candidate tile in range of
+     * the target inside our viewport is blocked/occupied, no path exists. */
+    int has_valid_goal = 0;
+    for (int gy = gy_min; gy <= gy_max && !has_valid_goal; ++gy) {
+        int ly = gy - base_y;
+        for (int gx = gx_min; gx <= gx_max; ++gx) {
+            if (range > 0 && gx == target_x && gy == target_y) {
+                continue;
+            }
+            int lx = gx - base_x;
+            uint16_t idx = (uint16_t)((ly << 5) | lx);
+            if (idx == start) {
+                continue;
+            }
+            if (g_chase_gen[idx] == cur_gen) {
+                if (g_chase_state[idx] == CHASE_CELL_WALKABLE) {
+                    has_valid_goal = 1;
+                    break;
+                }
+                continue;
+            }
+            if ((pz_block && tile_is_protection_zone(world, gx, gy, s->z)) ||
+                !tile_walkable_for_creature(world, gx, gy, s->z)) {
+                g_chase_gen[idx] = cur_gen;
+                g_chase_state[idx] = CHASE_CELL_BLOCKED;
+                continue;
+            }
+            g_chase_gen[idx] = cur_gen;
+            g_chase_state[idx] = CHASE_CELL_WALKABLE;
+            has_valid_goal = 1;
+            break;
+        }
+    }
+    if (!has_valid_goal) {
+        if (s->is_bot) {
+            perf_add(PERF_PLAYER_BOT_PATHFIND, perf_now_us() - path_started_us);
+            perf_add_bot_bfs(0, 0);
+        }
+        return 0;
+    }
+
+    /* Stage 1: Exact Greedy Chebyshev Ray Fast-Path.
+     * Every step strictly decreases max(|dx|, |dy|) by 1 (preferring 1x-duration
+     * cardinal moves over 2x-duration diagonal moves).  If the ray reaches
+     * attack/follow range, its step count equals the Chebyshev lower bound
+     * h(start), so it is guaranteed shortest-path optimal without A* queue work.
+     * Any tile inspected here is cached in g_chase_state for Stage 2. */
+    {
+        uint8_t greedy_dirs[VIEWPORT_WIDTH];
+        uint8_t greedy_len = 0;
+        int cx = 8;
+        int cy = 6;
+        int ray_reached = 0;
+        for (int step = 0; step < VIEWPORT_WIDTH; ++step) {
+            int wx = base_x + cx;
+            int wy = base_y + cy;
+            int dx = target_x - wx;
+            int dy = target_y - wy;
+            int adx = dx < 0 ? -dx : dx;
+            int ady = dy < 0 ? -dy : dy;
+            int cdist = adx > ady ? adx : ady;
+            if (step > 0 &&
+                (range == 0 ? (cdist == 0) : (cdist > 0 && cdist <= (int)range))) {
+                ray_reached = 1;
+                break;
+            }
+            if (cdist == 0) {
+                break;
+            }
+            uint8_t cand[3];
+            int ncand = 0;
+            if (adx > ady) {
+                int pos_x = dx > 0;
+                cand[ncand++] = pos_x ? DIR_EAST : DIR_WEST;
+                if (dy != 0) {
+                    cand[ncand++] = dy > 0
+                        ? (pos_x ? DIR_SOUTHEAST : DIR_SOUTHWEST)
+                        : (pos_x ? DIR_NORTHEAST : DIR_NORTHWEST);
+                    if (adx - ady >= 2) {
+                        cand[ncand++] = dy > 0
+                            ? (pos_x ? DIR_NORTHEAST : DIR_NORTHWEST)
+                            : (pos_x ? DIR_SOUTHEAST : DIR_SOUTHWEST);
+                    }
+                } else if (adx >= 2) {
+                    cand[ncand++] = pos_x ? DIR_NORTHEAST : DIR_NORTHWEST;
+                    cand[ncand++] = pos_x ? DIR_SOUTHEAST : DIR_SOUTHWEST;
+                }
+            } else if (ady > adx) {
+                int pos_y = dy > 0;
+                cand[ncand++] = pos_y ? DIR_SOUTH : DIR_NORTH;
+                if (dx != 0) {
+                    cand[ncand++] = dx > 0
+                        ? (pos_y ? DIR_SOUTHEAST : DIR_NORTHEAST)
+                        : (pos_y ? DIR_SOUTHWEST : DIR_NORTHWEST);
+                    if (ady - adx >= 2) {
+                        cand[ncand++] = dx > 0
+                            ? (pos_y ? DIR_SOUTHWEST : DIR_NORTHWEST)
+                            : (pos_y ? DIR_SOUTHEAST : DIR_NORTHEAST);
+                    }
+                } else if (ady >= 2) {
+                    cand[ncand++] = pos_y ? DIR_SOUTHEAST : DIR_NORTHEAST;
+                    cand[ncand++] = pos_y ? DIR_SOUTHWEST : DIR_NORTHWEST;
+                }
+            } else {
+                cand[ncand++] = dy > 0
+                    ? (dx > 0 ? DIR_SOUTHEAST : DIR_SOUTHWEST)
+                    : (dx > 0 ? DIR_NORTHEAST : DIR_NORTHWEST);
+            }
+
+            int advanced = 0;
+            for (int c = 0; c < ncand; ++c) {
+                uint8_t dir = cand[c];
+                int nlx = cx + kDirDx[dir];
+                int nly = cy + kDirDy[dir];
+                if ((unsigned)nlx >= VIEWPORT_WIDTH ||
+                    (unsigned)nly >= VIEWPORT_HEIGHT) {
+                    continue;
+                }
+                int nx = base_x + nlx;
+                int ny = base_y + nly;
+                if (range > 0 && nx == target_x && ny == target_y) {
+                    continue;
+                }
+                uint16_t nidx = (uint16_t)((nly << 5) | nlx);
+                if (g_chase_gen[nidx] == cur_gen) {
+                    if (g_chase_state[nidx] != CHASE_CELL_WALKABLE) {
+                        continue;
+                    }
+                } else {
+                    if ((pz_block && tile_is_protection_zone(world, nx, ny, s->z)) ||
+                        !tile_walkable_for_creature(world, nx, ny, s->z)) {
+                        g_chase_gen[nidx] = cur_gen;
+                        g_chase_state[nidx] = CHASE_CELL_BLOCKED;
+                        continue;
+                    }
+                    g_chase_gen[nidx] = cur_gen;
+                    g_chase_state[nidx] = CHASE_CELL_WALKABLE;
+                }
+                greedy_dirs[greedy_len++] = dir;
+                cx = nlx;
+                cy = nly;
+                ++visited_nodes;
+                advanced = 1;
+                break;
+            }
+            if (!advanced) {
+                break;
+            }
+        }
+        if (ray_reached && greedy_len > 0) {
+            uint8_t copied = greedy_len < result_capacity
+                ? greedy_len : result_capacity;
+            for (uint8_t i = 0; i < copied; ++i) {
+                result_dirs[i] = greedy_dirs[i];
+            }
+            *result_count = copied;
+            if (s->is_bot) {
+                perf_add(PERF_PLAYER_BOT_PATHFIND,
+                         perf_now_us() - path_started_us);
+                perf_add_bot_bfs(visited_nodes, 1);
+            }
             return 1;
         }
+        visited_nodes = 0;
+    }
+
+    /* Stage 1.5 (Approach 1C): 12-Node Backward Pocket Gate for Obstacles.
+     * Only runs when Stage 1 Greedy Ray hits an obstacle on melee/follow paths
+     * (range <= 1).  If every walkable goal tile around the target is sealed
+     * inside a <= 12-tile pocket (corner/wall/indoor room) that does not reach
+     * start, we prove disconnection in <= 12 checks instead of flooding all
+     * ~180 open street tiles around start.  Any inspected tiles remain cached
+     * in g_chase_state for Stage 2 A* if the goal opens into wider space. */
+    if (range <= 1) {
+        uint16_t pocket_q[24];
+        int pq_head = 0;
+        int pq_tail = 0;
+        int pocket_alive = 0;
+        for (int gy = gy_min; gy <= gy_max && !pocket_alive; ++gy) {
+            int ly = gy - base_y;
+            for (int gx = gx_min; gx <= gx_max; ++gx) {
+                if (range > 0 && gx == target_x && gy == target_y) {
+                    continue;
+                }
+                uint16_t idx = (uint16_t)((ly << 5) | (gx - base_x));
+                if (idx == start) {
+                    pocket_alive = 1;
+                    break;
+                }
+                if (g_chase_gen[idx] == cur_gen) {
+                    if (g_chase_state[idx] != CHASE_CELL_WALKABLE) {
+                        continue;
+                    }
+                } else {
+                    if ((pz_block && tile_is_protection_zone(world, gx, gy, s->z)) ||
+                        !tile_walkable_for_creature(world, gx, gy, s->z)) {
+                        g_chase_gen[idx] = cur_gen;
+                        g_chase_state[idx] = CHASE_CELL_BLOCKED;
+                        continue;
+                    }
+                    g_chase_gen[idx] = cur_gen;
+                }
+                g_chase_state[idx] = CHASE_CELL_POCKET;
+                pocket_q[pq_tail++] = idx;
+            }
+        }
+        while (!pocket_alive && pq_head < pq_tail) {
+            if (pq_tail > 12) {
+                pocket_alive = 1;
+                break;
+            }
+            uint16_t pnode = pocket_q[pq_head++];
+            ++visited_nodes;
+            int plx = pnode & 31;
+            int ply = pnode >> 5;
+            for (int d = 0; d < 8; ++d) {
+                int nlx = plx + kDirDx[d];
+                int nly = ply + kDirDy[d];
+                if ((unsigned)nlx >= VIEWPORT_WIDTH ||
+                    (unsigned)nly >= VIEWPORT_HEIGHT) {
+                    continue;
+                }
+                uint16_t nidx = (uint16_t)((nly << 5) | nlx);
+                if (nidx == start) {
+                    pocket_alive = 1;
+                    break;
+                }
+                int nx = base_x + nlx;
+                int ny = base_y + nly;
+                if (range > 0 && nx == target_x && ny == target_y) {
+                    continue;
+                }
+                if (g_chase_gen[nidx] == cur_gen) {
+                    if (g_chase_state[nidx] != CHASE_CELL_WALKABLE) {
+                        continue;
+                    }
+                } else {
+                    if ((pz_block && tile_is_protection_zone(world, nx, ny, s->z)) ||
+                        !tile_walkable_for_creature(world, nx, ny, s->z)) {
+                        g_chase_gen[nidx] = cur_gen;
+                        g_chase_state[nidx] = CHASE_CELL_BLOCKED;
+                        continue;
+                    }
+                    g_chase_gen[nidx] = cur_gen;
+                }
+                g_chase_state[nidx] = CHASE_CELL_POCKET;
+                pocket_q[pq_tail++] = nidx;
+                if (pq_tail > 12) {
+                    pocket_alive = 1;
+                    break;
+                }
+            }
+        }
+        if (!pocket_alive) {
+            if (s->is_bot) {
+                perf_add(PERF_PLAYER_BOT_PATHFIND,
+                         perf_now_us() - path_started_us);
+                perf_add_bot_bfs(visited_nodes, 0);
+            }
+            return 0;
+        }
+        for (int pi = 0; pi < pq_tail; ++pi) {
+            g_chase_state[pocket_q[pi]] = CHASE_CELL_WALKABLE;
+        }
+        visited_nodes = 0;
+    }
+
+    /* Stage 2: Bucketed Chebyshev A* (f = g + h) for obstacle detours.
+     * h(x, y) = max(0, chebyshev(x, y, target) - range) is admissible and
+     * consistent in 8-dir unit-cost movement, guaranteeing exact shortest-path
+     * step count with O(1) bucket push/pop and zero binary-heap overhead. */
+    const int sign_x = target_x > (int)s->x ? 1 : (target_x < (int)s->x ? -1 : 0);
+    const int sign_y = target_y > (int)s->y ? 1 : (target_y < (int)s->y ? -1 : 0);
+    const uint8_t* directions = kOrderedDirs[(sign_y + 1) * 3 + (sign_x + 1)];
+
+    int start_dist = chebyshev_distance((int)s->x, (int)s->y, target_x, target_y);
+    int start_h = start_dist > (int)range ? start_dist - (int)range : 1;
+    if (start_h >= CHASE_ASTAR_BUCKETS) start_h = CHASE_ASTAR_BUCKETS - 1;
+
+    g_chase_g[start] = 0;
+    g_chase_next[start] = 0xFFFFu;
+    g_chase_bucket_gen[start_h] = cur_gen;
+    g_chase_bucket_head[start_h] = start;
+    g_chase_bucket_tail[start_h] = start;
+
+    int cur_f = start_h;
+    int max_f = start_h;
+    int open_count = 1;
+    uint16_t goal_node = 0xFFFFu;
+
+    while (open_count > 0 && goal_node == 0xFFFFu) {
+        while (cur_f <= max_f &&
+               (g_chase_bucket_gen[cur_f] != cur_gen ||
+                g_chase_bucket_head[cur_f] == 0xFFFFu)) {
+            ++cur_f;
+        }
+        if (cur_f > max_f) {
+            break;
+        }
+        uint16_t node = g_chase_bucket_head[cur_f];
+        g_chase_bucket_head[cur_f] = g_chase_next[node];
+        --open_count;
+        ++visited_nodes;
+
+        int local_x = node & 31;
+        int local_y = node >> 5;
+        uint8_t next_g = (uint8_t)(g_chase_g[node] + 1u);
 
         for (int i = 0; i < 8; ++i) {
-            int dx, dy;
-            direction_delta(directions[i], &dx, &dy);
-            int next_x = local_x + dx;
-            int next_y = local_y + dy;
-            if (next_x < 0 || next_x >= CHASE_DIAMETER ||
-                next_y < 0 || next_y >= CHASE_DIAMETER) {
+            uint8_t dir = directions[i];
+            int next_x = local_x + kDirDx[dir];
+            int next_y = local_y + kDirDy[dir];
+            if ((unsigned)next_x >= VIEWPORT_WIDTH ||
+                (unsigned)next_y >= VIEWPORT_HEIGHT) {
                 continue;
             }
-            uint16_t next = (uint16_t)(next_y * CHASE_DIAMETER + next_x);
-            if (g_chase_visited[next]) {
-                continue;
-            }
-            g_chase_visited[next] = 1;
+            uint16_t next = (uint16_t)((next_y << 5) | next_x);
             int nx = base_x + next_x;
             int ny = base_y + next_y;
-            if (!position_visible(s, nx, ny, s->z) ||
-                !tile_walkable_for_creature(world, nx, ny, s->z)) {
-                continue;
+            if (g_chase_gen[next] == cur_gen) {
+                if (g_chase_state[next] != CHASE_CELL_WALKABLE) {
+                    continue;
+                }
+                g_chase_state[next] = CHASE_CELL_VISITED;
+            } else {
+                if ((pz_block && tile_is_protection_zone(world, nx, ny, s->z)) ||
+                    !tile_walkable_for_creature(world, nx, ny, s->z)) {
+                    g_chase_gen[next] = cur_gen;
+                    g_chase_state[next] = CHASE_CELL_BLOCKED;
+                    continue;
+                }
+                g_chase_gen[next] = cur_gen;
+                g_chase_state[next] = CHASE_CELL_VISITED;
             }
-            g_chase_first_dir[next] = node == start
-                ? directions[i] : g_chase_first_dir[node];
-            g_chase_queue[tail++] = next;
+            g_chase_step_dir[next] = dir;
+
+            int dx = nx > target_x ? nx - target_x : target_x - nx;
+            int dy = ny > target_y ? ny - target_y : target_y - ny;
+            int dist = dx > dy ? dx : dy;
+            int reached = range == 0
+                ? (dist == 0)
+                : (dist > 0 && dist <= (int)range);
+            if (reached) {
+                goal_node = next;
+                break;
+            }
+
+            int h = range == 0 ? dist : (dist > (int)range ? dist - (int)range : 1);
+            int f = (int)next_g + h;
+            if (f >= CHASE_ASTAR_BUCKETS) f = CHASE_ASTAR_BUCKETS - 1;
+            g_chase_g[next] = next_g;
+            g_chase_next[next] = 0xFFFFu;
+            if (g_chase_bucket_gen[f] != cur_gen ||
+                g_chase_bucket_head[f] == 0xFFFFu) {
+                g_chase_bucket_gen[f] = cur_gen;
+                g_chase_bucket_head[f] = next;
+                g_chase_bucket_tail[f] = next;
+            } else {
+                g_chase_next[g_chase_bucket_tail[f]] = next;
+                g_chase_bucket_tail[f] = next;
+            }
+            if (f > max_f) max_f = f;
+            ++open_count;
         }
     }
-    return 0;
+
+    if (goal_node != 0xFFFFu) {
+        uint16_t cursor = goal_node;
+        uint16_t path_length = 0;
+        while (cursor != start && path_length < VIEWPORT_WIDTH * VIEWPORT_HEIGHT) {
+            uint8_t direction = g_chase_step_dir[cursor];
+            if (direction >= 8) break;
+            g_chase_queue[path_length++] = direction;
+            int cursor_x = cursor & 31;
+            int cursor_y = cursor >> 5;
+            cursor = (uint16_t)(((cursor_y - kDirDy[direction]) << 5) |
+                                (cursor_x - kDirDx[direction]));
+        }
+        if (cursor == start && path_length > 0) {
+            uint8_t copied = path_length < result_capacity
+                ? (uint8_t)path_length : result_capacity;
+            for (uint8_t i = 0; i < copied; ++i) {
+                result_dirs[i] =
+                    (uint8_t)g_chase_queue[path_length - 1u - i];
+            }
+            *result_count = copied;
+            found_path = 1;
+        }
+    }
+
+    if (s->is_bot) {
+        perf_add(PERF_PLAYER_BOT_PATHFIND,
+                 perf_now_us() - path_started_us);
+        perf_add_bot_bfs(visited_nodes, found_path);
+    }
+    return found_path;
+}
+
+static void player_bot_ignore_attack_target(GameSession* bot,
+                                            uint32_t target_id,
+                                            uint32_t now)
+{
+    if (!bot || !bot->is_bot || !target_id) return;
+    bot->bot_ignored_target_id = target_id;
+    bot->bot_ignore_target_until_ms = now + PLAYER_BOT_TARGET_RETRY_MS;
+    bot->bot_path_failures = 0;
+    bot->bot_next_perception_ms = now;
+    clear_target(bot, 0);
+}
+
+static int player_bot_retreat_from(GameSession* bot, int target_x,
+                                   int target_y, int target_z,
+                                   uint8_t range, uint32_t now)
+{
+    if (!bot || !bot->is_bot || target_z != bot->z || range <= 1) return 0;
+    int current = chebyshev_distance(bot->x, bot->y, target_x, target_y);
+    int preferred = range > 2 ? (int)range - 1 : (int)range;
+    if (current >= preferred) return 0;
+
+    static const uint8_t directions[8] = {
+        DIR_NORTH, DIR_EAST, DIR_SOUTH, DIR_WEST,
+        DIR_NORTHEAST, DIR_SOUTHEAST, DIR_SOUTHWEST, DIR_NORTHWEST
+    };
+    int persistent_ai = is_persistent_ai_player(bot);
+    int best_distance = current;
+    uint8_t best_direction = 0;
+    int found = 0;
+    for (int pass = 0; pass < (persistent_ai ? 2 : 1) && !found; ++pass) {
+        size_t start_i = (persistent_ai && pass == 1) ? 4u : 0u;
+        size_t end_i = (persistent_ai && pass == 0)
+            ? 4u : (sizeof(directions) / sizeof(directions[0]));
+        for (size_t i = start_i; i < end_i; ++i) {
+            int dx = 0;
+            int dy = 0;
+            direction_delta(directions[i], &dx, &dy);
+            int nx = (int)bot->x + dx;
+            int ny = (int)bot->y + dy;
+            int distance = chebyshev_distance(nx, ny, target_x, target_y);
+            if (distance <= best_distance || distance > range ||
+                !position_visible(bot, nx, ny, bot->z) ||
+                !tile_walkable_for_creature(bot->world, nx, ny, bot->z) ||
+                tile_has_creature_at(bot->world, nx, ny, bot->z) ||
+                (is_player_pz_locked(bot, now) &&
+                 tile_is_protection_zone(bot->world, nx, ny, bot->z))) {
+                continue;
+            }
+            best_distance = distance;
+            best_direction = directions[i];
+            found = 1;
+        }
+    }
+    if (!found) return 0;
+    do_step(bot, best_direction, now);
+    return 1;
 }
 
 static void process_chase(GameSession* s, uint32_t now)
@@ -12146,6 +15680,7 @@ static void process_chase(GameSession* s, uint32_t now)
         (int32_t)(now - s->next_step_ms) < 0) {
         return;
     }
+    int bot_attack_chase = s->is_bot && s->attack_target_id == chase_id;
 
     int target_x;
     int target_y;
@@ -12154,6 +15689,10 @@ static void process_chase(GameSession* s, uint32_t now)
     if (player) {
         if (player == s ||
             !position_visible(s, player->x, player->y, player->z)) {
+            if (bot_attack_chase) {
+                player_bot_ignore_attack_target(s, chase_id, now);
+                return;
+            }
             clear_target(s, 1);
             return;
         }
@@ -12167,6 +15706,10 @@ static void process_chase(GameSession* s, uint32_t now)
         Monster* monster = monster_by_id(s->world, chase_id, 0);
         if (monster) {
             if (!position_visible(s, monster->x, monster->y, monster->z)) {
+                if (bot_attack_chase) {
+                    player_bot_ignore_attack_target(s, chase_id, now);
+                    return;
+                }
                 clear_target(s, 1);
                 return;
             }
@@ -12176,6 +15719,10 @@ static void process_chase(GameSession* s, uint32_t now)
         } else {
             Npc* npc = npc_by_id(s->world, chase_id);
             if (!npc || !position_visible(s, npc->x, npc->y, npc->z)) {
+                if (bot_attack_chase) {
+                    player_bot_ignore_attack_target(s, chase_id, now);
+                    return;
+                }
                 clear_target(s, 1);
                 return;
             }
@@ -12185,19 +15732,60 @@ static void process_chase(GameSession* s, uint32_t now)
         }
     }
 
-    /* The classic chase flag is CHASE_MODE_CLOSE: it follows to adjacency
-     * even when the equipped weapon can attack from farther away. */
-    const uint8_t range = 1;
+    /* Human clients use classic CHASE_MODE_CLOSE. Player AI instead holds
+     * the effective weapon range so paladins and mages do not collapse into
+     * melee while attacking; ordinary follow still closes to adjacency. */
+    uint8_t range = 1;
+    if (s->is_bot && s->attack_target_id && !s->follow_target_id) {
+        InventoryCombatStats stats = inventory_combat_stats(&s->inventory);
+        if (stats.range > range) range = stats.range;
+    }
     if (positions_in_attack_range(s->x, s->y, s->z,
                                   target_x, target_y, target_z, range)) {
+        s->bot_path_failures = 0;
+        if (bot_attack_chase &&
+            player_bot_retreat_from(s, target_x, target_y, target_z,
+                                    range, now)) {
+            return;
+        }
         s->next_step_ms = now + COMBAT_RANGE_RETRY_MS;
         return;
     }
-    uint8_t direction;
-    if (chase_next_direction(s, target_x, target_y, target_z,
-                             range, &direction)) {
-        do_step(s, direction, now);
+    if (is_persistent_ai_player(s)) {
+        uint8_t step_dir = 0;
+        if (rook_local_step_towards(s, target_x, target_y, range, 0, &step_dir) > 0) {
+            s->bot_path_failures = 0;
+            s->walk_count = 0;
+            do_step(s, step_dir, now);
+        } else {
+            s->next_step_ms = now + COMBAT_RANGE_RETRY_MS;
+        }
+        return;
+    }
+    uint8_t directions[PLAYER_BOT_PATH_CACHE_STEPS];
+    uint8_t direction_count = 0;
+    uint8_t path_capacity = s->is_bot ? PLAYER_BOT_PATH_CACHE_STEPS : 1u;
+    if (chase_path_directions(s, target_x, target_y, target_z, range, now,
+                              directions, path_capacity, &direction_count)) {
+        s->bot_path_failures = 0;
+        if (s->is_bot) {
+            s->walk_count = 0;
+            for (uint8_t i = 1; i < direction_count; ++i) {
+                queue_step(s, directions[i]);
+            }
+            if (s->walk_count > 0) {
+                s->bot_cached_path_target_id = chase_id;
+                s->bot_path_target_x = (uint16_t)target_x;
+                s->bot_path_target_y = (uint16_t)target_y;
+                s->bot_path_target_z = (uint8_t)target_z;
+            }
+        }
+        do_step(s, directions[0], now);
     } else {
+        if (bot_attack_chase &&
+            ++s->bot_path_failures >= PLAYER_BOT_PATH_FAILURE_LIMIT) {
+            player_bot_ignore_attack_target(s, chase_id, now);
+        }
         s->next_step_ms = now + COMBAT_RANGE_RETRY_MS;
     }
 }
@@ -12265,11 +15853,17 @@ static CombatFightMode player_defense_mode(const GameSession* player)
 static void broadcast_animated_damage(GameWorld* world, int x, int y, int z,
                                       uint32_t amount)
 {
+    if (!g_human_transport_word_mask || !world || (unsigned)z >= 16u) return;
+    PlayerMask hmask = world->human_transport_mask & world->player_floor_mask[z];
+    if (!hmask) return;
     char text[16];
     snprintf(text, sizeof(text), "%u", amount);
-    for (int i = 0; i < world->session_count; ++i) {
+    while (hmask) {
+        int i = ctz64(hmask);
+        hmask &= hmask - 1u;
         GameSession* viewer = &world->sessions[i];
-        if (!viewer->active || !position_visible(viewer, x, y, z)) {
+        if (!has_client_transport(viewer) ||
+            !position_visible(viewer, x, y, z)) {
             continue;
         }
         NetMsgWriter w;
@@ -12281,9 +15875,15 @@ static void broadcast_animated_damage(GameWorld* world, int x, int y, int z,
 
 static void broadcast_monster_health(GameWorld* world, const Monster* monster)
 {
-    for (int i = 0; i < world->session_count; ++i) {
+    if (!g_human_transport_word_mask || !world || !monster || monster->z >= 16u) return;
+    PlayerMask hmask = world->human_transport_mask & world->player_floor_mask[monster->z];
+    if (!hmask) return;
+    uint8_t hp_pct = monster_health_percent(monster);
+    while (hmask) {
+        int i = ctz64(hmask);
+        hmask &= hmask - 1u;
         GameSession* viewer = &world->sessions[i];
-        if (!viewer->active ||
+        if (!has_client_transport(viewer) ||
             !position_visible(viewer, monster->x, monster->y, monster->z)) {
             continue;
         }
@@ -12291,7 +15891,7 @@ static void broadcast_monster_health(GameWorld* world, const Monster* monster)
         out_begin(&w);
         nmw_u8(&w, SERVER_CREATURE_HEALTH);
         nmw_u32(&w, monster->id);
-        nmw_u8(&w, monster_health_percent(monster));
+        nmw_u8(&w, hp_pct);
         out_send(viewer, &w);
     }
 }
@@ -12302,20 +15902,39 @@ static void advance_player_skill(GameSession* player, uint8_t skill,
     if (skill >= SKILL_COUNT || tries == 0) {
         return;
     }
+    uint8_t old_level = player->skills[skill];
     CombatSkillState state;
     state.level = player->skills[skill];
     state.tries = player->skill_tries[skill];
-    combat_add_skill_tries((CombatSkill)skill, &state, tries);
+    uint16_t gained = combat_add_skill_tries((CombatSkill)skill, &state, tries);
     player->skills[skill] = (uint8_t)(state.level > 255 ? 255 : state.level);
     player->skill_tries[skill] = state.tries > 0xFFFFFFFFu
         ? 0xFFFFFFFFu : (uint32_t)state.tries;
     player->skill_percents[skill] = combat_skill_percent(
         (CombatSkill)skill, player->skills[skill], player->skill_tries[skill]);
+    if (gained > 0 && player->skills[skill] > old_level) {
+        static const char* const kSkillNames[7] = {
+            "Fist Fighting",
+            "Club Fighting",
+            "Sword Fighting",
+            "Axe Fighting",
+            "Distance Fighting",
+            "Shielding",
+            "Fishing"
+        };
+        char adv_msg[96];
+        snprintf(adv_msg, sizeof(adv_msg),
+                 "You advanced in %s.", kSkillNames[skill]);
+        send_text(player, MESSAGE_EVENT, adv_msg);
+        ai_director_on_player_skill_up(player, skill, old_level,
+                                       player->skills[skill], net_now_ms());
+    }
     send_skills(player);
 }
 
 static void award_experience(GameSession* player, uint32_t amount)
 {
+    uint16_t old_level = player->level;
     CombatLevelState state;
     state.level = player->level;
     state.experience = player->experience;
@@ -12332,6 +15951,18 @@ static void award_experience(GameSession* player, uint32_t amount)
         player->max_mana = (uint16_t)(mana > 0xFFFFu ? 0xFFFFu : mana);
         player->health = player->max_health;
         player->mana = player->max_mana;
+        player->speed = calculate_player_speed(player);
+        broadcast_speed(player);
+        broadcast_health(player);
+        if (player->level > old_level) {
+            char adv_msg[96];
+            snprintf(adv_msg, sizeof(adv_msg),
+                     "You advanced from Level %u to Level %u.",
+                     (unsigned)old_level, (unsigned)player->level);
+            send_text(player, MESSAGE_EVENT, adv_msg);
+            ai_director_on_player_level_up(player, old_level, player->level,
+                                           net_now_ms());
+        }
     }
     send_stats(player);
 }
@@ -12346,9 +15977,13 @@ static void apply_player_death_penalty(GameSession* player)
         skills[i].level = player->skills[i];
         skills[i].tries = player->skill_tries[i];
     }
+    uint8_t base_loss = (player->vocation >= 5u && player->vocation <= 8u &&
+                         PLAYER_DEATH_LOSS_PERCENT > 3u)
+        ? (uint8_t)(PLAYER_DEATH_LOSS_PERCENT - 3u)
+        : (uint8_t)PLAYER_DEATH_LOSS_PERCENT;
     uint8_t num_bless = count_blessings(player->blessings);
-    uint8_t loss_percent = PLAYER_DEATH_LOSS_PERCENT > num_bless
-        ? (uint8_t)(PLAYER_DEATH_LOSS_PERCENT - num_bless) : 0u;
+    uint8_t loss_percent = base_loss > num_bless
+        ? (uint8_t)(base_loss - num_bless) : 0u;
     combat_apply_death_penalty(&level, skills, SKILL_COUNT, loss_percent);
 
     player->experience = level.experience > 0xFFFFFFFFu
@@ -12368,9 +16003,12 @@ static void apply_player_death_penalty(GameSession* player)
 
     uint32_t levels_above_base = player->level > PLAYER_LEVEL
         ? (uint32_t)(player->level - PLAYER_LEVEL) : 0u;
-    uint32_t maximum = PLAYER_HEALTH + levels_above_base * 5u;
+    int rook_base = (ai_director_rook_newbie_kit_enabled() && player->vocation == 0);
+    uint32_t base_hp = rook_base ? 150u : (uint32_t)PLAYER_HEALTH;
+    uint32_t base_mp = rook_base ? 0u : (uint32_t)PLAYER_MANA;
+    uint32_t maximum = base_hp + levels_above_base * 5u;
     player->max_health = (uint16_t)(maximum > 0xFFFFu ? 0xFFFFu : maximum);
-    maximum = PLAYER_MANA + levels_above_base * 5u;
+    maximum = base_mp + levels_above_base * 5u;
     player->max_mana = (uint16_t)(maximum > 0xFFFFu ? 0xFFFFu : maximum);
     if (player->mana > player->max_mana) {
         player->mana = player->max_mana;
@@ -12388,6 +16026,25 @@ static int create_player_corpse(GameSession* player, uint32_t now)
     GameWorld* world = player->world;
     if (world->floor_count >= FLOOR_ITEM_CAPACITY) {
         return 0;
+    }
+
+    /* Player AI owns a real, potentially very large hunting loadout while it
+     * is alive. Its corpse is deliberately visual-only: copying that loadout
+     * into a loot container would make /spawnbot an infinite item source and
+     * retain its nested container tree until decay. The ordinary despawn path
+     * releases every live inventory handle immediately after this body lands. */
+    if (is_ephemeral_bot(player)) {
+        InventoryItem corpse;
+        if (!inventory_make_item(world->player_male_corpse, 0, &corpse)) {
+            return 0;
+        }
+        inventory_start_decay(&corpse, now);
+        if (!floor_add(world, player->x, player->y, player->z, corpse)) {
+            return 0;
+        }
+        consider_item_decay(corpse.expires_at_ms,
+                            &world->next_item_decay_ms);
+        return 1;
     }
 
     uint8_t num_bless = count_blessings(player->blessings);
@@ -12453,6 +16110,89 @@ static int create_player_corpse(GameSession* player, uint32_t now)
     return 1;
 }
 
+static void despawn_player_bot(GameSession* bot, const char* reason)
+{
+    if (!bot || !bot->is_bot || (!bot->active && !bot->logged_in)) return;
+    GameWorld* world = bot->world;
+    const uint32_t creature_id = bot->creature_id;
+    const uint32_t owner_id = bot->bot_owner_id;
+    const uint16_t slot = bot->slot;
+    const uint16_t generation = (uint16_t)(bot->generation + 1u);
+    const uint16_t old_x = bot->x;
+    const uint16_t old_y = bot->y;
+    const uint8_t old_z = bot->z;
+    char name[sizeof(bot->name)];
+    strncpy(name, bot->name, sizeof(name) - 1);
+    name[sizeof(name) - 1] = 0;
+
+    cancel_trade(bot);
+    leave_party_internal(bot);
+    leave_all_channels(bot);
+    bot->logged_in = 0;
+    world_clear_session_slot(world, slot, creature_id);
+    bot->attack_target_id = 0;
+    bot->follow_target_id = 0;
+    bot->walk_count = 0;
+
+    PlayerMask pmask = world->logged_in_mask;
+    while (pmask) {
+        int i = ctz64(pmask);
+        pmask &= pmask - 1u;
+        GameSession* other = &world->sessions[i];
+        if (other == bot || !other->active || !other->logged_in) continue;
+        other->attacked_by_players_mask &= ~slot_bit(slot);
+        if (other->attack_target_id == creature_id ||
+            other->follow_target_id == creature_id) {
+            clear_target(other, 1);
+        }
+    }
+    for (int mw = 0; mw < MONSTER_MASK_WORDS; ++mw) {
+        uint64_t mmask = world->monster_active_mask[mw];
+        while (mmask) {
+            int i = (mw << 6) + ctz64(mmask);
+            mmask &= mmask - 1u;
+            Monster* monster = &world->monsters[i];
+            if (!monster->active) continue;
+            monster_clear_damage(monster, slot);
+            if (monster->target_slot == slot) {
+                monster->target_slot = NO_SESSION_SLOT;
+                monster->next_ai_ms = net_now_ms();
+                monster_invalidate_due(world, i);
+            }
+            if (monster->master_slot == slot) {
+                remove_dead_monster(world, i, 0, net_now_ms());
+            }
+        }
+    }
+
+    broadcast_tile_refresh(world, old_x, old_y, old_z, bot);
+    if (bot->inventory_ready) {
+        inventory_state_clear(&bot->inventory);
+        bot->inventory_ready = 0;
+    }
+    bot->out_pending_len = 0;
+    bot->sock = NET_INVALID_SOCK;
+    bot->active = 0;
+    bot->dead = 0;
+    bot->is_bot = 0;
+    bot->creature_id = 0;
+    bot->bot_owner_id = 0;
+    bot->generation = generation;
+    if (owner_id == 0 && world->bot_population_target > 0 &&
+        world->next_bot_spawn_ms == 0) {
+        world->next_bot_spawn_ms = net_now_ms() + 1000u;
+    }
+
+    GameSession* owner = player_by_creature_id(world, owner_id);
+    if (owner && reason && reason[0]) {
+        char message[128];
+        snprintf(message, sizeof(message), "%s %s.", name, reason);
+        send_text(owner, MESSAGE_EVENT_DEFAULT, message);
+    }
+    trace("[BOT] despawned %s (%u): %s\n", name,
+          (unsigned)creature_id, reason ? reason : "removed");
+}
+
 static void leave_game_world(GameSession* player, int persist)
 {
     if (!player || !player->logged_in) {
@@ -12470,22 +16210,54 @@ static void leave_game_world(GameSession* player, int persist)
         player->inventory_ready = 0;
     }
     player->logged_in = 0;
-    for (int i = 0; i < player->world->session_count; ++i) {
-        GameSession* other = &player->world->sessions[i];
-        if (other != player &&
-            other->attack_target_id == player->creature_id) {
-            clear_target(other, other->active && other->logged_in);
+    world_sync_session_index(player);
+    for (int pw = 0; pw < PLAYER_MASK_WORDS; ++pw) {
+        uint64_t pmask = player->world->logged_in_mask.w[pw];
+        while (pmask) {
+            int i = (pw << 6) + ctz64(pmask);
+            pmask &= pmask - 1u;
+            GameSession* other = &player->world->sessions[i];
+            if (other == player) continue;
+            other->attacked_by_players_mask &= ~slot_bit(player->slot);
+            if (other->attack_target_id == player->creature_id ||
+                other->follow_target_id == player->creature_id) {
+                clear_target(other, other->active && other->logged_in);
+            }
+            if (other->active && other->logged_in &&
+                other->is_bot && other->bot_owner_id == player->creature_id) {
+                /* An owned bot must not finish an assisted PvP attack after its
+                 * controller disconnects and then inherit the liability itself.
+                 * Return it to neutral roaming with no stale route or target. */
+                other->bot_mode = PLAYER_BOT_ROAM;
+                other->attack_target_id = 0;
+                other->follow_target_id = 0;
+                other->walk_count = 0;
+                other->bot_cached_path_target_id = 0;
+                other->bot_path_failures = 0;
+                other->bot_ignored_target_id = 0;
+                other->bot_ignore_target_until_ms = 0;
+                other->attacked_by_players_mask = pmask_zero();
+                other->bot_next_think_ms = net_now_ms();
+                other->bot_next_perception_ms = other->bot_next_think_ms;
+                world_invalidate_session_due(other->world, other->slot);
+            }
         }
     }
-    for (int i = 0; i < MAX_MONSTERS; ++i) {
-        Monster* monster = &player->world->monsters[i];
-        if (!monster->active) {
-            continue;
-        }
-        monster->damage_by_slot[player->slot] = 0;
-        if (monster->target_slot == player->slot) {
-            monster->target_slot = 0xFF;
-            monster->next_ai_ms = net_now_ms();
+    for (int mw = 0; mw < MONSTER_MASK_WORDS; ++mw) {
+        uint64_t mmask = player->world->monster_active_mask[mw];
+        while (mmask) {
+            int i = (mw << 6) + ctz64(mmask);
+            mmask &= mmask - 1u;
+            Monster* monster = &player->world->monsters[i];
+            if (!monster->active) {
+                continue;
+            }
+            monster_clear_damage(monster, player->slot);
+            if (monster->target_slot == player->slot) {
+                monster->target_slot = NO_SESSION_SLOT;
+                monster->next_ai_ms = net_now_ms();
+                monster_invalidate_due(player->world, i);
+            }
         }
     }
     player->attack_target_id = 0;
@@ -12500,8 +16272,65 @@ static void kill_player(GameSession* victim, unsigned damage, uint32_t now)
     }
     cancel_trade(victim);
     victim->health = 0;
+    if (is_ephemeral_bot(victim)) {
+        create_player_corpse(victim, now);
+        broadcast_health(victim);
+        broadcast_animated_damage(victim->world, victim->x, victim->y,
+                                  victim->z, damage);
+        despawn_player_bot(victim, "was defeated and left the world");
+        return;
+    }
+    if (is_persistent_ai_player(victim)) {
+        uint16_t pidx = victim->player_index;
+        uint16_t slot = victim->slot;
+        uint32_t cid = victim->creature_id;
+        uint16_t gen = (uint16_t)(victim->generation + 1u);
+        uint16_t dx = victim->x;
+        uint16_t dy = victim->y;
+        uint8_t dz = victim->z;
+        int was_pvp = (victim->attacked_by_players_mask != pmask_zero()) ? 1 : 0;
+        apply_player_death_penalty(victim);
+        if (victim->skull == SKULL_WHITE) {
+            victim->skull = SKULL_NONE;
+            victim->skull_deadline_ms = 0;
+        }
+        victim->pvp_pz_lock_until_ms = 0;
+        victim->infight_deadline_ms = 0;
+        if (pidx < ACCOUNT_COUNT) {
+            victim->world->characters[pidx].respawn_pending = 1;
+        }
+        create_player_corpse(victim, now);
+        broadcast_health(victim);
+        broadcast_animated_damage(victim->world, victim->x, victim->y,
+                                  victim->z, damage);
+        printf("[rook-ai] %s died at %u,%u,%u\n", victim->name,
+               (unsigned)victim->x, (unsigned)victim->y, (unsigned)victim->z);
+        broadcast_vip_logout(victim);
+        leave_party_internal(victim);
+        leave_all_channels(victim);
+        leave_game_world(victim, 1);
+        broadcast_world_container_windows(victim->world, victim);
+        victim->out_pending_len = 0;
+        victim->sock = NET_INVALID_SOCK;
+        victim->active = 0;
+        victim->logged_in = 0;
+        victim->is_bot = 0;
+        victim->dead = 0;
+        world_clear_session_slot(victim->world, slot, cid);
+        victim->generation = gen;
+        ai_director_on_bot_death(pidx, dx, dy, dz, was_pvp, now);
+        return;
+    }
     apply_player_death_penalty(victim);
-    victim->world->characters[victim->player_index].respawn_pending = 1;
+    if (victim->skull == SKULL_WHITE) {
+        victim->skull = SKULL_NONE;
+        victim->skull_deadline_ms = 0;
+    }
+    victim->pvp_pz_lock_until_ms = 0;
+    victim->infight_deadline_ms = 0;
+    if (victim->player_index < ACCOUNT_COUNT) {
+        victim->world->characters[victim->player_index].respawn_pending = 1;
+    }
     create_player_corpse(victim, now);
 
     NetMsgWriter death;
@@ -12554,7 +16383,10 @@ static void kill_player(GameSession* victim, unsigned damage, uint32_t now)
     victim->burn_ticks = 0;
     victim->poison_ticks = 0;
     victim->energy_ticks = 0;
+    victim->infight_deadline_ms = 0;
+    victim->pvp_pz_lock_until_ms = 0;
     victim->death_disconnect_ms = now + 250;
+    world_invalidate_session_due(victim->world, victim->slot);
 }
 
 static void apply_player_damage(GameSession* victim, uint32_t damage,
@@ -12562,6 +16394,12 @@ static void apply_player_damage(GameSession* victim, uint32_t damage,
 {
     if (!victim || !victim->logged_in || damage == 0) {
         return;
+    }
+    if (victim->is_bot) {
+        /* Damage from players, monsters, or fields bypasses idle polling. */
+        victim->bot_next_perception_ms = now;
+        victim->bot_next_think_ms = now;
+        world_invalidate_session_due(victim->world, victim->slot);
     }
     if (player_has_magic_shield(victim) && victim->mana > 0) {
         uint32_t mana_absorbed = damage < (uint32_t)victim->mana ? damage : (uint32_t)victim->mana;
@@ -12579,6 +16417,10 @@ static void apply_player_damage(GameSession* victim, uint32_t damage,
         return;
     }
     victim->health = (uint16_t)(victim->health - applied);
+    if (victim->is_bot && victim->health < 65u &&
+        (int32_t)(victim->next_step_ms - (now + 200u)) > 0) {
+        victim->next_step_ms = now + 200u;
+    }
     send_stats(victim);
     if (!victim->active || !victim->logged_in) {
         return;
@@ -12593,10 +16435,11 @@ static void register_pvp_combat(GameSession* attacker, GameSession* victim, uint
     if (!attacker || !victim || attacker == victim) return;
 
     attacker->infight_deadline_ms = now + 60000;
+    attacker->pvp_pz_lock_until_ms = now + 60000;
     victim->infight_deadline_ms = now + 60000;
 
     /* If victim is in same party, no skull */
-    if (attacker->party_leader_slot != 0xFF &&
+    if (attacker->party_leader_slot != NO_SESSION_SLOT &&
         attacker->party_leader_slot == victim->party_leader_slot) {
         return;
     }
@@ -12604,6 +16447,8 @@ static void register_pvp_combat(GameSession* attacker, GameSession* victim, uint
     /* If victim is already red or white skulled, attacker defends against / hunts criminal */
     if (victim->skull == SKULL_WHITE || victim->skull == SKULL_RED) {
         victim->attacked_by_players_mask |= slot_bit(attacker->slot);
+        g_pvp_attacked_hint_mask |= slot_bit(victim->slot);
+        g_pvp_attacked_hint_nonempty = 1u;
         send_creature_skull(victim, attacker->creature_id, SKULL_YELLOW);
         return;
     }
@@ -12615,28 +16460,26 @@ static void register_pvp_combat(GameSession* attacker, GameSession* victim, uint
 
     /* Unprovoked attack on innocent player */
     victim->attacked_by_players_mask |= slot_bit(attacker->slot);
+    g_pvp_attacked_hint_mask |= slot_bit(victim->slot);
+    g_pvp_attacked_hint_nonempty = 1u;
     if (attacker->skull == SKULL_NONE) {
         attacker->skull = SKULL_WHITE;
         attacker->skull_deadline_ms = now + 15 * 60 * 1000;
+        world_invalidate_session_due(attacker->world, attacker->slot);
         broadcast_creature_skull(attacker);
     } else if (attacker->skull == SKULL_WHITE) {
         attacker->skull_deadline_ms = now + 15 * 60 * 1000;
+        world_invalidate_session_due(attacker->world, attacker->slot);
     }
 }
 
-static void on_player_killed_by_player(GameSession* attacker, GameSession* victim, uint32_t now)
+static void on_player_killed_by_player(GameSession* attacker,
+                                       GameSession* victim,
+                                       int justified, uint32_t now)
 {
     if (!attacker || !victim || attacker == victim) return;
 
-    int unjustified = 1;
-    if (is_attack_justified(attacker, victim)) {
-        unjustified = 0;
-    } else if (attacker->party_leader_slot != 0xFF &&
-               attacker->party_leader_slot == victim->party_leader_slot) {
-        unjustified = 0;
-    }
-
-    if (unjustified) {
+    if (!justified) {
         attacker->unjustified_kills++;
         char msg[128];
         snprintf(msg, sizeof(msg),
@@ -12652,49 +16495,78 @@ static void on_player_killed_by_player(GameSession* attacker, GameSession* victi
             attacker->skull = SKULL_WHITE;
             attacker->skull_deadline_ms = now + 15 * 60 * 1000;
         }
+        world_invalidate_session_due(attacker->world, attacker->slot);
         broadcast_creature_skull(attacker);
         save_character_state(attacker);
     }
 }
 
+static void ai_director_on_pvp_kill(GameSession* attacker, GameSession* victim,
+                                    int justified, uint16_t death_x,
+                                    uint16_t death_y, uint8_t death_z,
+                                    uint32_t now);
+
 static void apply_player_damage_from(GameSession* victim, GameSession* attacker,
-                                     uint32_t damage, uint32_t now)
+                                     uint32_t damage, uint32_t now,
+                                     int register_combat)
 {
     if (!victim || !victim->logged_in || damage == 0) return;
-    if (attacker && attacker != victim) {
+    if (register_combat && attacker && attacker != victim) {
         register_pvp_combat(attacker, victim, now);
     }
+    int justified = attacker && attacker != victim &&
+        (is_attack_justified(attacker, victim) ||
+         (attacker->party_leader_slot != NO_SESSION_SLOT &&
+          attacker->party_leader_slot == victim->party_leader_slot));
     uint16_t old_health = victim->health;
+    uint16_t death_x = victim->x;
+    uint16_t death_y = victim->y;
+    uint8_t  death_z = victim->z;
     apply_player_damage(victim, damage, now);
     if (victim->health == 0 && old_health > 0 && attacker && attacker != victim) {
-        on_player_killed_by_player(attacker, victim, now);
+        on_player_killed_by_player(attacker, victim, justified, now);
+        ai_director_on_pvp_kill(attacker, victim, justified, death_x, death_y, death_z, now);
     }
 }
+
+static const GameWorld* s_mh_hw_world = 0;
+static int s_mh_high_water = 0;
 
 static MonsterHomeRuntime* find_monster_home_runtime(GameWorld* world,
                                                      uint16_t home_index,
                                                      int create)
 {
-    if (!world || home_index >= world->monster_home_count) {
+    if (!world || home_index >= world->monster_home_count ||
+        home_index >= MONSTER_HOME_CATALOG_MAX_HOMES) {
         return 0;
     }
-    int free_slot = -1;
-    for (int i = 0; i < MAX_ACTIVE_MONSTER_HOMES; ++i) {
-        MonsterHomeRuntime* rt = &world->monster_homes[i];
+    if (s_mh_hw_world != world) {
+        s_mh_hw_world = world;
+        s_mh_high_water = MAX_ACTIVE_MONSTER_HOMES;
+    }
+    uint16_t slot_plus_one = world->monster_home_slot_by_def[home_index];
+    if (slot_plus_one > 0u && slot_plus_one <= MAX_ACTIVE_MONSTER_HOMES) {
+        MonsterHomeRuntime* rt = &world->monster_homes[slot_plus_one - 1u];
         if (rt->initialized && rt->home_index == home_index) {
             return rt;
         }
-        if (!rt->initialized && free_slot < 0) {
-            free_slot = i;
-        }
+        world->monster_home_slot_by_def[home_index] = 0u;
     }
-    if (!create || free_slot < 0) {
+    if (!create) {
         return 0;
     }
-    MonsterHomeRuntime* rt = &world->monster_homes[free_slot];
-    memset(rt, 0, sizeof(*rt));
-    rt->home_index = home_index;
-    return rt;
+    /* Prefer lowest free slot so s_mh_high_water stays compact (~500-900 vs 4096). */
+    for (int i = 0; i < MAX_ACTIVE_MONSTER_HOMES; ++i) {
+        MonsterHomeRuntime* rt = &world->monster_homes[i];
+        if (!rt->initialized) {
+            memset(rt, 0, sizeof(*rt));
+            rt->home_index = home_index;
+            world->monster_home_slot_by_def[home_index] = (uint16_t)(i + 1);
+            if (i + 1 > s_mh_high_water) s_mh_high_water = i + 1;
+            return rt;
+        }
+    }
+    return 0;
 }
 
 static void schedule_monster_home_respawn(GameWorld* world,
@@ -12711,7 +16583,54 @@ static void schedule_monster_home_respawn(GameWorld* world,
         runtime->next_spawn_ms != 0) {
         return;
     }
+    uint32_t online = 0u;
+    for (int pw = 0; pw < PLAYER_MASK_WORDS && online < 900u; ++pw) {
+        uint64_t pmask = world->logged_in_mask.w[pw];
+        while (pmask && online < 900u) {
+            pmask &= pmask - 1u;
+            ++online;
+        }
+    }
     uint32_t maximum = (uint32_t)home->regeneration_seconds * 1000u;
+    if (online > 4u && maximum > 16000u) {
+        /* RealOTS monster.db base timers (400s..2000s) are calibrated for
+         * CipSoft's 800-player world respawn divider. Keep 1..30 player
+         * sessions 100% unmodified, and scale 31..800+ player full-world
+         * populations smoothly down to authentic busy-world Tibia 7.72 pacing. */
+        const MonsterDefinition* hdef = monster_catalog_find_race(home->race_number);
+        int is_rook_area = (home->x >= 31968u && home->x <= 32224u &&
+                            home->y >= 32032u && home->y <= 32320u);
+        if (is_rook_area && hdef && hdef->experience <= 30u && maximum > 450000u) {
+            maximum = 450000u;
+        }
+        uint32_t extra = online - 4u;
+        if (extra > 26u) extra = 26u;
+        uint32_t target_drop = is_rook_area ? 88u : 75u;
+        uint32_t scale_pct = 100u - (extra * target_drop) / 26u;
+        maximum = (maximum / 100u) * scale_pct;
+        if (online > 30u) {
+            uint32_t pop_extra = online - 30u;
+            if (pop_extra > 870u) pop_extra = 870u;
+            /* At 900+ online players, CipSoft full-server divider cuts remaining
+             * wait by up to ~86% and caps standard hunting spawns so cleared camps
+             * repopulate continuously across the 1,000-citizen world. */
+            uint32_t hi_pct = 100u - (pop_extra * 86u) / 870u;
+            maximum = (maximum / 100u) * hi_pct;
+            if (hdef && hdef->experience <= 500u && maximum > 20000u) {
+                uint32_t cap_ms = 20000u + ((870u - pop_extra) * 140u);
+                if (maximum > cap_ms) maximum = cap_ms;
+            }
+        }
+        uint32_t floor_ms;
+        if (online > 200u) {
+            floor_ms = (hdef && hdef->experience <= 30u) ? 7000u
+                     : ((hdef && hdef->experience <= 180u) ? 9000u : 13000u);
+        } else {
+            floor_ms = (hdef && hdef->experience <= 30u) ? 16000u
+                     : ((online > 100u && hdef && hdef->experience <= 180u) ? 20000u : 28000u);
+        }
+        if (maximum < floor_ms) maximum = floor_ms;
+    }
     uint32_t minimum = maximum / 2u;
     uint32_t span = maximum - minimum + 1u;
     runtime->next_spawn_ms = now + minimum + world_random(world) % span;
@@ -12722,17 +16641,31 @@ static void award_monster_experience(GameWorld* world, GameSession* killer, uint
     if (!killer || !killer->active || !killer->logged_in) return;
 
     /* Check if killer is in a party with shared exp active */
-    if (killer->party_leader_slot != 0xFF && killer->party_leader_slot < world->session_count) {
+    if (killer->party_leader_slot != NO_SESSION_SLOT &&
+        killer->party_leader_slot < world->session_count &&
+        killer->z < 16u) {
         GameSession* leader = &world->sessions[killer->party_leader_slot];
         if (leader->active && leader->logged_in && leader->party_shared_exp) {
             GameSession* eligible[MAX_GAME_SESSIONS];
-            uint8_t count = 0;
-            for (int i = 0; i < world->session_count; ++i) {
-                GameSession* mem = &world->sessions[i];
-                if (mem->active && mem->logged_in && mem->party_leader_slot == killer->party_leader_slot &&
-                    mem->z == killer->z &&
-                    chebyshev_distance(mem->x, mem->y, killer->x, killer->y) <= 30) {
-                    eligible[count++] = mem;
+            uint16_t count = 0;
+            const PlayerMask* fmask = &world->player_floor_mask[killer->z];
+            int kx = (int)killer->x;
+            int ky = (int)killer->y;
+            for (int pw = 0; pw < PLAYER_MASK_WORDS; ++pw) {
+                uint64_t pbits = fmask->w[pw];
+                while (pbits) {
+                    int i = (pw << 6) + ctz64(pbits);
+                    pbits &= pbits - 1u;
+                    if (abs((int)world->session_x[i] - kx) > 30 ||
+                        abs((int)world->session_y[i] - ky) > 30) {
+                        continue;
+                    }
+                    GameSession* mem = &world->sessions[i];
+                    if (mem->active && mem->logged_in &&
+                        mem->party_leader_slot == killer->party_leader_slot &&
+                        mem->z == killer->z) {
+                        eligible[count++] = mem;
+                    }
                 }
             }
 
@@ -12740,7 +16673,7 @@ static void award_monster_experience(GameWorld* world, GameSession* killer, uint
                 /* 10% bonus experience split among members */
                 uint32_t total = (experience * 110u) / 100u;
                 uint32_t split = total / count;
-                for (uint8_t i = 0; i < count; ++i) {
+                for (uint16_t i = 0; i < count; ++i) {
                     award_experience(eligible[i], split);
                 }
                 return;
@@ -12757,33 +16690,41 @@ static void remove_dead_monster(GameWorld* world, int slot,
     Monster* monster = &world->monsters[slot];
     const MonsterDefinition* type = monster->definition
         ? monster->definition : monster_catalog_fallback();
-    int stack = tile_stack_position(world, monster->x, monster->y, monster->z,
-                                    TILE_THING_MONSTER, (uint8_t)slot);
     uint32_t id = monster->id;
     uint16_t x = monster->x;
     uint16_t y = monster->y;
     uint8_t z = monster->z;
     uint16_t home_index = monster->home_index;
     uint32_t experience = type->experience;
+    uint8_t boss_bit = (world->monster_exp_tier[slot] & 0x08u);
     InventoryItem corpse = monster->corpse;
-    if (stack >= 0) {
-        for (int i = 0; i < world->session_count; ++i) {
-            GameSession* viewer = &world->sessions[i];
-            if (!viewer->active || !position_visible(viewer, x, y, z)) {
-                continue;
+    PlayerMask hmask = (z < 16u) ? (world->human_transport_mask & world->player_floor_mask[z]) : pmask_zero();
+    if (hmask) {
+        int stack = tile_stack_position(world, x, y, z,
+                                        TILE_THING_MONSTER, (uint16_t)slot);
+        if (stack >= 0) {
+            while (hmask) {
+                int i = ctz64(hmask);
+                hmask &= hmask - 1u;
+                GameSession* viewer = &world->sessions[i];
+                if (!has_client_transport(viewer) ||
+                    !position_visible(viewer, x, y, z)) {
+                    continue;
+                }
+                NetMsgWriter w;
+                out_begin(&w);
+                nmw_u8(&w, SERVER_TILE_THING_REMOVE);
+                add_position(&w, x, y, z);
+                nmw_u8(&w, (uint8_t)stack);
+                out_send(viewer, &w);
             }
-            NetMsgWriter w;
-            out_begin(&w);
-            nmw_u8(&w, SERVER_TILE_THING_REMOVE);
-            add_position(&w, x, y, z);
-            nmw_u8(&w, (uint8_t)stack);
-            out_send(viewer, &w);
         }
     }
     memset(monster, 0, sizeof(*monster));
-    monster->master_slot = 0xFF;
-    monster->master_monster_slot = 0xFF;
-    monster->target_slot = 0xFF;
+    world_untrack_monster(world, slot, id);
+    monster->master_slot = NO_SESSION_SLOT;
+    monster->master_monster_slot = NO_MONSTER_SLOT;
+    monster->target_slot = NO_SESSION_SLOT;
     if (home_index < world->monster_home_count) {
         MonsterHomeRuntime* runtime = find_monster_home_runtime(world, home_index, 0);
         if (runtime) {
@@ -12804,41 +16745,89 @@ static void remove_dead_monster(GameWorld* world, int slot,
     }
     broadcast_tile_refresh(world, x, y, z, 0);
     broadcast_world_container_windows(world, 0);
-    for (int i = 0; i < world->session_count; ++i) {
-        GameSession* player = &world->sessions[i];
-        if (player->attack_target_id == id) {
-            clear_target(player, player->active && player->logged_in);
+    if (z < 16u) {
+        const PlayerMask* fmask = &world->player_floor_mask[z];
+        for (int pw = 0; pw < PLAYER_MASK_WORDS; ++pw) {
+            uint64_t w = fmask->w[pw];
+            while (w) {
+                int i = (pw << 6) + ctz64(w);
+                w &= w - 1u;
+                if (abs((int)world->session_x[i] - (int)x) > 12 ||
+                    abs((int)world->session_y[i] - (int)y) > 12) {
+                    continue;
+                }
+                GameSession* player = &world->sessions[i];
+                if (player->attack_target_id == id) {
+                    clear_target(player, player->active && player->logged_in);
+                }
+            }
         }
-    }
-    for (int i = 0; i < MAX_MONSTERS; ++i) {
-        Monster* other = &world->monsters[i];
-        if (other->active && other->summon_target_id == id) {
-            other->summon_target_id = 0;
-        }
-        if (other->active && other->master_monster_slot == (uint8_t)slot) {
-            broadcast_magic_effect_world(world, other->x, other->y, other->z, EFFECT_PUFF);
-            remove_dead_monster(world, i, 0, now);
+        for (int mw = 0; mw < MONSTER_MASK_WORDS; ++mw) {
+            uint64_t mmask = world->monster_floor_mask[z][mw];
+            while (mmask) {
+                int i = (mw << 6) + ctz64(mmask);
+                mmask &= mmask - 1u;
+                Monster* other = &world->monsters[i];
+                if (other->active && other->summon_target_id == id) {
+                    other->summon_target_id = 0;
+                }
+                if (other->active && other->master_monster_slot == (uint16_t)slot) {
+                    broadcast_magic_effect_world(world, other->x, other->y, other->z, EFFECT_PUFF);
+                    remove_dead_monster(world, i, 0, now);
+                }
+            }
         }
     }
     if (killer && killer->active && killer->logged_in) {
         award_monster_experience(world, killer, experience);
+        if (boss_bit && type && type->name[0]) {
+            ai_director_on_boss_killed(killer, type->name, now);
+        }
     }
+}
+
+static GameSession* player_attack_credit(GameSession* attacker)
+{
+    if (!attacker || !attacker->is_bot || attacker->bot_owner_id == 0) {
+        return attacker;
+    }
+    GameSession* owner = player_by_creature_id(attacker->world,
+                                                attacker->bot_owner_id);
+    if (!owner || !owner->active || !owner->logged_in) {
+        return attacker;
+    }
+    if (attacker->bot_mode == PLAYER_BOT_ATTACK_OWNER &&
+        attacker->attack_target_id == owner->creature_id) {
+        return owner; /* explicit sparring is self-directed, not a murder */
+    }
+    if (attacker->bot_mode == PLAYER_BOT_FOLLOW &&
+        owner->attack_target_id == attacker->attack_target_id) {
+        return owner; /* assistance inherits the owner's PvP liability */
+    }
+    return attacker; /* autonomous/defensive retaliation keeps its own rights */
 }
 
 static void player_attack_target(GameSession* attacker, uint32_t now)
 {
-    if (!attacker->attack_target_id ||
-        (int32_t)(now - attacker->next_attack_ms) < 0) {
+    uint32_t tid = attacker->attack_target_id;
+    if (!tid || (int32_t)(now - attacker->next_attack_ms) < 0) {
         return;
     }
-    InventoryCombatStats attack_stats = inventory_combat_stats(&attacker->inventory);
-    uint8_t attack_range = attack_stats.range ? attack_stats.range : 1;
 
-    GameSession* victim = player_by_creature_id(attacker->world, attacker->attack_target_id);
+    GameSession* victim = (tid < 0x40000000u)
+        ? player_by_creature_id(attacker->world, tid) : 0;
     int monster_slot = -1;
-    Monster* monster = victim ? 0 : monster_by_id(attacker->world, attacker->attack_target_id, &monster_slot);
+    Monster* monster = victim ? 0 : monster_by_id(attacker->world, tid, &monster_slot);
     if (!victim && !monster) {
         clear_target(attacker, 1);
+        return;
+    }
+    if (victim && attacker->is_bot && attacker->bot_owner_id != 0 &&
+        !player_by_creature_id(attacker->world, attacker->bot_owner_id)) {
+        /* Defense in depth: an owned actor cannot conduct PvP while its
+         * controller is offline, even if a future order path leaves a stale
+         * target after the logout cleanup. */
+        clear_target(attacker, 0);
         return;
     }
     int target_x = victim ? victim->x : monster->x;
@@ -12852,6 +16841,19 @@ static void player_attack_target(GameSession* attacker, uint32_t now)
         if (victim == attacker) clear_target(attacker, 1);
         return;
     }
+    int adx = attacker->x > target_x ? (int)attacker->x - target_x : target_x - (int)attacker->x;
+    int ady = attacker->y > target_y ? (int)attacker->y - target_y : target_y - (int)attacker->y;
+    int adist = adx > ady ? adx : ady;
+    if (adist > 7) {
+        attacker->next_attack_ms = now + COMBAT_RANGE_RETRY_MS;
+        return;
+    }
+    if (attacker->is_bot && attacker->inventory.slots[10].type == 0 &&
+        inventory_reload_ammunition(&attacker->inventory)) {
+        trace("[player-ai] %s reloads ammunition\n", attacker->name);
+    }
+    InventoryCombatStats attack_stats = inventory_combat_stats(&attacker->inventory);
+    uint8_t attack_range = attack_stats.range ? attack_stats.range : 1;
     if (!positions_in_attack_range(attacker->x, attacker->y, attacker->z,
                                    target_x, target_y, target_z, attack_range)) {
         attacker->next_attack_ms = now + COMBAT_RANGE_RETRY_MS;
@@ -12881,9 +16883,20 @@ static void player_attack_target(GameSession* attacker, uint32_t now)
                 attacker->next_attack_ms = now + COMBAT_INTERVAL_MS;
                 return;
             }
+            uint16_t ammo_id = attacker->inventory.slots[10].type;
             WorldMapEquipmentInfo ammo;
-            world_map_item_equipment_info(attacker->inventory.slots[10].type, &ammo);
-            missile_type = (ammo.ammo_type == 2) ? MISSILE_ARROW : MISSILE_BOLT;
+            memset(&ammo, 0, sizeof(ammo));
+            world_map_item_equipment_info(ammo_id, &ammo);
+            if (ammo_id == 3450u) {
+                missile_type = MISSILE_POWER_BOLT;
+            } else if (ammo_id == 3448u) {
+                missile_type = MISSILE_POISON_ARROW;
+            } else if (ammo_id == 3449u) {
+                missile_type = MISSILE_BURST_ARROW;
+            } else {
+                missile_type = (ammo.ammo_type == 2 || ammo_id == 3447u)
+                    ? MISSILE_ARROW : MISSILE_BOLT;
+            }
 
             if (attacker->inventory.slots[10].subtype > 1) {
                 attacker->inventory.slots[10].subtype--;
@@ -12891,32 +16904,69 @@ static void player_attack_target(GameSession* attacker, uint32_t now)
                 attacker->inventory.slots[10].type = 0;
                 attacker->inventory.slots[10].subtype = 0;
             }
-            NetMsgWriter inv_w;
-            out_begin(&inv_w);
-            append_container_window_sync(attacker, &inv_w, 1);
-            inventory_write_state(&attacker->inventory, &inv_w);
-            out_send(attacker, &inv_w);
+            if (has_client_transport(attacker)) {
+                NetMsgWriter inv_w;
+                out_begin(&inv_w);
+                append_container_window_sync(attacker, &inv_w, 1);
+                inventory_write_state(&attacker->inventory, &inv_w);
+                out_send(attacker, &inv_w);
+            }
         } else if (is_thrown) {
-            missile_type = MISSILE_SPEAR;
+            uint16_t thrown_id = attacker->inventory.slots[thrown_slot].type;
+            uint32_t fragility = 7u;
+            if (thrown_id == 3287u) {
+                missile_type = MISSILE_THROWING_STAR;
+                fragility = 10u;
+            } else if (thrown_id == 3298u) {
+                missile_type = MISSILE_THROWING_KNIFE;
+                fragility = 7u;
+            } else if (thrown_id == 1781u) {
+                missile_type = MISSILE_SMALL_STONE;
+                fragility = 7u;
+            } else {
+                missile_type = MISSILE_SPEAR;
+                fragility = 3u;
+            }
             if (attacker->inventory.slots[thrown_slot].subtype > 1) {
                 attacker->inventory.slots[thrown_slot].subtype--;
             } else {
                 attacker->inventory.slots[thrown_slot].type = 0;
                 attacker->inventory.slots[thrown_slot].subtype = 0;
             }
-            if ((rand() % 2) == 0) {
-                InventoryItem dropped_spear;
-                memset(&dropped_spear, 0, sizeof(dropped_spear));
-                dropped_spear.type = 3277;
-                dropped_spear.subtype = 1;
-                floor_add(attacker->world, target_x, target_y, target_z, dropped_spear);
+            if ((world_random(attacker->world) % 100u) >= fragility) {
+                int merged_floor = 0;
+                GameWorld* fw = attacker->world;
+                if ((unsigned)target_z < 16u &&
+                    (fw->floor_z_mask & (1u << target_z)) &&
+                    (fw->floor_hash_mask & spatial_tile_bit(target_x, target_y))) {
+                    for (int fi = (int)fw->floor_count - 1; fi >= 0; --fi) {
+                        FloorItem* fl = &fw->floor_items[fi];
+                        if (fl->x == target_x && fl->y == target_y && fl->z == target_z &&
+                            fl->item.type == thrown_id && fl->item.subtype > 0 &&
+                            fl->item.subtype < 100u) {
+                            fl->item.subtype++;
+                            merged_floor = 1;
+                            break;
+                        }
+                    }
+                }
+                if (!merged_floor) {
+                    InventoryItem dropped_thrown;
+                    memset(&dropped_thrown, 0, sizeof(dropped_thrown));
+                    dropped_thrown.type = thrown_id;
+                    dropped_thrown.container = INVENTORY_NO_CONTAINER;
+                    dropped_thrown.subtype = 1;
+                    floor_add(attacker->world, target_x, target_y, target_z, dropped_thrown);
+                }
                 broadcast_tile_refresh(attacker->world, target_x, target_y, target_z, 0);
             }
-            NetMsgWriter inv_w;
-            out_begin(&inv_w);
-            append_container_window_sync(attacker, &inv_w, 1);
-            inventory_write_state(&attacker->inventory, &inv_w);
-            out_send(attacker, &inv_w);
+            if (has_client_transport(attacker)) {
+                NetMsgWriter inv_w;
+                out_begin(&inv_w);
+                append_container_window_sync(attacker, &inv_w, 1);
+                inventory_write_state(&attacker->inventory, &inv_w);
+                out_send(attacker, &inv_w);
+            }
         }
     }
 
@@ -12932,7 +16982,11 @@ static void player_attack_target(GameSession* attacker, uint32_t now)
             clear_target(attacker, 1);
             return;
         }
-        register_pvp_combat(attacker, victim, now);
+        /* Owned AI is an extension of its controller for PvP law: the owner,
+         * not a disposable bot identity, receives fight lock, skull and frag
+         * attribution. Autonomous bots continue to account for themselves. */
+        GameSession* credited_attacker = player_attack_credit(attacker);
+        register_pvp_combat(credited_attacker, victim, now);
 
         InventoryCombatStats defense_stats = inventory_combat_stats(&victim->inventory);
         int can_defend = (int32_t)(now - victim->next_defense_ms) >= 0;
@@ -12952,7 +17006,8 @@ static void player_attack_target(GameSession* attacker, uint32_t now)
             advance_player_skill(victim, COMBAT_SKILL_SHIELDING, 1);
         }
         if (result.damage > 0) {
-            apply_player_damage_from(victim, attacker, result.damage, now);
+            apply_player_damage_from(victim, credited_attacker,
+                                     result.damage, now, 0);
         } else {
             broadcast_magic_effect(attacker, victim->x, victim->y, victim->z,
                                    EFFECT_PUFF);
@@ -12961,6 +17016,10 @@ static void player_attack_target(GameSession* attacker, uint32_t now)
     }
 
     if (monster) {
+        ai_director_on_player_attack_monster(attacker, monster, now);
+        if (attacker->attack_target_id != monster->id) {
+            return;
+        }
         const MonsterDefinition* type = monster->definition
             ? monster->definition : monster_catalog_fallback();
         uint32_t skill = type->fist_fighting > 0
@@ -12976,15 +17035,14 @@ static void player_attack_target(GameSession* attacker, uint32_t now)
         if (result.damage > 0) {
             uint32_t damage = result.damage < monster->health
                 ? result.damage : monster->health;
-            uint32_t recorded = monster->damage_by_slot[attacker->slot];
-            monster->damage_by_slot[attacker->slot] =
-                damage > 0xFFFFFFFFu - recorded
-                ? 0xFFFFFFFFu : recorded + damage;
+            monster_add_damage(monster, attacker->slot, damage);
             monster->next_ai_ms = now;
-            if (monster->target_slot == 0xFF) {
+            monster_invalidate_due(attacker->world, monster_slot);
+            if (monster->target_slot == NO_SESSION_SLOT) {
                 monster->target_slot = attacker->slot;
             } else if (monster->target_slot != attacker->slot && type->strategy[2] > 0) {
-                if (monster->damage_by_slot[attacker->slot] > monster->damage_by_slot[monster->target_slot]) {
+                if (monster_get_damage(monster, attacker->slot) >
+                    monster_get_damage(monster, monster->target_slot)) {
                     monster->target_slot = attacker->slot;
                 }
             }
@@ -13000,6 +17058,452 @@ static void player_attack_target(GameSession* attacker, uint32_t now)
                                    EFFECT_PUFF);
         }
     }
+}
+
+static int player_bot_target_is_ignored(GameSession* bot, uint32_t target_id,
+                                        uint32_t now)
+{
+    if (!bot || !target_id || bot->bot_ignored_target_id != target_id) return 0;
+    if ((int32_t)(now - bot->bot_ignore_target_until_ms) < 0) return 1;
+    bot->bot_ignored_target_id = 0;
+    bot->bot_ignore_target_until_ms = 0;
+    return 0;
+}
+
+static int player_bot_target_valid(GameSession* bot, uint32_t target_id,
+                                   uint32_t now)
+{
+    if (!bot || !target_id || target_id == bot->creature_id ||
+        player_bot_target_is_ignored(bot, target_id, now)) return 0;
+    GameSession* player = player_by_creature_id(bot->world, target_id);
+    if (player) {
+        return player->health > 0 &&
+               position_visible(bot, player->x, player->y, player->z);
+    }
+    Monster* monster = monster_by_id(bot->world, target_id, 0);
+    return monster && monster->health > 0 &&
+           position_visible(bot, monster->x, monster->y, monster->z);
+}
+
+static void player_bot_assign_attack(GameSession* bot, uint32_t target_id)
+{
+    if (!bot) return;
+    if (bot->attack_target_id != target_id) {
+        bot->walk_count = 0;
+        bot->bot_cached_path_target_id = 0;
+        bot->attack_target_id = target_id;
+        bot->bot_last_target_id = target_id;
+        bot->bot_path_failures = 0;
+    }
+    bot->follow_target_id = 0;
+    bot->chase_mode = 1;
+}
+
+static uint32_t player_bot_defensive_target(GameSession* bot, uint32_t now,
+                                            uint32_t* candidates)
+{
+    if (!bot || !bot->attacked_by_players_mask || bot->z >= 16u) return 0;
+    if (bot->bot_owner_id != 0 &&
+        !player_by_creature_id(bot->world, bot->bot_owner_id)) {
+        return 0;
+    }
+    int best_distance = 0x7FFFFFFF;
+    uint32_t best_id = 0;
+    PlayerMask pmask = bot->attacked_by_players_mask &
+                     bot->world->player_floor_mask[bot->z];
+    while (pmask) {
+        int i = ctz64(pmask);
+        pmask &= pmask - 1u;
+        if (candidates) ++*candidates;
+        GameSession* player = &bot->world->sessions[i];
+        if (player == bot || !player->active || !player->logged_in ||
+            player->dead || player->health == 0 ||
+            player->z != bot->z) continue;
+        int distance = chebyshev_distance(bot->x, bot->y,
+                                          player->x, player->y);
+        if (distance < best_distance &&
+            position_visible(bot, player->x, player->y, player->z) &&
+            !player_bot_target_is_ignored(bot, player->creature_id, now)) {
+            best_distance = distance;
+            best_id = player->creature_id;
+        }
+    }
+    return best_id;
+}
+
+static uint32_t player_bot_nearest_monster(GameSession* bot, uint32_t now,
+                                           uint32_t* candidates)
+{
+    if (!bot || bot->z >= 16u) return 0;
+    int best_distance = 0x7FFFFFFF;
+    uint32_t best_id = 0;
+    for (int mw = 0; mw < MONSTER_MASK_WORDS; ++mw) {
+        uint64_t mmask = bot->world->monster_floor_mask[bot->z][mw];
+        while (mmask) {
+            int i = (mw << 6) + ctz64(mmask);
+            mmask &= mmask - 1u;
+            if (candidates) ++*candidates;
+            Monster* monster = &bot->world->monsters[i];
+            if (!monster->active || monster->health == 0 ||
+                monster->master_slot != NO_SESSION_SLOT ||
+                monster->master_monster_slot != NO_MONSTER_SLOT ||
+                monster->z != bot->z) continue;
+            int distance = chebyshev_distance(bot->x, bot->y,
+                                              monster->x, monster->y);
+            if (distance < best_distance &&
+                position_visible(bot, monster->x, monster->y, monster->z) &&
+                !player_bot_target_is_ignored(bot, monster->id, now)) {
+                best_distance = distance;
+                best_id = monster->id;
+            }
+        }
+    }
+    return best_id;
+}
+
+enum PlayerBotFloorTransitionResult {
+    PLAYER_BOT_FLOOR_NOT_FOUND = 0,
+    PLAYER_BOT_FLOOR_HANDLED = 1,
+    PLAYER_BOT_FLOOR_BLOCKED = 2
+};
+
+static PlayerBotFloorTransitionResult player_bot_try_floor_transition(
+    GameSession* bot, const GameSession* target, uint32_t now)
+{
+    if (!bot || !target || bot->z == target->z) {
+        return PLAYER_BOT_FLOOR_NOT_FOUND;
+    }
+    int diff_z = (int)target->z - (int)bot->z;
+    int diff_x = (int)target->x - (int)bot->x;
+    int diff_y = (int)target->y - (int)bot->y;
+    if (diff_z < -1 || diff_z > 1 ||
+        diff_x < -VIEWPORT_WIDTH || diff_x > VIEWPORT_WIDTH ||
+        diff_y < -VIEWPORT_HEIGHT || diff_y > VIEWPORT_HEIGHT) {
+        return PLAYER_BOT_FLOOR_NOT_FOUND;
+    }
+    const int wanted_dz = diff_z > 0 ? 1 : -1;
+    int best_distance = 0x7FFFFFFF;
+    int best_x = 0;
+    int best_y = 0;
+    int best_use = 0;
+    int best_dx = 0;
+    int best_dy = 0;
+    int best_dz = 0;
+    uint8_t best_item_index = 0;
+    uint16_t best_item_id = 0;
+
+    /* A following bot is normally only a few squares behind when its owner
+     * changes floor. Prefer the real nearby ladder/stair/hole interaction;
+     * long-distance or scripted teleports fall back to catch-up below. */
+    for (int dy = -6; dy <= 7; ++dy) {
+        for (int dx = -8; dx <= 9; ++dx) {
+            int x = (int)bot->x + dx;
+            int y = (int)bot->y + dy;
+            WorldMapTile tile;
+            if (!get_tile(bot->world, x, y, bot->z, &tile)) continue;
+            for (int item_index = 0; item_index < tile.count; ++item_index) {
+                uint16_t item_id = tile.items[item_index].id;
+                int use = (wanted_dz < 0 &&
+                           (item_id == 1948 || item_id == 1968)) ||
+                          (wanted_dz > 0 && item_id == 435);
+                int8_t move_dx = 0;
+                int8_t move_dy = 0;
+                int8_t move_dz = 0;
+                int collision = world_map_collision_displacement(
+                    item_id, &move_dx, &move_dy, &move_dz) &&
+                    ((wanted_dz < 0 && move_dz < 0) ||
+                     (wanted_dz > 0 && move_dz > 0));
+                if (!use && !collision) continue;
+                int distance = chebyshev_distance(bot->x, bot->y, x, y);
+                if (distance >= best_distance) continue;
+                best_distance = distance;
+                best_x = x;
+                best_y = y;
+                best_use = use;
+                best_dx = move_dx;
+                best_dy = move_dy;
+                best_dz = move_dz;
+                best_item_index = (uint8_t)item_index;
+                best_item_id = item_id;
+            }
+        }
+    }
+    if (best_distance == 0x7FFFFFFF) {
+        return PLAYER_BOT_FLOOR_NOT_FOUND;
+    }
+
+    if (best_use && best_distance <= 1) {
+        int stack = tile_stack_position(bot->world, best_x, best_y, bot->z,
+                                        TILE_THING_WORLD,
+                                        best_item_index);
+        if (stack >= 0 && stack < 0x100 &&
+            use_world_item(bot, best_x, best_y, bot->z, best_item_id,
+                           (uint8_t)stack, now)) {
+            return PLAYER_BOT_FLOOR_HANDLED;
+        }
+        return PLAYER_BOT_FLOOR_BLOCKED;
+    }
+    if (!best_use && best_distance == 0) {
+        return teleport_player(bot, best_x + best_dx, best_y + best_dy,
+                               (int)bot->z + best_dz)
+            ? PLAYER_BOT_FLOOR_HANDLED : PLAYER_BOT_FLOOR_BLOCKED;
+    }
+    if ((int32_t)(now - bot->next_step_ms) < 0) {
+        return PLAYER_BOT_FLOOR_HANDLED;
+    }
+    uint8_t direction = 0;
+    uint8_t direction_count = 0;
+    uint8_t range = best_use ? 1u : 0u;
+    if (!chase_path_directions(bot, best_x, best_y, bot->z, range, now,
+                               &direction, 1, &direction_count)) {
+        return PLAYER_BOT_FLOOR_BLOCKED;
+    }
+    do_step(bot, direction, now);
+    return PLAYER_BOT_FLOOR_HANDLED;
+}
+
+static void player_bot_catch_up(GameSession* bot, const GameSession* target,
+                                uint32_t now)
+{
+    if (!bot || !target) return;
+    if (target->z == bot->z &&
+        position_visible(bot, target->x, target->y, target->z)) return;
+    if (target->z != bot->z) {
+        PlayerBotFloorTransitionResult transition =
+            player_bot_try_floor_transition(bot, target, now);
+        if (transition != PLAYER_BOT_FLOOR_NOT_FOUND) return;
+    }
+    uint16_t x = target->x;
+    uint16_t y = target->y;
+    if (!find_adjacent_walkable(bot->world, target->x, target->y,
+                                target->z, &x, &y)) return;
+    if (teleport_player(bot, x, y, target->z)) {
+        bot->next_step_ms = now + PLAYER_BOT_THINK_MS;
+    }
+}
+
+static void player_bot_try_healing(GameSession* bot, GameSession* owner,
+                                   uint32_t now)
+{
+    if (!bot || (int32_t)(now - bot->next_spell_ms) < 0) return;
+    uint8_t base_vocation = (uint8_t)((bot->vocation - 1u) % 4u + 1u);
+    if (base_vocation == 4u && owner &&
+        bot->bot_mode == PLAYER_BOT_FOLLOW && owner->health > 0 &&
+        owner->health * 100u < owner->max_health * 65u &&
+        owner->z == bot->z &&
+        chebyshev_distance(bot->x, bot->y, owner->x, owner->y) <= 7 &&
+        bot->mana >= 70u) {
+        char spell[80];
+        snprintf(spell, sizeof(spell), "exura sio \"%s\"", owner->name);
+        handle_spell(bot, spell, now);
+        return;
+    }
+    if (bot->health * 100u >= bot->max_health * 55u) return;
+    if (bot->level >= 20u && bot->mana >= 160u &&
+        bot->health * 100u < bot->max_health * 35u) {
+        handle_spell(bot, "exura vita", now);
+    } else if (bot->mana >= 40u) {
+        handle_spell(bot, "exura gran", now);
+    } else if (bot->mana >= 25u) {
+        handle_spell(bot, "exura", now);
+    }
+}
+
+static void player_bot_try_rune_work(GameSession* bot, uint32_t now)
+{
+    if (!bot || bot->attack_target_id || bot->walk_count ||
+        (int32_t)(now - bot->bot_next_rune_ms) < 0) return;
+    bot->bot_next_rune_ms = now + 12000u + world_random(bot->world) % 12000u;
+    const char* words = 0;
+    if (!player_bot_preferred_rune(bot, &words) || !words ||
+        inventory_count_item(&bot->inventory, 3147) == 0) return;
+    if ((int32_t)(now - bot->next_spell_ms) >= 0) {
+        handle_spell(bot, words, now);
+    }
+}
+
+static void player_bot_roam_step(GameSession* bot, uint32_t now)
+{
+    if (!bot || bot->walk_count ||
+        (int32_t)(now - bot->next_step_ms) < 0 ||
+        (int32_t)(now - bot->bot_next_roam_ms) < 0) return;
+    static const uint8_t directions[8] = {
+        DIR_NORTH, DIR_EAST, DIR_SOUTH, DIR_WEST,
+        DIR_NORTHEAST, DIR_SOUTHEAST, DIR_SOUTHWEST, DIR_NORTHWEST
+    };
+    unsigned first = world_random(bot->world) % 8u;
+    for (unsigned i = 0; i < 8u; ++i) {
+        uint8_t direction = directions[(first + i) % 8u];
+        int dx = 0;
+        int dy = 0;
+        direction_delta(direction, &dx, &dy);
+        int x = (int)bot->x + dx;
+        int y = (int)bot->y + dy;
+        if (tile_walkable_for_creature(bot->world, x, y, bot->z) &&
+            !tile_has_creature_at(bot->world, x, y, bot->z)) {
+            queue_step(bot, direction);
+            break;
+        }
+    }
+    bot->bot_next_roam_ms = now + 650u + world_random(bot->world) % 900u;
+}
+
+static void player_bot_ambient_speech(GameSession* bot, uint32_t now)
+{
+    if (!bot || (int32_t)(now - bot->bot_next_talk_ms) < 0) return;
+    static const char* const lines[] = {
+        "Checking my supplies.",
+        "The road is clear.",
+        "I am ready for the next hunt.",
+        "Stay alert. Creatures may be nearby."
+    };
+    bot->bot_next_talk_ms = now + 22000u + world_random(bot->world) % 24000u;
+    send_spatial_speech(bot, TALKTYPE_SAY,
+        lines[world_random(bot->world) % (sizeof(lines) / sizeof(lines[0]))]);
+}
+
+static uint32_t player_bot_perception_delay(const GameSession* bot)
+{
+    /* Slot/generation phasing prevents actors spawned three seconds apart
+     * (exactly twelve think periods) from bunching forever. */
+    uint32_t phase = bot
+        ? ((uint32_t)bot->slot * 53u + (uint32_t)bot->generation * 17u) %
+          PLAYER_BOT_PERCEPTION_SPREAD_MS
+        : 0u;
+    return PLAYER_BOT_PERCEPTION_MIN_MS + phase;
+}
+
+static void process_player_bot_ai_due(GameSession* bot, uint32_t now)
+{
+    if (bot->bot_dialogue_slot != NO_SESSION_SLOT &&
+        (int32_t)(now - bot->bot_dialogue_deadline_ms) >= 0) {
+        bot->bot_dialogue_slot = NO_SESSION_SLOT;
+        bot->bot_dialogue_deadline_ms = 0;
+    }
+
+    GameSession* owner = player_by_creature_id(bot->world, bot->bot_owner_id);
+    player_bot_try_healing(bot, owner, now);
+
+    if (bot->bot_mode == PLAYER_BOT_FOLLOW && owner) {
+        player_bot_catch_up(bot, owner, now);
+        if (!bot->active || !bot->logged_in || !bot->is_bot) return;
+        if (owner->attack_target_id &&
+            owner->attack_target_id != bot->creature_id &&
+            !player_bot_target_is_ignored(bot, owner->attack_target_id, now)) {
+            player_bot_assign_attack(bot, owner->attack_target_id);
+        } else {
+            bot->attack_target_id = 0;
+            bot->follow_target_id = owner->creature_id;
+            bot->chase_mode = 1;
+        }
+    } else if (bot->bot_mode == PLAYER_BOT_ATTACK_OWNER && owner) {
+        player_bot_catch_up(bot, owner, now);
+        if (!bot->active || !bot->logged_in || !bot->is_bot) return;
+        if (!player_bot_target_is_ignored(bot, owner->creature_id, now)) {
+            player_bot_assign_attack(bot, owner->creature_id);
+        } else if (bot->attack_target_id == owner->creature_id) {
+            /* A failed PZ/path chase remains dormant until its bounded retry
+             * expires instead of being recreated by every AI think tick. */
+            player_bot_assign_attack(bot, 0);
+        }
+    } else if (bot->bot_mode == PLAYER_BOT_STAY) {
+        bot->attack_target_id = 0;
+        bot->follow_target_id = 0;
+        bot->walk_count = 0;
+        bot->bot_cached_path_target_id = 0;
+    } else {
+        bot->follow_target_id = 0;
+        if (bot->attack_target_id &&
+            !player_bot_target_valid(bot, bot->attack_target_id, now)) {
+            player_bot_assign_attack(bot, 0);
+            bot->bot_next_perception_ms = now;
+        }
+        if (!bot->attack_target_id &&
+            (int32_t)(now - bot->bot_next_perception_ms) >= 0) {
+            uint32_t candidates = 0;
+            uint32_t target = player_bot_defensive_target(bot, now,
+                                                           &candidates);
+            if (!target) {
+                target = player_bot_nearest_monster(bot, now, &candidates);
+            }
+            perf_add_bot_perception(candidates);
+            player_bot_assign_attack(bot, target);
+            bot->bot_next_perception_ms = now +
+                player_bot_perception_delay(bot);
+        }
+        if (!bot->attack_target_id) player_bot_roam_step(bot, now);
+    }
+
+    if (!bot->active || !bot->logged_in || !bot->is_bot) return;
+    player_bot_try_rune_work(bot, now);
+    player_bot_ambient_speech(bot, now);
+}
+
+static void process_player_bot_ai(GameSession* bot, uint32_t now)
+{
+    if (!bot || !bot->is_bot || !bot->active || !bot->logged_in ||
+        bot->dead || (int32_t)(now - bot->bot_next_think_ms) < 0) return;
+    uint32_t started_us = perf_now_us();
+    if (is_persistent_ai_player(bot)) {
+        process_persistent_rook_ai(bot, now);
+    } else {
+        bot->bot_next_think_ms = now + PLAYER_BOT_THINK_MS;
+        process_player_bot_ai_due(bot, now);
+    }
+    perf_add(PERF_PLAYER_BOT_AI, perf_now_us() - started_us);
+}
+
+static void process_autonomous_player_bots(GameWorld* world, uint32_t now)
+{
+    if (!world || !world->next_bot_spawn_ms ||
+        (int32_t)(now - world->next_bot_spawn_ms) < 0) return;
+    int count = autonomous_player_bot_count(world);
+    unsigned maximum = player_bot_max_autonomous_target(world);
+    if (world->bot_population_target > maximum) {
+        /* Capacity may shrink after the command (for example when a player
+         * creates owned bots). Clamp once instead of polling an impossible
+         * target forever every three seconds. */
+        world->bot_population_target = (uint16_t)maximum;
+    }
+    while (count > world->bot_population_target) {
+        GameSession* removed = 0;
+        for (int i = world->session_count - 1; i >= 0; --i) {
+            GameSession* bot = &world->sessions[i];
+            if (bot->active && bot->logged_in && is_ephemeral_bot(bot) &&
+                bot->bot_owner_id == 0) {
+                removed = bot;
+                break;
+            }
+        }
+        if (!removed) break;
+        game_session_close(removed);
+        --count;
+    }
+    if (count < world->bot_population_target) {
+        int spawned = 0;
+        uint8_t vocation = (uint8_t)(5u + world_random(world) % 4u);
+        uint16_t level = (uint16_t)(20u + world_random(world) % 51u);
+        for (int i = 0; i < world->session_count; ++i) {
+            GameSession* player = &world->sessions[i];
+            if (player->active && player->logged_in && !player->dead &&
+                !player->is_bot) {
+                if (spawn_player_bot(player, vocation, level, 0, 0, now)) {
+                    ++count;
+                    spawned = 1;
+                    break;
+                }
+            }
+        }
+        if (count < world->bot_population_target && !spawned) {
+            /* No human anchor or no usable spawn tile is not a hot-loop
+             * condition. Recheck occasionally so a later login/move still
+             * satisfies the requested population. */
+            world->next_bot_spawn_ms = now + 30000u;
+            return;
+        }
+    }
+    world->next_bot_spawn_ms = count == world->bot_population_target
+        ? 0 : now + 3000u;
 }
 
 /* ---- remaining 7.7 client commands ----------------------------------------- */
@@ -13366,6 +17870,7 @@ static void handle_packet(GameSession* s, const uint8_t* in, int inlen, uint32_t
     case CLIENT_CANCEL_TARGET:
         s->walk_count = 0;
         clear_target(s, 1);
+        wake_owned_assist_bots(s, now);
         break;
 
     case CLIENT_REFRESH_TILE:
@@ -13464,8 +17969,14 @@ static void handle_packet(GameSession* s, const uint8_t* in, int inlen, uint32_t
 
 /* ---- public ----------------------------------------------------------------- */
 
-void game_session_init(GameSession* s, GameWorld* world, uint8_t slot)
+void game_session_init(GameSession* s, GameWorld* world, uint16_t slot)
 {
+    int same_slot = (s->world == world && s->slot == slot);
+    uint32_t old_cid = same_slot ? s->creature_id : 0u;
+    if (same_slot) {
+        session_release_net(s);
+    }
+    world_clear_session_slot(world, slot, old_cid);
     memset(s, 0, sizeof(*s));
     s->world = world;
     s->slot = slot;
@@ -13483,18 +17994,26 @@ void game_session_init(GameSession* s, GameWorld* world, uint8_t slot)
     }
     make_empty_inventory_state(&s->inventory, &world->inventory_store);
     s->inventory_ready = 0;
-    s->trade_partner_slot = 0xFF;
+    s->trade_partner_slot = NO_SESSION_SLOT;
+    s->party_leader_slot = NO_SESSION_SLOT;
+    s->bot_dialogue_slot = NO_SESSION_SLOT;
 }
 
 int game_world_init(GameWorld* world, GameSession* sessions,
-                    uint8_t session_count)
+                    uint16_t session_count)
 {
+    g_human_transport_word_mask = 0u;
     memset(world, 0, sizeof(*world));
+    world_spatial_index_reset(world);
+    memset(world->player_slot_hint, 0xFF, sizeof(world->player_slot_hint));
+    memset(world->monster_slot_hint, 0xFF, sizeof(world->monster_slot_hint));
     inventory_store_init(&world->inventory_store);
     world->sessions = sessions;
     world->session_count = session_count < MAX_GAME_SESSIONS
         ? session_count : MAX_GAME_SESSIONS;
     world->next_monster_id = 0x40000001u;
+    world->next_bot_id = 0x10010000u;
+    world->next_bot_serial = 1;
     world->rng_state = 0x7A77C0DEu;
     if (!monster_home_catalog_ready() ||
         monster_home_catalog_count() > MONSTER_HOME_CATALOG_MAX_HOMES) {
@@ -13553,7 +18072,7 @@ int game_world_init(GameWorld* world, GameSession* sessions,
         Npc* npc = &world->npcs[i];
         npc->active = 1;
         npc->dir = DIR_SOUTH;
-        npc->interlocutor_slot = 0xFF;
+        npc->interlocutor_slot = NO_SESSION_SLOT;
         npc->definition = definition;
         npc->id = 0x40010000u + (uint32_t)i;
         npc->x = definition->home_x;
@@ -13566,7 +18085,7 @@ int game_world_init(GameWorld* world, GameSession* sessions,
             world->npc_z_end[npc->z] = (uint16_t)(i + 1);
         }
     }
-    for (uint8_t i = 0; i < world->session_count; ++i) {
+    for (uint16_t i = 0; i < world->session_count; ++i) {
         game_session_init(&sessions[i], world, i);
     }
     for (int h = 0; h < houses_count(); ++h) {
@@ -13597,6 +18116,12 @@ int game_world_init(GameWorld* world, GameSession* sessions,
         }
     }
     player_store_load_house_items(world);
+    player_store_load_world_floor(world);
+    /* Startup overlays bypass floor_add; make restored belongings visible
+     * immediately, before any player changes a floor item. */
+    g_floor_idx_world = 0;
+    recalc_floor_masks(world);
+    recompute_item_decay_deadline(world);
     return 1;
 }
 
@@ -13607,16 +18132,22 @@ void game_session_start(GameSession* s, net_sock sock, const char* peer_ip)
         game_session_close(s);
     }
     GameWorld* world = s->world;
-    uint8_t slot = s->slot;
+    uint16_t slot = s->slot;
     uint16_t generation = (uint16_t)(s->generation + 1);
     if (s->inventory_ready) {
         inventory_state_clear(&s->inventory);
     }
     game_session_init(s, world, slot);
+    if (!session_acquire_net(s)) {
+        net_close(sock);
+        printf("[%s] rejected: human net buffer pool exhausted\n", peer_ip);
+        return;
+    }
     s->generation = generation;
     s->sock = sock;
     s->active = 1;
-    s->login_deadline_ms = net_now_ms() + CLIENT_TIMEOUT_MS;
+    world_sync_session_index(s);
+    s->login_deadline_ms = net_now_ms() + CLIENT_TIMEOUT_MS * net_get_time_scale();
     strncpy(s->peer_ip, peer_ip, sizeof(s->peer_ip) - 1);
     printf("[%s] game connection\n", s->peer_ip);
 }
@@ -13656,9 +18187,13 @@ int game_login_waiting_list(const uint8_t* in, int inlen, uint8_t* out,
 
 void game_world_flush(GameWorld* world)
 {
-    for (int i = 0; i < world->session_count; ++i) {
+    if (!g_human_transport_word_mask) return;
+    PlayerMask hmask = world->human_transport_mask;
+    while (hmask) {
+        int i = ctz64(hmask);
+        hmask &= hmask - 1u;
         GameSession* s = &world->sessions[i];
-        if (s->out_pending_len) {
+        if (!s->is_bot && s->out_pending_len) {
             flush_session_output(s);
         }
     }
@@ -13666,6 +18201,14 @@ void game_world_flush(GameWorld* world)
 
 void game_session_close(GameSession* s)
 {
+    if (is_ephemeral_bot(s)) {
+        despawn_player_bot(s, "was dismissed");
+        return;
+    }
+    if (is_persistent_ai_player(s)) {
+        logout_persistent_ai_player(s);
+        return;
+    }
     cancel_trade(s);
     if (!s->active && !s->logged_in) {
         return;
@@ -13689,6 +18232,8 @@ void game_session_close(GameSession* s)
     s->sock = NET_INVALID_SOCK;
     s->active = 0;
     s->logged_in = 0;
+    session_release_net(s);
+    world_clear_session_slot(s->world, s->slot, s->creature_id);
     s->dead = 0;
     ++s->generation;
 }
@@ -13723,8 +18268,12 @@ static void process_incoming_frame(GameSession* s, uint8_t* body, int len)
         return;
     }
     s->last_activity_ms = now;
+    world_invalidate_session_due(s->world, s->slot);
     uint32_t t0 = perf_now_us();
     handle_packet(s, payload, n, now);
+    if (s->active && s->world) {
+        world_invalidate_session_due(s->world, s->slot);
+    }
     uint32_t elapsed = perf_now_us() - t0;
     perf_add(PERF_PACKETS, elapsed);
     if (n > 0) {
@@ -13744,8 +18293,12 @@ static void process_incoming_frame(GameSession* s, uint8_t* body, int len)
 
 void game_session_on_readable(GameSession* s)
 {
-    int capacity = (int)sizeof(s->recv_buffer) - (int)s->recv_used;
-    int received = net_recv_some(s->sock, s->recv_buffer + s->recv_used,
+    GameSessionNet* net = session_net(s);
+    if (!s || !net || s->is_bot || s->sock == NET_INVALID_SOCK) {
+        return;
+    }
+    int capacity = (int)sizeof(net->recv_buffer) - (int)s->recv_used;
+    int received = net_recv_some(s->sock, net->recv_buffer + s->recv_used,
                                  capacity);
     if (received <= 0) {
         printf("[%s] connection closed by client\n", s->peer_ip);
@@ -13759,7 +18312,7 @@ void game_session_on_readable(GameSession* s)
             if (s->recv_used < 2) {
                 return;
             }
-            int len = s->recv_buffer[0] | (s->recv_buffer[1] << 8);
+            int len = net->recv_buffer[0] | (net->recv_buffer[1] << 8);
             if (len < 1 || len > MAX_PACKET_IN) {
                 printf("[%s] bad packet length %d, closing\n",
                        s->peer_ip, len);
@@ -13773,14 +18326,14 @@ void game_session_on_readable(GameSession* s)
         }
 
         uint16_t frame_size = s->recv_expected;
-        process_incoming_frame(s, s->recv_buffer + 2, frame_size - 2);
+        process_incoming_frame(s, net->recv_buffer + 2, frame_size - 2);
         if (!s->active) {
             return;
         }
 
         s->recv_used = (uint16_t)(s->recv_used - frame_size);
         if (s->recv_used != 0) {
-            memmove(s->recv_buffer, s->recv_buffer + frame_size,
+            memmove(net->recv_buffer, net->recv_buffer + frame_size,
                     s->recv_used);
         }
         s->recv_expected = 0;
@@ -13845,6 +18398,11 @@ static void process_light_decay(GameSession* s, uint32_t now)
 
 static void process_player_conditions(GameSession* s, uint32_t now)
 {
+    if (((s->burn_ticks | s->poison_ticks | s->energy_ticks) == 0) &&
+        ((s->invisible_until_ms | s->illusion_until_ms | s->magic_shield_until_ms |
+          s->paralyze_until_ms | s->haste_until_ms | s->drunk_until_ms) == 0)) {
+        return;
+    }
     if (!s->active || !s->logged_in || s->dead) return;
 
     /* Burn condition */
@@ -13853,7 +18411,7 @@ static void process_player_conditions(GameSession* s, uint32_t now)
         s->next_burn_ms = now + 3000;
         broadcast_magic_effect(s, s->x, s->y, s->z, EFFECT_FIRE_AREA);
         apply_player_damage(s, s->burn_damage, now);
-        if (s->dead) return;
+        if (!s->active || !s->logged_in || s->dead) return;
     }
 
     /* Poison condition */
@@ -13862,10 +18420,10 @@ static void process_player_conditions(GameSession* s, uint32_t now)
         s->next_poison_ms = now + 4000;
         broadcast_magic_effect(s, s->x, s->y, s->z, 14); /* poison rings */
         apply_player_damage(s, s->poison_damage, now);
+        if (!s->active || !s->logged_in || s->dead) return;
         if (s->poison_ticks % 2 == 0 && s->poison_damage > 1) {
             s->poison_damage--;
         }
-        if (s->dead) return;
     }
 
     /* Energy condition */
@@ -13874,7 +18432,7 @@ static void process_player_conditions(GameSession* s, uint32_t now)
         s->next_energy_ms = now + 2500;
         broadcast_magic_effect(s, s->x, s->y, s->z, 11); /* energy sparkles */
         apply_player_damage(s, s->energy_damage, now);
-        if (s->dead) return;
+        if (!s->active || !s->logged_in || s->dead) return;
     }
 
     /* Invisibility condition expiration */
@@ -13987,10 +18545,19 @@ static void broadcast_monster_move(GameWorld* world, int slot,
                                    int nx, int ny, int nz,
                                    uint8_t old_stack)
 {
+    if (!g_human_transport_word_mask) return;
+    PERF_SCOPE(PERF_BROADCAST_MOVE);
+    PlayerMask fmask = pmask_zero();
+    if ((unsigned)oz < 16u) fmask |= world->player_floor_mask[oz];
+    if ((unsigned)nz < 16u) fmask |= world->player_floor_mask[nz];
+    PlayerMask hmask = world->human_transport_mask & fmask;
+    if (!hmask) return;
     Monster* monster = &world->monsters[slot];
-    for (int i = 0; i < world->session_count; ++i) {
+    while (hmask) {
+        int i = ctz64(hmask);
+        hmask &= hmask - 1u;
         GameSession* viewer = &world->sessions[i];
-        if (!viewer->active || !viewer->logged_in) {
+        if (!has_client_transport(viewer) || !viewer->logged_in) {
             continue;
         }
         int saw_old = position_visible(viewer, ox, oy, oz);
@@ -14012,7 +18579,7 @@ static void broadcast_monster_move(GameWorld* world, int slot,
         } else {
             nmw_u8(&w, SERVER_TILE_ITEM_ADD);
             add_position(&w, nx, ny, nz);
-            add_monster(&w, viewer, monster, (uint8_t)slot);
+            add_monster(&w, viewer, monster, (uint16_t)slot);
         }
         out_send(viewer, &w);
     }
@@ -14020,15 +18587,21 @@ static void broadcast_monster_move(GameWorld* world, int slot,
 
 static void broadcast_monster_turn(GameWorld* world, int slot, uint8_t dir)
 {
+    if (!g_human_transport_word_mask) return;
     Monster* monster = &world->monsters[slot];
+    if (monster->z >= 16u) return;
+    PlayerMask hmask = world->human_transport_mask & world->player_floor_mask[monster->z];
+    if (!hmask) return;
     int stack = tile_stack_position(world, monster->x, monster->y, monster->z,
-                                    TILE_THING_MONSTER, (uint8_t)slot);
+                                    TILE_THING_MONSTER, (uint16_t)slot);
     if (stack < 0) {
         return;
     }
-    for (int i = 0; i < world->session_count; ++i) {
+    while (hmask) {
+        int i = ctz64(hmask);
+        hmask &= hmask - 1u;
         GameSession* viewer = &world->sessions[i];
-        if (!viewer->active || !viewer->logged_in ||
+        if (!has_client_transport(viewer) || !viewer->logged_in ||
             !position_visible(viewer, monster->x, monster->y, monster->z)) {
             continue;
         }
@@ -14072,19 +18645,49 @@ static int monster_home_player_distance(const GameWorld* world,
                                         int maximum)
 {
     int best = maximum + 1;
-    for (int i = 0; i < world->session_count; ++i) {
-        const GameSession* player = &world->sessions[i];
-        if (!player->active || !player->logged_in || player->dead ||
-            player->z != home->z) {
-            continue;
+    if (home->z >= 16u) return best;
+    const int hx = (int)home->x;
+    const int hy = (int)home->y;
+    if (!g_virtual_tiny_world_active && g_spatial_idx_world == world && maximum <= 64) {
+        int min_cx = (hx - maximum) >> 5;
+        int max_cx = (hx + maximum) >> 5;
+        int min_cy = (hy - maximum) >> 5;
+        int max_cy = (hy + maximum) >> 5;
+        for (int cy = min_cy; cy <= max_cy; ++cy) {
+            for (int cx = min_cx; cx <= max_cx; ++cx) {
+                uint16_t cb = spatial_chunk_bucket(cx, cy, (int)home->z);
+                for (uint16_t i = g_chunk_head_p[cb]; i != SPATIAL_INVALID_SLOT; i = g_session_chunk_next[i]) {
+                    if (world->session_z[i] != home->z) continue;
+                    int dx = abs((int)world->session_x[i] - hx);
+                    if (dx >= best) continue;
+                    int dy = abs((int)world->session_y[i] - hy);
+                    if (dy >= best) continue;
+                    const GameSession* player = &world->sessions[i];
+                    if (player->active && player->logged_in && !player->dead &&
+                        player->z == home->z) {
+                        best = dx > dy ? dx : dy;
+                    }
+                }
+            }
         }
-        int dx = (int)player->x - (int)home->x;
-        int dy = (int)player->y - (int)home->y;
-        if (dx < 0) dx = -dx;
-        if (dy < 0) dy = -dy;
-        int distance = dx > dy ? dx : dy;
-        if (distance < best) {
-            best = distance;
+        return best;
+    }
+    const PlayerMask* fmask = &world->player_floor_mask[home->z];
+    for (int pw = 0; pw < PLAYER_MASK_WORDS; ++pw) {
+        uint64_t w = fmask->w[pw];
+        while (w) {
+            int i = (pw << 6) + ctz64(w);
+            w &= w - 1u;
+            int dx = abs((int)world->session_x[i] - hx);
+            if (dx >= best) continue;
+            int dy = abs((int)world->session_y[i] - hy);
+            if (dy >= best) continue;
+            int distance = dx > dy ? dx : dy;
+            const GameSession* player = &world->sessions[i];
+            if (player->active && player->logged_in && !player->dead &&
+                player->z == home->z) {
+                best = distance;
+            }
         }
     }
     return best;
@@ -14093,11 +18696,64 @@ static int monster_home_player_distance(const GameWorld* world,
 static int tile_visible_to_any_player(const GameWorld* world,
                                       int x, int y, int z)
 {
-    for (int i = 0; i < world->session_count; ++i) {
-        const GameSession* player = &world->sessions[i];
-        if (player->active && player->logged_in && !player->dead &&
-            position_visible(player, x, y, z)) {
-            return 1;
+    if ((unsigned)z >= 16u) return 0;
+    const int min_bx = x - 3;
+    const int min_by = y - 3;
+    if (!g_virtual_tiny_world_active && g_spatial_idx_world == world) {
+        int min_cx = min_bx >> 5;
+        int max_cx = (x + 3) >> 5;
+        int min_cy = min_by >> 5;
+        int max_cy = (y + 3) >> 5;
+        for (int cy = min_cy; cy <= max_cy; ++cy) {
+            for (int cx = min_cx; cx <= max_cx; ++cx) {
+                uint16_t cb = spatial_chunk_bucket(cx, cy, z);
+                for (uint16_t i = g_chunk_head_p[cb]; i != SPATIAL_INVALID_SLOT; i = g_session_chunk_next[i]) {
+                    if (world->session_z[i] != (uint8_t)z) continue;
+                    if ((uint32_t)((int)world->session_x[i] - min_bx) <= 6u &&
+                        (uint32_t)((int)world->session_y[i] - min_by) <= 6u) {
+                        const GameSession* player = &world->sessions[i];
+                        if (player->active && player->logged_in && !player->dead) {
+                            return 1;
+                        }
+                    }
+                }
+            }
+        }
+        if (g_human_transport_word_mask) {
+            PlayerMask hmask = world->human_transport_mask & world->player_floor_mask[z];
+            while (hmask) {
+                int i = ctz64(hmask);
+                hmask &= hmask - 1u;
+                const GameSession* player = &world->sessions[i];
+                if (!player->is_bot && has_client_transport(player) &&
+                    player->active && player->logged_in && !player->dead &&
+                    position_visible(player, x, y, z)) {
+                    return 1;
+                }
+            }
+        }
+        return 0;
+    }
+    const PlayerMask* fmask = &world->player_floor_mask[z];
+    for (int pw = 0; pw < PLAYER_MASK_WORDS; ++pw) {
+        uint64_t w = fmask->w[pw];
+        while (w) {
+            int i = (pw << 6) + ctz64(w);
+            w &= w - 1u;
+            if ((uint32_t)((int)world->session_x[i] - min_bx) <= 6u &&
+                (uint32_t)((int)world->session_y[i] - min_by) <= 6u) {
+                const GameSession* player = &world->sessions[i];
+                if (player->active && player->logged_in && !player->dead) {
+                    return 1;
+                }
+            } else if (world->human_transport_mask.w[pw] & (static_cast<uint64_t>(1) << (i & 63))) {
+                const GameSession* player = &world->sessions[i];
+                if (!player->is_bot && has_client_transport(player) &&
+                    player->active && player->logged_in && !player->dead &&
+                    position_visible(player, x, y, z)) {
+                    return 1;
+                }
+            }
         }
     }
     return 0;
@@ -14107,12 +18763,114 @@ static int find_home_spawn_point(GameWorld* world,
                                  const MonsterHomeDefinition* home,
                                  const MonsterHomeRuntime* runtime,
                                  int hide_from_players,
+                                 uint32_t pre_online,
                                  uint16_t* result_x, uint16_t* result_y)
 {
     int search_radius = runtime->active_monsters == 0
         ? (home->radius < 1 ? home->radius : 1)
         : (home->radius < 10 ? home->radius : 10);
-    for (int radius = 0; radius <= search_radius; ++radius) {
+    int hx = (int)home->x;
+    int hy = (int)home->y;
+    uint8_t hz = home->z;
+
+    /* Fast path: check radius == 0 (home center) before allocating/stamping
+     * local grids or querying sector bitboards! */
+    if (!tile_has_creature(world, hx, hy, hz) &&
+        (!hide_from_players || !tile_visible_to_any_player(world, hx, hy, hz)) &&
+        tile_walkable_for_creature(world, hx, hy, hz)) {
+        *result_x = (uint16_t)hx;
+        *result_y = (uint16_t)hy;
+        return 1;
+    }
+    if (search_radius <= 0 &&
+        (!hide_from_players || runtime->active_monsters >= home->maximum)) {
+        return 0;
+    }
+
+    int h_base_cx = 0, h_base_cy = 0;
+    const uint32_t* h_cwalk_rows[4] = {0, 0, 0, 0};
+    int h_cwalk_fast = ai_init_monster_cwalk_win(
+        world, hx, hy, hz, &h_base_cx, &h_base_cy, h_cwalk_rows, 0);
+    int h_cwalk_single = (h_cwalk_fast && h_cwalk_rows[1] == 0 && h_cwalk_rows[2] == 0);
+    #define HOME_WIN_CWALK(wx, wy) \
+        (h_cwalk_single \
+            ? (int)((h_cwalk_rows[0][(wy) & 31] >> ((wx) & 31)) & 1u) \
+            : (h_cwalk_fast \
+                ? (int)((h_cwalk_rows[((((wy) >> 5) - h_base_cy) << 1) | (((wx) >> 5) - h_base_cx)][(wy) & 31] >> ((wx) & 31)) & 1u) \
+                : tile_walkable_for_creature(world, (wx), (wy), hz)))
+
+    int use_fast_grid = (!g_virtual_tiny_world_active && g_spatial_idx_world == world &&
+                         !g_human_transport_word_mask && hz < 16u);
+    uint8_t occ_grid[21][21];
+    uint8_t pvis_grid[21][21]; /* bit0: player within +/-3, bit1: player within +/-2 */
+    if (use_fast_grid) {
+        memset(occ_grid, 0, sizeof(occ_grid));
+        if (hide_from_players) {
+            memset(pvis_grid, 0, sizeof(pvis_grid));
+        }
+        int g_r = (hide_from_players && search_radius < 6) ? 6 : search_radius;
+        int p_pad = hide_from_players ? 3 : 0;
+        int min_wx = hx - g_r - p_pad, max_wx = hx + g_r + p_pad;
+        int min_wy = hy - g_r - p_pad, max_wy = hy + g_r + p_pad;
+        int min_cx = min_wx >> 5, max_cx = max_wx >> 5;
+        int min_cy = min_wy >> 5, max_cy = max_wy >> 5;
+        for (int cy = min_cy; cy <= max_cy; ++cy) {
+            for (int cx = min_cx; cx <= max_cx; ++cx) {
+                uint16_t cb = spatial_chunk_bucket(cx, cy, (int)hz);
+                for (uint16_t ps = g_chunk_head_p[cb]; ps != SPATIAL_INVALID_SLOT; ps = g_session_chunk_next[ps]) {
+                    if (world->session_z[ps] != hz) continue;
+                    int px = (int)world->session_x[ps];
+                    int py = (int)world->session_y[ps];
+                    if (px < min_wx || px > max_wx || py < min_wy || py > max_wy) continue;
+                    const GameSession* sp = &world->sessions[ps];
+                    if (!sp->active || !sp->logged_in || sp->dead) continue;
+                    int ox = px - hx + 10;
+                    int oy = py - hy + 10;
+                    if ((unsigned)ox < 21u && (unsigned)oy < 21u) {
+                        occ_grid[oy][ox] = 1u;
+                    }
+                    if (hide_from_players) {
+                        int y0 = oy - 3; if (y0 < 0) y0 = 0;
+                        int y1 = oy + 3; if (y1 > 20) y1 = 20;
+                        int x0 = ox - 3; if (x0 < 0) x0 = 0;
+                        int x1 = ox + 3; if (x1 > 20) x1 = 20;
+                        for (int gy = y0; gy <= y1; ++gy) {
+                            int dy2 = (gy - oy >= -2 && gy - oy <= 2);
+                            for (int gx = x0; gx <= x1; ++gx) {
+                                uint8_t m = 1u;
+                                if (dy2 && gx - ox >= -2 && gx - ox <= 2) m = 3u;
+                                pvis_grid[gy][gx] |= m;
+                            }
+                        }
+                    }
+                }
+                for (uint16_t ms = g_chunk_head_m[cb]; ms != SPATIAL_INVALID_SLOT; ms = g_monster_chunk_next[ms]) {
+                    if (world->monster_z[ms] != hz) continue;
+                    int ox = (int)world->monster_x[ms] - hx + 10;
+                    int oy = (int)world->monster_y[ms] - hy + 10;
+                    if ((unsigned)ox < 21u && (unsigned)oy < 21u) {
+                        occ_grid[oy][ox] = 1u;
+                    }
+                }
+            }
+        }
+        if (ai_window_may_have_npc(world, (int)hz, hx - g_r, hy - g_r, hx + g_r, hy + g_r)) {
+            int npc_start = 0, npc_end = 0;
+            get_npc_x_range(world, (int)hz, hx - g_r, hx + g_r, &npc_start, &npc_end);
+            for (int ni = npc_start; ni < npc_end; ++ni) {
+                const Npc* npc = &world->npcs[ni];
+                if (npc->active && npc->z == hz) {
+                    int ox = (int)npc->x - hx + 10;
+                    int oy = (int)npc->y - hy + 10;
+                    if ((unsigned)ox < 21u && (unsigned)oy < 21u) {
+                        occ_grid[oy][ox] = 1u;
+                    }
+                }
+            }
+        }
+    }
+
+    for (int radius = 1; radius <= search_radius; ++radius) {
         for (int dy = -radius; dy <= radius; ++dy) {
             for (int dx = -radius; dx <= radius; ++dx) {
                 int edge_x = dx < 0 ? -dx : dx;
@@ -14120,33 +18878,135 @@ static int find_home_spawn_point(GameWorld* world,
                 if ((edge_x > edge_y ? edge_x : edge_y) != radius) {
                     continue;
                 }
-                int x = (int)home->x + dx;
-                int y = (int)home->y + dy;
-                if ((hide_from_players &&
-                     tile_visible_to_any_player(world, x, y, home->z)) ||
-                    !tile_walkable_for_creature(world, x, y, home->z) ||
-                    tile_has_creature(world, x, y, home->z)) {
-                    continue;
+                int x = hx + dx;
+                int y = hy + dy;
+                if (use_fast_grid) {
+                    if (occ_grid[dy + 10][dx + 10] ||
+                        (hide_from_players && (pvis_grid[dy + 10][dx + 10] & 1u)) ||
+                        !HOME_WIN_CWALK(x, y)) {
+                        continue;
+                    }
+                } else {
+                    if (!HOME_WIN_CWALK(x, y) ||
+                        tile_has_creature(world, x, y, hz) ||
+                        (hide_from_players &&
+                         tile_visible_to_any_player(world, x, y, hz))) {
+                        continue;
+                    }
                 }
                 *result_x = (uint16_t)x;
                 *result_y = (uint16_t)y;
+                #undef HOME_WIN_CWALK
                 return 1;
             }
         }
     }
-    return 0;
-}
 
-static int natural_monster_count(const GameWorld* world)
-{
-    int count = 0;
-    for (int i = 0; i < MAX_MONSTERS; ++i) {
-        if (world->monsters[i].active &&
-            world->monsters[i].home_index != MONSTER_HOME_NONE) {
-            ++count;
+    #define HOME_WIN_CWALK2(wx, wy) \
+        (h_cwalk_single \
+            ? (int)((h_cwalk_rows[0][(wy) & 31] >> ((wx) & 31)) & 1u) \
+            : (h_cwalk_fast \
+                ? (int)((h_cwalk_rows[((((wy) >> 5) - h_base_cy) << 1) | (((wx) >> 5) - h_base_cx)][(wy) & 31] >> ((wx) & 31)) & 1u) \
+                : tile_walkable_for_creature(world, (wx), (wy), hz)))
+
+    /* On busy multi-player worlds (>4 online) where homes have their center
+     * temporarily inside a nearby hunter's proximity, search walk-connected
+     * tiles up to radius 5-6 within the same room/corridor (never crossing
+     * walls or closed doors). For 1..30 online, only empty homes use this;
+     * for >30 online (full-world populations), multi-monster camps also
+     * repopulate walk-connected corners >= 3 tiles from AI hunters. */
+    if (hide_from_players && runtime->active_monsters < home->maximum) {
+        uint32_t online = pre_online;
+        if (online == 0xFFFFFFFFu) {
+            online = 0u;
+            for (int pw = 0; pw < PLAYER_MASK_WORDS && online <= 32u; ++pw) {
+                uint64_t w = world->logged_in_mask.w[pw];
+                while (w && online <= 32u) {
+                    w &= w - 1u;
+                    ++online;
+                }
+            }
+        }
+        int allow_busy_fallback = (runtime->active_monsters == 0)
+            ? (online > 4u && (home->radius > 1 || online > 30u))
+            : (online > 30u);
+        if (allow_busy_fallback && HOME_WIN_CWALK2(hx, hy)) {
+            int max_r = online > 30u
+                ? (home->radius > 4 ? (home->radius < 6 ? (int)home->radius : 6) : 5)
+                : (home->radius < 5 ? (int)home->radius : 5);
+            int ai_fast_hide = (online > 30u && !g_human_transport_word_mask && hz < 16u);
+            uint8_t vis[13][13];
+            int8_t qx[169];
+            int8_t qy[169];
+            int qh = 0, qt = 0;
+            memset(vis, 0, sizeof(vis));
+            vis[6][6] = 1u;
+            qx[qt] = 0;
+            qy[qt] = 0;
+            ++qt;
+            while (qh < qt) {
+                int cx = (int)qx[qh];
+                int cy = (int)qy[qh];
+                ++qh;
+                for (int sy = -1; sy <= 1; ++sy) {
+                    for (int sx = -1; sx <= 1; ++sx) {
+                        if (sx == 0 && sy == 0) continue;
+                        int nx = cx + sx;
+                        int ny = cy + sy;
+                        if (nx < -max_r || nx > max_r ||
+                            ny < -max_r || ny > max_r ||
+                            vis[ny + 6][nx + 6]) {
+                            continue;
+                        }
+                        vis[ny + 6][nx + 6] = 1u;
+                        int wx = hx + nx;
+                        int wy = hy + ny;
+                        if (!HOME_WIN_CWALK2(wx, wy)) {
+                            continue;
+                        }
+                        int has_cr = use_fast_grid
+                            ? (int)occ_grid[ny + 10][nx + 10]
+                            : tile_has_creature(world, wx, wy, hz);
+                        if (!has_cr) {
+                            int ok_hide;
+                            if (use_fast_grid && ai_fast_hide) {
+                                ok_hide = ((pvis_grid[ny + 10][nx + 10] & 2u) == 0u);
+                            } else if (ai_fast_hide) {
+                                ok_hide = 1;
+                                const PlayerMask* pf = &world->player_floor_mask[hz];
+                                for (int pw = 0; pw < PLAYER_MASK_WORDS && ok_hide; ++pw) {
+                                    uint64_t pb = pf->w[pw];
+                                    while (pb) {
+                                        int ps = (pw << 6) + ctz64(pb);
+                                        pb &= pb - 1u;
+                                        int pdx = abs((int)world->session_x[ps] - wx);
+                                        int pdy = abs((int)world->session_y[ps] - wy);
+                                        if (pdx <= 2 && pdy <= 2) {
+                                            ok_hide = 0;
+                                            break;
+                                        }
+                                    }
+                                }
+                            } else {
+                                ok_hide = !tile_visible_to_any_player(world, wx, wy, hz);
+                            }
+                            if (ok_hide) {
+                                *result_x = (uint16_t)wx;
+                                *result_y = (uint16_t)wy;
+                                #undef HOME_WIN_CWALK2
+                                return 1;
+                            }
+                        }
+                        qx[qt] = (int8_t)nx;
+                        qy[qt] = (int8_t)ny;
+                        ++qt;
+                    }
+                }
+            }
         }
     }
-    return count;
+    #undef HOME_WIN_CWALK2
+    return 0;
 }
 
 static void unload_natural_monster(GameWorld* world, int slot)
@@ -14161,6 +19021,7 @@ static void unload_natural_monster(GameWorld* world, int slot)
         inventory_release_item(&world->inventory_store, &monster->corpse);
     }
     memset(monster, 0, sizeof(*monster));
+    world_untrack_monster(world, slot, id);
     if (home_index < world->monster_home_count) {
         MonsterHomeRuntime* runtime = find_monster_home_runtime(world, home_index, 0);
         if (runtime) {
@@ -14168,14 +19029,29 @@ static void unload_natural_monster(GameWorld* world, int slot)
                 --runtime->active_monsters;
             }
             if (runtime->active_monsters == 0) {
+                if (runtime->home_index < MONSTER_HOME_CATALOG_MAX_HOMES) {
+                    world->monster_home_slot_by_def[runtime->home_index] = 0u;
+                }
                 memset(runtime, 0, sizeof(*runtime));
             }
         }
     }
-    for (int i = 0; i < world->session_count; ++i) {
-        GameSession* player = &world->sessions[i];
-        if (player->attack_target_id == id) {
-            clear_target(player, player->active && player->logged_in);
+    if ((unsigned)z < 16u) {
+        const PlayerMask* fmask = &world->player_floor_mask[z];
+        for (int pw = 0; pw < PLAYER_MASK_WORDS; ++pw) {
+            uint64_t w = fmask->w[pw];
+            while (w) {
+                int i = (pw << 6) + ctz64(w);
+                w &= w - 1u;
+                if (abs((int)world->session_x[i] - x) > 12 ||
+                    abs((int)world->session_y[i] - y) > 12) {
+                    continue;
+                }
+                GameSession* player = &world->sessions[i];
+                if (player->attack_target_id == id) {
+                    clear_target(player, player->active && player->logged_in);
+                }
+            }
         }
     }
     broadcast_tile_refresh(world, x, y, z, 0);
@@ -14188,101 +19064,381 @@ static void process_monster_homes(GameWorld* world, uint32_t now)
     }
     world->next_monster_home_tick_ms = now + MONSTER_HOME_TICK_MS;
 
-    /* Runtime creatures are streamed by home.  Once every player has left a
-     * generous margin, release their rolled corpse trees and let the home be
-     * initialized again on the next visit. */
-    for (int i = 0; i < MAX_MONSTERS; ++i) {
-        Monster* monster = &world->monsters[i];
-        if (!monster->active || monster->home_index == MONSTER_HOME_NONE ||
-            monster->home_index >= world->monster_home_count) {
-            continue;
-        }
-        const MonsterHomeDefinition* home =
-            monster_home_catalog_at(monster->home_index);
-        if (!home || monster_home_player_distance(
-                world, home, MONSTER_HOME_UNLOAD_RANGE) >
-                MONSTER_HOME_UNLOAD_RANGE) {
-            unload_natural_monster(world, i);
+    uint32_t mh_online = 0u;
+    for (int pw = 0; pw < PLAYER_MASK_WORDS && mh_online <= 32u; ++pw) {
+        uint64_t w = world->logged_in_mask.w[pw];
+        while (w && mh_online <= 32u) {
+            w &= w - 1u;
+            ++mh_online;
         }
     }
+#if defined(ESP_PLATFORM) || defined(ARDUINO) || defined(ESP32)
+    const int act_range = MONSTER_HOME_ACTIVATION_RANGE;
+    const int unload_range = MONSTER_HOME_UNLOAD_RANGE;
+#else
+    const int act_range = (mh_online > 30u) ? 28 : MONSTER_HOME_ACTIVATION_RANGE;
+    const int unload_range = (mh_online > 30u) ? 42 : MONSTER_HOME_UNLOAD_RANGE;
+#endif
 
-    /* Reclaim empty active-home slots that are now out of unload range */
-    for (int slot = 0; slot < MAX_ACTIVE_MONSTER_HOMES; ++slot) {
-        MonsterHomeRuntime* runtime = &world->monster_homes[slot];
-        if (!runtime->initialized || runtime->active_monsters > 0) {
-            continue;
-        }
-        const MonsterHomeDefinition* home = monster_home_catalog_at(runtime->home_index);
-        if (!home || monster_home_player_distance(
-                world, home, MONSTER_HOME_UNLOAD_RANGE) >
-                MONSTER_HOME_UNLOAD_RANGE) {
-            memset(runtime, 0, sizeof(*runtime));
-        }
+    if (s_mh_hw_world != world) {
+        s_mh_hw_world = world;
+        s_mh_high_water = MAX_ACTIVE_MONSTER_HOMES;
+    }
+    int mh_lim = s_mh_high_water;
+    if (mh_lim > MAX_ACTIVE_MONSTER_HOMES) mh_lim = MAX_ACTIVE_MONSTER_HOMES;
+    int16_t rt_distance[MAX_ACTIVE_MONSTER_HOMES];
+    for (int r = 0; r < mh_lim; ++r) {
+        rt_distance[r] = (int16_t)(unload_range + 1);
+    }
+    const MonsterHomeDefinition* homes_base = monster_home_catalog_at(0);
+    const unsigned homes_total = monster_home_catalog_count();
+    const uint16_t* home_chunk_head = 0;
+    const uint16_t* home_chunk_next = 0;
+    int use_home_chunks = (homes_base != 0 &&
+                           monster_home_catalog_chunk_index(&home_chunk_head, &home_chunk_next));
+
+    static uint16_t s_pending_act_home[MAX_ACTIVE_MONSTER_HOMES];
+    static int16_t  s_pending_act_dist[MAX_ACTIVE_MONSTER_HOMES];
+#if !defined(ESP_PLATFORM) && !defined(ARDUINO) && !defined(ESP32)
+    static uint16_t s_pending_act_gen[MONSTER_HOME_CATALOG_MAX_HOMES];
+    static uint16_t s_pending_act_idx[MONSTER_HOME_CATALOG_MAX_HOMES];
+#endif
+    /* Per-round dedup of player positions; a collision only costs a repeat
+     * scan. 1024 slots are plenty for the ESP32's 8 sessions. */
+#if defined(ESP_PLATFORM) || defined(ARDUINO) || defined(ESP32)
+#define MH_TILE_DEDUP_BITS 10u
+#else
+#define MH_TILE_DEDUP_BITS 12u
+#endif
+    static uint16_t s_mh_tile_gen[1u << MH_TILE_DEDUP_BITS];
+    static uint16_t s_mh_tile_x[1u << MH_TILE_DEDUP_BITS];
+    static uint16_t s_mh_tile_y[1u << MH_TILE_DEDUP_BITS];
+    static uint8_t  s_mh_tile_z[1u << MH_TILE_DEDUP_BITS];
+    static uint16_t s_mh_cur_gen = 0u;
+    int pending_act_cnt = 0;
+    int pending_act_overflow = 0;
+    ++s_mh_cur_gen;
+    if (s_mh_cur_gen == 0u) {
+        memset(s_mh_tile_gen, 0, sizeof(s_mh_tile_gen));
+#if !defined(ESP_PLATFORM) && !defined(ARDUINO) && !defined(ESP32)
+        memset(s_pending_act_gen, 0, sizeof(s_pending_act_gen));
+#endif
+        s_mh_cur_gen = 1u;
     }
 
-    /* Activate nearby homes for each online player using O(log N) spatial index */
-    for (int p = 0; p < world->session_count; ++p) {
-        const GameSession* player = &world->sessions[p];
-        if (!player->active || !player->logged_in || player->dead) {
-            continue;
-        }
-        uint16_t min_x = player->x > MONSTER_HOME_ACTIVATION_RANGE
-            ? (uint16_t)(player->x - MONSTER_HOME_ACTIVATION_RANGE) : 0;
-        uint16_t max_x = (uint16_t)(player->x + MONSTER_HOME_ACTIVATION_RANGE);
-        unsigned end_idx = 0;
-        unsigned start_idx = monster_home_catalog_z_range(player->z, min_x, max_x, &end_idx);
-        for (unsigned i = start_idx; i < end_idx; ++i) {
-            const MonsterHomeDefinition* home = monster_home_catalog_at(i);
-            if (!home) continue;
-            int dy = (int)player->y - (int)home->y;
-            if (dy < 0) dy = -dy;
-            if (dy > MONSTER_HOME_ACTIVATION_RANGE) {
+    /* Single-pass over online players: computes minimum player distance (up to
+     * MONSTER_HOME_UNLOAD_RANGE) for active homes AND collects newly entered
+     * homes (within MONSTER_HOME_ACTIVATION_RANGE) via one Z/X catalog lookup. */
+    const int coarse_dedup = (mh_online > 30u && !g_human_transport_word_mask);
+    for (int pw = 0; pw < PLAYER_MASK_WORDS; ++pw) {
+        uint64_t w = world->logged_in_mask.w[pw];
+        uint64_t hw = world->human_transport_mask.w[pw];
+        while (w) {
+            int p = (pw << 6) + ctz64(w);
+            w &= w - 1u;
+            if ((hw & (static_cast<uint64_t>(1) << (p & 63))) &&
+                world->sessions[p].dead) {
                 continue;
             }
-            MonsterHomeRuntime* runtime = find_monster_home_runtime(world, (uint16_t)i, 1);
-            if (runtime && !runtime->initialized) {
-                runtime->initialized = 1;
-                runtime->home_index = (uint16_t)i;
-                runtime->initial_spawns_pending = home->maximum;
-                runtime->next_spawn_ms = now;
+            uint16_t px = world->session_x[p];
+            uint16_t py = world->session_y[p];
+            uint8_t pz = world->session_z[p];
+            uint16_t dpx = coarse_dedup ? (uint16_t)(px >> 3) : px;
+            uint16_t dpy = coarse_dedup ? (uint16_t)(py >> 3) : py;
+            uint32_t th = (((uint32_t)dpx * 2654435761u) ^
+                           ((uint32_t)dpy * 2246822519u) ^
+                           ((uint32_t)pz * 3266489917u)) >> (32u - MH_TILE_DEDUP_BITS);
+            if (s_mh_tile_gen[th] == s_mh_cur_gen &&
+                s_mh_tile_x[th] == dpx &&
+                s_mh_tile_y[th] == dpy &&
+                s_mh_tile_z[th] == pz) {
+                continue;
+            }
+            s_mh_tile_gen[th] = s_mh_cur_gen;
+            s_mh_tile_x[th] = dpx;
+            s_mh_tile_y[th] = dpy;
+            s_mh_tile_z[th] = pz;
+
+            if (use_home_chunks) {
+                int min_cx = px > unload_range
+                    ? (int)((px - unload_range) >> 6) : 0;
+                int max_cx = (int)((px + unload_range) >> 6);
+                int min_cy = py > unload_range
+                    ? (int)((py - unload_range) >> 6) : 0;
+                int max_cy = (int)((py + unload_range) >> 6);
+                unsigned z_base = ((unsigned)pz & 3u) << 10;
+                for (int cy = min_cy; cy <= max_cy; ++cy) {
+                    unsigned y_base = z_base | (((unsigned)cy & 31u) << 5);
+                    for (int cx = min_cx; cx <= max_cx; ++cx) {
+                        unsigned b = y_base | ((unsigned)cx & 31u);
+                        for (uint16_t hi = home_chunk_head[b]; hi != 0xFFFFu; hi = home_chunk_next[hi]) {
+                            const MonsterHomeDefinition* home = &homes_base[hi];
+                            if (home->z != pz) continue;
+                            int dx = (int)px - (int)home->x;
+                            if (dx < 0) dx = -dx;
+                            if (dx > unload_range) continue;
+                            int dy = (int)py - (int)home->y;
+                            if (dy < 0) dy = -dy;
+                            if (dy > unload_range) continue;
+                            uint16_t slot_plus_one = (hi < MONSTER_HOME_CATALOG_MAX_HOMES)
+                                ? world->monster_home_slot_by_def[hi] : 0u;
+                            int dist = dx > dy ? dx : dy;
+                            if (slot_plus_one) {
+                                uint16_t r = (uint16_t)(slot_plus_one - 1u);
+                                if (dist < rt_distance[r]) {
+                                    rt_distance[r] = (int16_t)dist;
+                                }
+                            } else if (dist <= act_range) {
+#if !defined(ESP_PLATFORM) && !defined(ARDUINO) && !defined(ESP32)
+                                if (hi < MONSTER_HOME_CATALOG_MAX_HOMES &&
+                                    s_pending_act_gen[hi] == s_mh_cur_gen) {
+                                    uint16_t pidx = s_pending_act_idx[hi];
+                                    if (dist < s_pending_act_dist[pidx]) {
+                                        s_pending_act_dist[pidx] = (int16_t)dist;
+                                    }
+                                } else if (pending_act_cnt < MAX_ACTIVE_MONSTER_HOMES) {
+                                    if (hi < MONSTER_HOME_CATALOG_MAX_HOMES) {
+                                        s_pending_act_gen[hi] = s_mh_cur_gen;
+                                        s_pending_act_idx[hi] = (uint16_t)pending_act_cnt;
+                                    }
+                                    s_pending_act_home[pending_act_cnt] = hi;
+                                    s_pending_act_dist[pending_act_cnt] = (int16_t)dist;
+                                    ++pending_act_cnt;
+                                } else {
+                                    pending_act_overflow = 1;
+                                }
+#else
+                                if (pending_act_cnt > 0 &&
+                                    s_pending_act_home[pending_act_cnt - 1] == hi) {
+                                    if (dist < s_pending_act_dist[pending_act_cnt - 1]) {
+                                        s_pending_act_dist[pending_act_cnt - 1] = (int16_t)dist;
+                                    }
+                                } else if (pending_act_cnt < MAX_ACTIVE_MONSTER_HOMES) {
+                                    s_pending_act_home[pending_act_cnt] = hi;
+                                    s_pending_act_dist[pending_act_cnt] = (int16_t)dist;
+                                    ++pending_act_cnt;
+                                } else {
+                                    pending_act_overflow = 1;
+                                }
+#endif
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            uint16_t min_x = px > unload_range
+                ? (uint16_t)(px - unload_range) : 0;
+            uint16_t max_x = (uint16_t)(px + unload_range);
+            unsigned end_idx = 0;
+            unsigned start_idx = monster_home_catalog_z_range(pz, min_x, max_x, &end_idx);
+            if (end_idx > homes_total) end_idx = homes_total;
+            for (unsigned i = start_idx; i < end_idx; ++i) {
+                uint16_t slot_plus_one = (i < MONSTER_HOME_CATALOG_MAX_HOMES)
+                    ? world->monster_home_slot_by_def[i] : 0u;
+                const MonsterHomeDefinition* home = homes_base ? &homes_base[i] : monster_home_catalog_at(i);
+                if (!home) continue;
+                int dy = (int)py - (int)home->y;
+                if (dy < 0) dy = -dy;
+                if (slot_plus_one) {
+                    if (dy > unload_range) continue;
+                    int dx = (int)px - (int)home->x;
+                    if (dx < 0) dx = -dx;
+                    int dist = dx > dy ? dx : dy;
+                    uint16_t r = (uint16_t)(slot_plus_one - 1u);
+                    if (dist < rt_distance[r]) {
+                        rt_distance[r] = (int16_t)dist;
+                    }
+                } else if (dy <= act_range) {
+                    int dx = (int)px - (int)home->x;
+                    if (dx < 0) dx = -dx;
+                    if (dx > act_range) continue;
+                    int dist = dx > dy ? dx : dy;
+                    if (pending_act_cnt > 0 &&
+                        s_pending_act_home[pending_act_cnt - 1] == (uint16_t)i) {
+                        if (dist < s_pending_act_dist[pending_act_cnt - 1]) {
+                            s_pending_act_dist[pending_act_cnt - 1] = (int16_t)dist;
+                        }
+                    } else if (pending_act_cnt < MAX_ACTIVE_MONSTER_HOMES) {
+                        s_pending_act_home[pending_act_cnt] = (uint16_t)i;
+                        s_pending_act_dist[pending_act_cnt] = (int16_t)dist;
+                        ++pending_act_cnt;
+                    } else {
+                        pending_act_overflow = 1;
+                    }
+                }
             }
         }
     }
 
-    int16_t rt_distance[MAX_ACTIVE_MONSTER_HOMES];
-    for (int r = 0; r < MAX_ACTIVE_MONSTER_HOMES; ++r) {
-        MonsterHomeRuntime* runtime = &world->monster_homes[r];
-        if (!runtime->initialized) {
-            rt_distance[r] = MONSTER_HOME_ACTIVATION_RANGE + 1;
+    /* Reclaim empty active-home slots that are now out of unload range, tighten
+     * high-water mark, count active natural monsters, and detect whether ANY
+     * populated home actually exceeded unload_range before touching world->monsters[]. */
+    int nat_count = 0;
+    int any_home_to_unload = 0;
+    int new_hw = 0;
+    for (int slot = 0; slot < mh_lim; ++slot) {
+        MonsterHomeRuntime* runtime = &world->monster_homes[slot];
+        if (!runtime->initialized) continue;
+        const MonsterHomeDefinition* home = (homes_base && runtime->home_index < homes_total)
+            ? &homes_base[runtime->home_index]
+            : monster_home_catalog_at(runtime->home_index);
+        if (runtime->active_monsters > 0) {
+            nat_count += (int)runtime->active_monsters;
+            if (!home || rt_distance[slot] > unload_range) {
+                any_home_to_unload = 1;
+            }
+            new_hw = slot + 1;
             continue;
         }
-        const MonsterHomeDefinition* home = monster_home_catalog_at(runtime->home_index);
-        rt_distance[r] = home
-            ? (int16_t)monster_home_player_distance(world, home, MONSTER_HOME_ACTIVATION_RANGE)
-            : (int16_t)(MONSTER_HOME_ACTIVATION_RANGE + 1);
+        if (!home || rt_distance[slot] > unload_range) {
+            if (runtime->home_index < MONSTER_HOME_CATALOG_MAX_HOMES) {
+                world->monster_home_slot_by_def[runtime->home_index] = 0u;
+            }
+            memset(runtime, 0, sizeof(*runtime));
+            rt_distance[slot] = (int16_t)(unload_range + 1);
+        } else {
+            new_hw = slot + 1;
+        }
+    }
+    s_mh_high_water = new_hw;
+
+    /* Runtime creatures are streamed by home.  Only scan world->monsters[] when
+     * at least one populated home actually left unload_range! */
+    if (any_home_to_unload) {
+        nat_count = 0;
+        for (int mw = 0; mw < MONSTER_MASK_WORDS; ++mw) {
+            uint64_t mmask = world->monster_active_mask[mw];
+            while (mmask) {
+                int i = (mw << 6) + ctz64(mmask);
+                mmask &= mmask - 1u;
+                Monster* monster = &world->monsters[i];
+                if (!monster->active || monster->home_index == MONSTER_HOME_NONE) {
+                    continue;
+                }
+                if (monster->home_index >= world->monster_home_count) {
+                    ++nat_count;
+                    continue;
+                }
+                const MonsterHomeDefinition* home = (homes_base && monster->home_index < homes_total)
+                    ? &homes_base[monster->home_index]
+                    : monster_home_catalog_at(monster->home_index);
+                uint16_t slot_plus_one = (monster->home_index < MONSTER_HOME_CATALOG_MAX_HOMES)
+                    ? world->monster_home_slot_by_def[monster->home_index] : 0u;
+                int dist = (slot_plus_one > 0u && slot_plus_one <= MAX_ACTIVE_MONSTER_HOMES)
+                    ? (int)rt_distance[slot_plus_one - 1u]
+                    : (home ? monster_home_player_distance(world, home, unload_range)
+                            : (unload_range + 1));
+                if (!home || dist > unload_range) {
+                    unload_natural_monster(world, i);
+                } else {
+                    ++nat_count;
+                }
+            }
+        }
     }
 
-    int nat_count = natural_monster_count(world);
+    /* Activate newly approached homes collected during the single pass */
+    if (!pending_act_overflow) {
+        for (int k = 0; k < pending_act_cnt; ++k) {
+            uint16_t hi = s_pending_act_home[k];
+            const MonsterHomeDefinition* home = (homes_base && hi < homes_total)
+                ? &homes_base[hi] : monster_home_catalog_at(hi);
+            if (!home) continue;
+            MonsterHomeRuntime* runtime = find_monster_home_runtime(world, hi, 1);
+            if (runtime) {
+                if (!runtime->initialized) {
+                    runtime->initialized = 1;
+                    runtime->home_index = hi;
+                    runtime->initial_spawns_pending = home->maximum;
+                    runtime->next_spawn_ms = now;
+                }
+                int r = (int)(runtime - world->monster_homes);
+                while (mh_lim <= r) rt_distance[mh_lim++] = (int16_t)(unload_range + 1);
+                if (r + 1 > s_mh_high_water) s_mh_high_water = r + 1;
+                if (s_pending_act_dist[k] < rt_distance[r]) {
+                    rt_distance[r] = s_pending_act_dist[k];
+                }
+            }
+        }
+    } else {
+        for (int pw = 0; pw < PLAYER_MASK_WORDS; ++pw) {
+            uint64_t w = world->logged_in_mask.w[pw];
+            uint64_t hw = world->human_transport_mask.w[pw];
+            while (w) {
+                int p = (pw << 6) + ctz64(w);
+                w &= w - 1u;
+                if ((hw & (static_cast<uint64_t>(1) << (p & 63))) &&
+                    world->sessions[p].dead) {
+                    continue;
+                }
+                uint16_t px = world->session_x[p];
+                uint16_t py = world->session_y[p];
+                uint8_t pz = world->session_z[p];
+                uint16_t min_x = px > act_range
+                    ? (uint16_t)(px - act_range) : 0;
+                uint16_t max_x = (uint16_t)(px + act_range);
+                unsigned end_idx = 0;
+                unsigned start_idx = monster_home_catalog_z_range(pz, min_x, max_x, &end_idx);
+                for (unsigned i = start_idx; i < end_idx; ++i) {
+                    if (i < MONSTER_HOME_CATALOG_MAX_HOMES &&
+                        world->monster_home_slot_by_def[i] != 0u) {
+                        continue;
+                    }
+                    const MonsterHomeDefinition* home = monster_home_catalog_at(i);
+                    if (!home) continue;
+                    int dy = (int)py - (int)home->y;
+                    if (dy < 0) dy = -dy;
+                    if (dy > act_range) {
+                        continue;
+                    }
+                    MonsterHomeRuntime* runtime = find_monster_home_runtime(world, (uint16_t)i, 1);
+                    if (runtime) {
+                        if (!runtime->initialized) {
+                            runtime->initialized = 1;
+                            runtime->home_index = (uint16_t)i;
+                            runtime->initial_spawns_pending = home->maximum;
+                            runtime->next_spawn_ms = now;
+                        }
+                        int dx = (int)px - (int)home->x;
+                        if (dx < 0) dx = -dx;
+                        int dist = dx > dy ? dx : dy;
+                        int r = (int)(runtime - world->monster_homes);
+                        while (mh_lim <= r) rt_distance[mh_lim++] = (int16_t)(unload_range + 1);
+                        if (r + 1 > s_mh_high_water) s_mh_high_water = r + 1;
+                        if (dist < rt_distance[r]) {
+                            rt_distance[r] = (int16_t)dist;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     int search_slot = 0;
     int spawned_this_tick = 0;
     int failures_this_tick = 0;
-    while (nat_count < MAX_NATURAL_MONSTERS && spawned_this_tick < 24) {
-        while (search_slot < MAX_MONSTERS && world->monsters[search_slot].active) {
-            ++search_slot;
-        }
-        if (search_slot >= MAX_MONSTERS) {
-            break;
-        }
-        int slot = search_slot;
-        int best_rt_slot = -1;
-        int best_distance = MONSTER_HOME_ACTIVATION_RANGE + 1;
-        for (int r = 0; r < MAX_ACTIVE_MONSTER_HOMES; ++r) {
+#if defined(ESP_PLATFORM) || defined(ARDUINO) || defined(ESP32)
+    int spawn_cap = 8;
+    const int fail_cap = 12;
+#else
+    int spawn_cap = (nat_count < 1000) ? 128 : 64;
+    const int fail_cap = 96;
+#endif
+    static uint16_t s_ready_rt_slots[MAX_ACTIVE_MONSTER_HOMES];
+    static uint16_t s_far_rt_slots[MAX_ACTIVE_MONSTER_HOMES];
+    int ready_cnt = 0;
+    int far_cnt = 0;
+    int ready_lim = s_mh_high_water < mh_lim ? s_mh_high_water : mh_lim;
+    if (nat_count < MAX_NATURAL_MONSTERS) {
+        for (int r = 0; r < ready_lim; ++r) {
             int distance = rt_distance[r];
-            if (distance > MONSTER_HOME_ACTIVATION_RANGE || distance >= best_distance) {
-                continue;
-            }
+            if (distance > unload_range) continue;
             MonsterHomeRuntime* runtime = &world->monster_homes[r];
-            const MonsterHomeDefinition* home = monster_home_catalog_at(runtime->home_index);
+            if (!runtime->initialized) continue;
+            const MonsterHomeDefinition* home = (homes_base && runtime->home_index < homes_total)
+            ? &homes_base[runtime->home_index]
+            : monster_home_catalog_at(runtime->home_index);
             if (!home ||
                 runtime->active_monsters >= home->maximum ||
                 (runtime->initial_spawns_pending == 0 &&
@@ -14291,39 +19447,67 @@ static void process_monster_homes(GameWorld* world, uint32_t now)
                  (int32_t)(now - runtime->next_spawn_ms) < 0)) {
                 continue;
             }
-            best_rt_slot = r;
-            best_distance = distance;
+            if (distance <= act_range) s_ready_rt_slots[ready_cnt++] = (uint16_t)r;
+            else s_far_rt_slots[far_cnt++] = (uint16_t)r;
         }
-        if (best_rt_slot < 0) {
+        for (int fi = 0; fi < far_cnt && ready_cnt < MAX_ACTIVE_MONSTER_HOMES; ++fi) {
+            s_ready_rt_slots[ready_cnt++] = s_far_rt_slots[fi];
+        }
+    }
+    int ready_cursor = 0;
+    int free_mw = 0;
+    while (nat_count < MAX_NATURAL_MONSTERS &&
+           spawned_this_tick < spawn_cap &&
+           ready_cursor < ready_cnt) {
+        int slot = -1;
+        while (free_mw < MONSTER_MASK_WORDS) {
+            uint64_t inv = ~world->monster_active_mask[free_mw];
+            if (inv != 0u) {
+                int cand = (free_mw << 6) + ctz64(inv);
+                if (cand < MAX_MONSTERS) {
+                    slot = cand;
+                    break;
+                }
+            }
+            ++free_mw;
+        }
+        if (slot < 0) {
             break;
         }
-
+        int best_rt_slot = (int)s_ready_rt_slots[ready_cursor];
         MonsterHomeRuntime* runtime = &world->monster_homes[best_rt_slot];
         uint16_t best_home = runtime->home_index;
-        const MonsterHomeDefinition* home = monster_home_catalog_at(best_home);
+        const MonsterHomeDefinition* home = (homes_base && best_home < homes_total)
+            ? &homes_base[best_home] : monster_home_catalog_at(best_home);
+        if (!home || runtime->active_monsters >= home->maximum ||
+            (runtime->initial_spawns_pending == 0 && runtime->next_spawn_ms == 0) ||
+            (runtime->next_spawn_ms != 0 && (int32_t)(now - runtime->next_spawn_ms) < 0)) {
+            ++ready_cursor;
+            continue;
+        }
         int initial = runtime->initial_spawns_pending != 0;
         uint16_t x = 0;
         uint16_t y = 0;
         const MonsterDefinition* type =
             monster_catalog_find_race(home->race_number);
         if (!type || !find_home_spawn_point(world, home, runtime, !initial,
-                                             &x, &y)) {
+                                             mh_online, &x, &y)) {
+            rt_distance[best_rt_slot] = (int16_t)(unload_range + 1);
             if (initial) {
                 runtime->next_spawn_ms = now + MONSTER_HOME_RETRY_MS;
             } else {
-                runtime->next_spawn_ms = 0;
-                schedule_monster_home_respawn(
-                    world, best_home, now);
+                runtime->next_spawn_ms = now + (mh_online > 30u ? 2000u : 5000u);
             }
-            if (++failures_this_tick >= 4) {
+            ++ready_cursor;
+            if (++failures_this_tick >= fail_cap) {
                 break;
             }
             continue;
         }
-        initialize_monster_at(world, (uint8_t)slot, type, x, y, home->z,
+        initialize_monster_at(world, (uint16_t)slot, type, x, y, home->z,
                               best_home, now);
         ++nat_count;
-        ++search_slot;
+        (void)search_slot;
         ++spawned_this_tick;
         ++runtime->active_monsters;
         if (initial) {
@@ -14355,19 +19539,22 @@ static int monster_can_target_player(const Monster* monster,
         player->dead || monster->z != player->z) {
         return 0;
     }
-    const MonsterDefinition* type = monster && monster->definition
-        ? monster->definition : monster_catalog_fallback();
-    if (player_is_invisible(player)) {
+    int dx = monster->x > player->x
+        ? monster->x - player->x : player->x - monster->x;
+    if (dx > MONSTER_AWARENESS_RANGE) return 0;
+    int dy = monster->y > player->y
+        ? monster->y - player->y : player->y - monster->y;
+    if (dy > MONSTER_AWARENESS_RANGE) return 0;
+    if ((player->invisible_until_ms != 0 ||
+         player->inventory.slots[9].type == ITEM_STEALTH_RING_ACTIVE) &&
+        player_is_invisible(player)) {
+        const MonsterDefinition* type = monster->definition
+            ? monster->definition : monster_catalog_fallback();
         if (!type || !type->see_invisible) {
             return 0;
         }
     }
-    int dx = monster->x > player->x
-        ? monster->x - player->x : player->x - monster->x;
-    int dy = monster->y > player->y
-        ? monster->y - player->y : player->y - monster->y;
-    return dx <= MONSTER_AWARENESS_RANGE &&
-           dy <= MONSTER_AWARENESS_RANGE;
+    return 1;
 }
 
 static int monster_is_fleeing(const Monster* monster)
@@ -14402,51 +19589,140 @@ static uint8_t choose_monster_strategy(GameWorld* world,
     return 0;
 }
 
-static uint8_t acquire_monster_target(GameWorld* world,
-                                      const Monster* monster)
+static uint16_t acquire_monster_target(GameWorld* world,
+                                       const Monster* monster,
+                                       int* out_nearest_dist)
 {
-    uint8_t best = 0xFF;
+    uint16_t best = NO_SESSION_SLOT;
+    if (out_nearest_dist) *out_nearest_dist = 999;
     const MonsterDefinition* type = monster && monster->definition
         ? monster->definition : monster_catalog_fallback();
-    if (!world || !monster || !type) {
+    if (!world || !monster || !type || monster->z >= 16u) {
         return best;
     }
-    uint8_t strategy = choose_monster_strategy(world, type);
-    uint32_t best_value = strategy == 2 ? 0u : 0xFFFFFFFFu;
+    const PlayerMask* fmask = &world->player_floor_mask[monster->z];
+    uint8_t strategy = 0xFFu;
+    uint32_t best_value = 0xFFFFFFFFu;
     uint32_t candidates = 0;
-    for (int i = 0; i < world->session_count; ++i) {
-        const GameSession* player = &world->sessions[i];
-        if (!monster_can_target_player(monster, player)) {
-            continue;
-        }
-        int dx = monster->x > player->x
-            ? monster->x - player->x : player->x - monster->x;
-        int dy = monster->y > player->y
-            ? monster->y - player->y : player->y - monster->y;
-        uint32_t value;
-        if (strategy == 1) {
-            value = player->health;
-        } else if (strategy == 2) {
-            value = monster->damage_by_slot[i];
-            if (value == 0 && best_value == 0) {
-                if (best == 0xFF || (uint32_t)(dx + dy) < (uint32_t)(abs((int)monster->x - (int)world->sessions[best].x) + abs((int)monster->y - (int)world->sessions[best].y))) {
-                    best = (uint8_t)i;
+    const int mx = (int)monster->x;
+    const int my = (int)monster->y;
+    const int min_x = mx - MONSTER_AWARENESS_RANGE;
+    const int min_y = my - MONSTER_AWARENESS_RANGE;
+    const uint32_t span = (uint32_t)(MONSTER_AWARENESS_RANGE * 2);
+
+    if (!g_virtual_tiny_world_active && g_spatial_idx_world == world) {
+        int min_cx = min_x >> 5;
+        int max_cx = (mx + MONSTER_AWARENESS_RANGE) >> 5;
+        int min_cy = min_y >> 5;
+        int max_cy = (my + MONSTER_AWARENESS_RANGE) >> 5;
+        int nearest_d = 999;
+        for (int cy = min_cy; cy <= max_cy; ++cy) {
+            for (int cx = min_cx; cx <= max_cx; ++cx) {
+                uint16_t cb = spatial_chunk_bucket(cx, cy, (int)monster->z);
+                for (uint16_t i = g_chunk_head_p[cb]; i != SPATIAL_INVALID_SLOT; i = g_session_chunk_next[i]) {
+                    if (world->session_z[i] != monster->z) continue;
+                    int px = (int)world->session_x[i];
+                    int py = (int)world->session_y[i];
+                    int dx = mx > px ? mx - px : px - mx;
+                    int dy = my > py ? my - py : py - my;
+                    int cd = dx > dy ? dx : dy;
+                    if (cd < nearest_d) nearest_d = cd;
+                    if (cd > MONSTER_AWARENESS_RANGE) continue;
+                    const GameSession* player = &world->sessions[i];
+                    if (!player->active || !player->logged_in ||
+                        player->dead || monster->z != player->z) {
+                        continue;
+                    }
+                    if (!type->see_invisible &&
+                        (player->invisible_until_ms != 0 ||
+                         player->inventory.slots[9].type == ITEM_STEALTH_RING_ACTIVE) &&
+                        player_is_invisible(player)) {
+                        continue;
+                    }
+                    if (strategy == 0xFFu) {
+                        strategy = choose_monster_strategy(world, type);
+                        best_value = strategy == 2 ? 0u : 0xFFFFFFFFu;
+                    }
+                    uint32_t value;
+                    if (strategy == 1) {
+                        value = player->health;
+                    } else if (strategy == 2) {
+                        value = monster_get_damage(monster, (uint16_t)i);
+                        if (value == 0 && best_value == 0) {
+                            if (best == NO_SESSION_SLOT || (uint32_t)(dx + dy) < (uint32_t)(abs(mx - (int)world->session_x[best]) + abs(my - (int)world->session_y[best]))) {
+                                best = i;
+                            }
+                            continue;
+                        }
+                    } else if (strategy == 3) {
+                        ++candidates;
+                        if (world_random(world) % candidates == 0) {
+                            best = i;
+                        }
+                        continue;
+                    } else {
+                        value = (uint32_t)(dx + dy);
+                    }
+                    if (best == NO_SESSION_SLOT ||
+                        (strategy == 2 ? value > best_value : value < best_value)) {
+                        best = i;
+                        best_value = value;
+                    }
                 }
+            }
+        }
+        if (out_nearest_dist) *out_nearest_dist = nearest_d;
+        return best;
+    }
+
+    for (int pw = 0; pw < PLAYER_MASK_WORDS; ++pw) {
+        uint64_t w = fmask->w[pw];
+        while (w) {
+            int i = (pw << 6) + ctz64(w);
+            w &= w - 1u;
+            int px = (int)world->session_x[i];
+            if ((uint32_t)(px - min_x) > span) continue;
+            int py = (int)world->session_y[i];
+            if ((uint32_t)(py - min_y) > span) continue;
+            const GameSession* player = &world->sessions[i];
+            if (!player->active || !player->logged_in ||
+                player->dead || monster->z != player->z) {
                 continue;
             }
-        } else if (strategy == 3) {
-            ++candidates;
-            if (world_random(world) % candidates == 0) {
-                best = (uint8_t)i;
+            if (player_is_invisible(player) && !type->see_invisible) {
+                continue;
             }
-            continue;
-        } else {
-            value = (uint32_t)(dx + dy);
-        }
-        if (best == 0xFF ||
-            (strategy == 2 ? value > best_value : value < best_value)) {
-            best = (uint8_t)i;
-            best_value = value;
+            if (strategy == 0xFFu) {
+                strategy = choose_monster_strategy(world, type);
+                best_value = strategy == 2 ? 0u : 0xFFFFFFFFu;
+            }
+            int dx = mx > px ? mx - px : px - mx;
+            int dy = my > py ? my - py : py - my;
+            uint32_t value;
+            if (strategy == 1) {
+                value = player->health;
+            } else if (strategy == 2) {
+                value = monster_get_damage(monster, (uint16_t)i);
+                if (value == 0 && best_value == 0) {
+                    if (best == NO_SESSION_SLOT || (uint32_t)(dx + dy) < (uint32_t)(abs(mx - (int)world->session_x[best]) + abs(my - (int)world->session_y[best]))) {
+                        best = (uint16_t)i;
+                    }
+                    continue;
+                }
+            } else if (strategy == 3) {
+                ++candidates;
+                if (world_random(world) % candidates == 0) {
+                    best = (uint16_t)i;
+                }
+                continue;
+            } else {
+                value = (uint32_t)(dx + dy);
+            }
+            if (best == NO_SESSION_SLOT ||
+                (strategy == 2 ? value > best_value : value < best_value)) {
+                best = (uint16_t)i;
+                best_value = value;
+            }
         }
     }
     return best;
@@ -14456,10 +19732,87 @@ static void move_monster_towards_impl(GameWorld* world, int slot,
                                  int target_x, int target_y, int target_z,
                                  uint32_t now, int fleeing);
 
+/* The direct-ray step buffer in move_monster_towards_impl() is sized by this
+ * on every target; only the PC build keeps the steps in MonNavCache. */
+#define MON_PATH_CACHE_STEPS 8
+#if !defined(ESP_PLATFORM) && !defined(ARDUINO) && !defined(ESP32)
+/* Packed single-cache-line (44B) monster path + BFS-fail cache (replaces 17
+ * scattered 2048-element arrays -> 17 cache lines down to 1 L1/L2 line!). */
+struct MonNavCache {
+    uint32_t fail_id;
+    uint32_t fail_until;
+    uint16_t fail_mx;
+    uint16_t fail_my;
+    uint16_t fail_tx;
+    uint16_t fail_ty;
+    uint8_t  fail_mz;
+    uint8_t  fail_nomove;
+    uint8_t  path_exp_z;
+    uint8_t  path_idx;
+    uint32_t path_id;
+    uint16_t path_exp_x;
+    uint16_t path_exp_y;
+    uint16_t path_tx;
+    uint16_t path_ty;
+    uint8_t  path_cnt;
+    uint8_t  path_dirs[MON_PATH_CACHE_STEPS];
+};
+static MonNavCache s_mon_nav[MAX_MONSTERS];
+#endif
+
 static void move_monster_towards(GameWorld* world, int slot,
                                  int target_x, int target_y, int target_z,
                                  uint32_t now, int fleeing)
 {
+    Monster* monster = &world->monsters[slot];
+    if ((int32_t)(now - monster->next_step_ms) < 0) {
+        return;
+    }
+    const MonsterDefinition* type = monster->definition
+        ? monster->definition : monster_catalog_fallback();
+    int is_distance_fighter = type->distance_fighting;
+    if (!fleeing) {
+        if (monster->z != target_z) {
+            uint32_t step_delay = (monster->paralyze_until_ms &&
+                (int32_t)(monster->paralyze_until_ms - now) > 0)
+                ? (MONSTER_STEP_MS * 4u) : MONSTER_STEP_MS;
+            monster->next_step_ms = now + step_delay;
+            return;
+        }
+        int cx = monster->x > target_x ? monster->x - target_x : target_x - monster->x;
+        int cy = monster->y > target_y ? monster->y - target_y : target_y - monster->y;
+        int cd = cx > cy ? cx : cy;
+        if ((!is_distance_fighter && cd <= 1) ||
+            (is_distance_fighter && cd >= 2 && cd <= 4)) {
+            uint32_t step_delay = (monster->paralyze_until_ms &&
+                (int32_t)(monster->paralyze_until_ms - now) > 0)
+                ? (MONSTER_STEP_MS * 4u) : MONSTER_STEP_MS;
+            monster->next_step_ms = now + step_delay;
+            turn_monster_toward_pos(world, slot, target_x, target_y);
+            return;
+        }
+#if !defined(ESP_PLATFORM) && !defined(ARDUINO) && !defined(ESP32)
+        if (!g_virtual_tiny_world_active && !g_human_transport_word_mask &&
+            (!is_distance_fighter || cd > 1) &&
+            (unsigned)slot < MAX_MONSTERS) {
+            const MonNavCache* nc = &s_mon_nav[slot];
+            if (nc->fail_nomove &&
+                nc->fail_id == monster->id &&
+                nc->fail_mx == monster->x &&
+                nc->fail_my == monster->y &&
+                nc->fail_mz == monster->z &&
+                nc->fail_tx == (uint16_t)target_x &&
+                nc->fail_ty == (uint16_t)target_y &&
+                (int32_t)(now - nc->fail_until) < 0) {
+                uint32_t step_delay = (monster->paralyze_until_ms &&
+                    (int32_t)(monster->paralyze_until_ms - now) > 0)
+                    ? (MONSTER_STEP_MS * 4u) : MONSTER_STEP_MS;
+                monster->next_step_ms = now + step_delay;
+                return;
+            }
+        }
+#endif
+    }
     uint32_t t0 = perf_now_us();
     move_monster_towards_impl(world, slot, target_x, target_y, target_z, now, fleeing);
     perf_add(PERF_PATHFIND, perf_now_us() - t0);
@@ -14510,17 +19863,86 @@ static void move_monster_towards_impl(GameWorld* world, int slot,
     const MonsterHomeDefinition* home =
         (monster->home_index < world->monster_home_count)
             ? monster_home_catalog_at(monster->home_index) : 0;
+    int goal_r = is_distance_fighter ? 4 : 1;
+    int pursuit_r = home ? (home->radius > 4 ? (int)home->radius * 3 : 14) : 65535;
+    int target_in_leash = (!home ||
+                           (abs(target_x - (int)home->x) <= pursuit_r + goal_r &&
+                            abs(target_y - (int)home->y) <= pursuit_r + goal_r));
+    int cached_step_xflags_valid = 0;
+    uint8_t cached_step_xflags = 0u;
+#if !defined(ESP_PLATFORM) && !defined(ARDUINO) && !defined(ESP32)
+    if (!keep_away && target_in_leash &&
+        current_x <= MONSTER_BFS_R + goal_r &&
+        current_y <= MONSTER_BFS_R + goal_r &&
+        !g_virtual_tiny_world_active && (unsigned)slot < MAX_MONSTERS) {
+        MonNavCache* nc = &s_mon_nav[slot];
+        if (nc->path_id == monster->id &&
+            nc->path_idx < nc->path_cnt &&
+            nc->path_exp_x == monster->x &&
+            nc->path_exp_y == monster->y &&
+            nc->path_exp_z == monster->z &&
+            abs((int)nc->path_tx - target_x) <= 1 &&
+            abs((int)nc->path_ty - target_y) <= 1) {
+            int cd = (int)nc->path_dirs[nc->path_idx];
+            int cnx = (int)monster->x + candidates[cd][0];
+            int cny = (int)monster->y + candidates[cd][1];
+            int step_ok = 0;
+            if (!home || (abs(cnx - (int)home->x) <= pursuit_r &&
+                          abs(cny - (int)home->y) <= pursuit_r)) {
+                int cwalk_ok;
+                uint16_t mzbit = (uint16_t)(1u << monster->z);
+                uint64_t mtbit = spatial_tile_bit(cnx, cny);
+                if (world_map_enabled() &&
+                    !(world->item_change_limit > 0u && (world->item_change_z_mask & mzbit) &&
+                      (world->item_change_hash_mask & mtbit)) &&
+                    !(world->blocking_floor_count > 0 && (world->blocking_floor_z_mask & mzbit) &&
+                      (world->blocking_floor_hash_mask & mtbit))) {
+                    cached_step_xflags = rook_get_static_tile_xflags_fwd(world, cnx, cny, monster->z);
+                    cached_step_xflags_valid = 1;
+                    cwalk_ok = (cached_step_xflags & 0x01u) != 0u;
+                } else {
+                    cwalk_ok = tile_walkable_for_creature(world, cnx, cny, monster->z);
+                }
+                step_ok = cwalk_ok && !tile_has_creature(world, cnx, cny, monster->z);
+            }
+            if (step_ok) {
+                ++nc->path_idx;
+                nc->path_exp_x = (uint16_t)cnx;
+                nc->path_exp_y = (uint16_t)cny;
+                selected = cd;
+            } else {
+                nc->path_cnt = 0u;
+                cached_step_xflags_valid = 0;
+            }
+        }
+    }
+#endif
+    if (selected < 0) {
+    int m_base_cx = 0, m_base_cy = 0;
+    const uint32_t* m_cwalk_rows[4] = {0, 0, 0, 0};
+    int m_cwalk_fast = ai_init_monster_cwalk_win(
+        world, (int)monster->x, (int)monster->y, monster->z,
+        &m_base_cx, &m_base_cy, m_cwalk_rows, 1);
+    int m_cwalk_single = (m_cwalk_fast && m_cwalk_rows[1] == 0 && m_cwalk_rows[2] == 0);
+    #define MON_WIN_CWALK(wx, wy) \
+        (m_cwalk_single \
+            ? (int)((m_cwalk_rows[0][(wy) & 31] >> ((wx) & 31)) & 1u) \
+            : (m_cwalk_fast \
+                ? (int)((m_cwalk_rows[((((wy) >> 5) - m_base_cy) << 1) | (((wx) >> 5) - m_base_cx)][(wy) & 31] >> ((wx) & 31)) & 1u) \
+                : tile_walkable_for_creature(world, (wx), (wy), monster->z)))
 
-    /* When approaching a target (!keep_away), use a bounded 21x21 BFS around
-     * obstacles (boulders, pillars, tables, cave walls) so monsters naturally
-     * route around 1- or multi-tile obstacles when a walkable path exists. */
-    if (!keep_away) {
-        enum { BFS_R = 10, BFS_DIM = 21, BFS_CAP = 441 };
-        int8_t first_dir[BFS_DIM][BFS_DIM];
-        memset(first_dir, -1, sizeof(first_dir));
-        first_dir[BFS_R][BFS_R] = -2;
-
+    uint16_t bfs_gen = 0;
+    int root_checked = 0;
+    int valid_dir_mask = 0;
+    /* When approaching a target (!keep_away) within the 21x21 BFS window and within
+     * home pursuit leash, use a bounded 21x21 BFS around obstacles so monsters
+     * naturally route around boulders/pillars/walls without wasting BFS when out of leash. */
+    if (!keep_away && target_in_leash &&
+        current_x <= MONSTER_BFS_R + goal_r &&
+        current_y <= MONSTER_BFS_R + goal_r) {
         int dir_order[4] = {0, 1, 2, 3};
+        int valid_root_mask = 0;
+        if (selected < 0) {
         int dir_dist[4];
         for (int i = 0; i < 4; ++i) {
             int nx = (int)monster->x + candidates[i][0];
@@ -14539,23 +19961,20 @@ static void move_monster_towards_impl(GameWorld* world, int slot,
             }
         }
 
-        int pursuit_r = home ? (home->radius > 4 ? (int)home->radius * 3 : 14) : 65535;
-        int8_t qx[BFS_CAP];
-        int8_t qy[BFS_CAP];
-        int qhead = 0, qtail = 0;
-
+        /* Pre-validate the 4 immediate neighbors before stamping all floor
+         * creatures into the 21x21 BFS grid. If a single step reaches attack
+         * range directly, take it immediately; if all 4 neighbors are blocked,
+         * return immediately without stamping the floor grid. */
+        root_checked = 1;
         for (int oi = 0; oi < 4; ++oi) {
             int d = dir_order[oi];
-            int rx = candidates[d][0];
-            int ry = candidates[d][1];
-            int nx = (int)monster->x + rx;
-            int ny = (int)monster->y + ry;
-            if (home) {
-                int hdx = abs(nx - (int)home->x);
-                int hdy = abs(ny - (int)home->y);
-                if (hdx > pursuit_r || hdy > pursuit_r) continue;
+            int nx = (int)monster->x + candidates[d][0];
+            int ny = (int)monster->y + candidates[d][1];
+            if (home && (abs(nx - (int)home->x) > pursuit_r ||
+                         abs(ny - (int)home->y) > pursuit_r)) {
+                continue;
             }
-            if (!tile_walkable_for_creature(world, nx, ny, monster->z) ||
+            if (!MON_WIN_CWALK(nx, ny) ||
                 tile_has_creature(world, nx, ny, monster->z)) {
                 continue;
             }
@@ -14567,53 +19986,421 @@ static void move_monster_towards_impl(GameWorld* world, int slot,
                 selected = d;
                 break;
             }
-            first_dir[BFS_R + ry][BFS_R + rx] = (int8_t)d;
-            qx[qtail] = (int8_t)rx;
-            qy[qtail] = (int8_t)ry;
-            ++qtail;
+            valid_root_mask |= (1 << oi);
+            valid_dir_mask |= (1 << d);
+        }
+        if (selected < 0 && valid_root_mask == 0) {
+#if !defined(ESP_PLATFORM) && !defined(ARDUINO) && !defined(ESP32)
+            if (!g_virtual_tiny_world_active && (unsigned)slot < MAX_MONSTERS) {
+                MonNavCache* nc = &s_mon_nav[slot];
+                nc->fail_id = monster->id;
+                nc->fail_mx = monster->x;
+                nc->fail_my = monster->y;
+                nc->fail_mz = monster->z;
+                nc->fail_tx = (uint16_t)target_x;
+                nc->fail_ty = (uint16_t)target_y;
+                nc->fail_nomove = 1u;
+                nc->fail_until = now + 1200u;
+            }
+#endif
+            return;
+        }
         }
 
-        while (qhead < qtail && selected < 0) {
-            int rx = qx[qhead];
-            int ry = qy[qhead];
-            ++qhead;
-            int8_t root_dir = first_dir[BFS_R + ry][BFS_R + rx];
-            for (int oi = 0; oi < 4; ++oi) {
-                int d = dir_order[oi];
-                int nrx = rx + candidates[d][0];
-                int nry = ry + candidates[d][1];
-                if (nrx < -BFS_R || nrx > BFS_R || nry < -BFS_R || nry > BFS_R) {
-                    continue;
-                }
-                if (first_dir[BFS_R + nry][BFS_R + nrx] != -1) {
-                    continue;
-                }
-                int nx = (int)monster->x + nrx;
-                int ny = (int)monster->y + nry;
-                if (home) {
-                    int hdx = abs(nx - (int)home->x);
-                    int hdy = abs(ny - (int)home->y);
-                    if (hdx > pursuit_r || hdy > pursuit_r) continue;
-                }
-                if (!tile_walkable_for_creature(world, nx, ny, monster->z) ||
-                    tile_has_creature(world, nx, ny, monster->z)) {
-                    continue;
-                }
-                int gdx = abs(nx - target_x);
-                int gdy = abs(ny - target_y);
-                int gdist = gdx > gdy ? gdx : gdy;
-                if ((!is_distance_fighter && gdist <= 1) ||
-                    (is_distance_fighter && gdist >= 2 && gdist <= 4)) {
-                    selected = (int)root_dir;
-                    break;
-                }
-                first_dir[BFS_R + nry][BFS_R + nrx] = root_dir;
-                if (qtail < BFS_CAP) {
-                    qx[qtail] = (int8_t)nrx;
-                    qy[qtail] = (int8_t)nry;
-                    ++qtail;
+        int skip_mon_bfs = 0;
+        int skip_mon_ray = 0;
+#if !defined(ESP_PLATFORM) && !defined(ARDUINO) && !defined(ESP32)
+        if (selected < 0 && !g_virtual_tiny_world_active &&
+            !g_human_transport_word_mask && (unsigned)slot < MAX_MONSTERS) {
+            const MonNavCache* nc = &s_mon_nav[slot];
+            if (nc->fail_id == monster->id &&
+                nc->fail_mx == monster->x &&
+                nc->fail_my == monster->y &&
+                nc->fail_mz == monster->z &&
+                (nc->fail_tx == (uint16_t)target_x ||
+                 (current_distance >= 3 &&
+                  abs((int)nc->fail_tx - target_x) <= 1)) &&
+                (nc->fail_ty == (uint16_t)target_y ||
+                 (current_distance >= 3 &&
+                  abs((int)nc->fail_ty - target_y) <= 1)) &&
+                (int32_t)(now - nc->fail_until) < 0) {
+                skip_mon_bfs = 1;
+                if (nc->fail_tx == (uint16_t)target_x &&
+                    nc->fail_ty == (uint16_t)target_y) {
+                    skip_mon_ray = 1;
                 }
             }
+        }
+#endif
+
+        /* Exact Manhattan Greedy Ray Fast-Path: on open terrain, a monotone
+         * cardinal ray that reaches attack range has exact shortest 4-dir path
+         * length without stamping chunk occupancy or flooding the 21x21 grid. */
+        if (selected < 0 && !skip_mon_ray) {
+            int cur_manh = current_x + current_y;
+            for (int oi = 0; oi < 4 && selected < 0; ++oi) {
+                if (!(valid_root_mask & (1 << oi))) continue;
+                int d = dir_order[oi];
+                int rx = (int)monster->x + candidates[d][0];
+                int ry = (int)monster->y + candidates[d][1];
+                if (abs(target_x - rx) + abs(target_y - ry) >= cur_manh) {
+                    continue;
+                }
+                int ray_ok = 0;
+                uint8_t ray_tail[MON_PATH_CACHE_STEPS];
+                int ray_tail_n = 0;
+                for (int rstep = 0; rstep < MONSTER_BFS_R + goal_r; ++rstep) {
+                    int rdx = target_x - rx;
+                    int rdy = target_y - ry;
+                    int ardx = rdx < 0 ? -rdx : rdx;
+                    int ardy = rdy < 0 ? -rdy : rdy;
+                    int rgdist = ardx > ardy ? ardx : ardy;
+                    if ((!is_distance_fighter && rgdist <= 1) ||
+                        (is_distance_fighter && rgdist >= 2 && rgdist <= 4)) {
+                        ray_ok = 1;
+                        break;
+                    }
+                    if (ardx == 0 && ardy == 0) break;
+                    int try_dirs[2];
+                    int n_try = 0;
+                    if (ardx >= ardy) {
+                        if (rdx != 0) try_dirs[n_try++] = rdx > 0 ? 1 : 3;
+                        if (rdy != 0) try_dirs[n_try++] = rdy > 0 ? 2 : 0;
+                    } else {
+                        if (rdy != 0) try_dirs[n_try++] = rdy > 0 ? 2 : 0;
+                        if (rdx != 0) try_dirs[n_try++] = rdx > 0 ? 1 : 3;
+                    }
+                    int advanced = 0;
+                    for (int ti = 0; ti < n_try; ++ti) {
+                        int td = try_dirs[ti];
+                        int snx = rx + candidates[td][0];
+                        int sny = ry + candidates[td][1];
+                        if (home && (abs(snx - (int)home->x) > pursuit_r ||
+                                     abs(sny - (int)home->y) > pursuit_r)) {
+                            continue;
+                        }
+                        int sgdx = abs(snx - target_x);
+                        int sgdy = abs(sny - target_y);
+                        int sgdist = sgdx > sgdy ? sgdx : sgdy;
+                        int goal_tile = (!is_distance_fighter && sgdist <= 1) ||
+                                        (is_distance_fighter && sgdist >= 2 && sgdist <= 4);
+                        if (!MON_WIN_CWALK(snx, sny) ||
+                            (!goal_tile && tile_has_creature(world, snx, sny, monster->z)) ||
+                            (goal_tile && (snx != target_x || sny != target_y) &&
+                             tile_has_creature(world, snx, sny, monster->z))) {
+                            continue;
+                        }
+                        if (ray_tail_n < MON_PATH_CACHE_STEPS) {
+                            ray_tail[ray_tail_n++] = (uint8_t)td;
+                        }
+                        rx = snx;
+                        ry = sny;
+                        advanced = 1;
+                        break;
+                    }
+                    if (!advanced) break;
+                }
+                if (ray_ok) {
+                    selected = d;
+#if !defined(ESP_PLATFORM) && !defined(ARDUINO) && !defined(ESP32)
+                    if (!g_virtual_tiny_world_active && ray_tail_n > 0 &&
+                        (unsigned)slot < MAX_MONSTERS) {
+                        MonNavCache* nc = &s_mon_nav[slot];
+                        nc->path_id = monster->id;
+                        nc->path_exp_x = (uint16_t)((int)monster->x + candidates[d][0]);
+                        nc->path_exp_y = (uint16_t)((int)monster->y + candidates[d][1]);
+                        nc->path_exp_z = monster->z;
+                        nc->path_tx = (uint16_t)target_x;
+                        nc->path_ty = (uint16_t)target_y;
+                        nc->path_idx = 0u;
+                        nc->path_cnt = (uint8_t)ray_tail_n;
+                        for (int ri = 0; ri < ray_tail_n; ++ri) {
+                            nc->path_dirs[ri] = ray_tail[ri];
+                        }
+                    }
+#endif
+                }
+            }
+        }
+
+        if (selected < 0 && !skip_mon_bfs) {
+            bfs_gen = ++g_monster_bfs_cur_gen;
+            if (bfs_gen == 0) {
+                memset(g_monster_bfs, 0, sizeof(g_monster_bfs));
+                bfs_gen = g_monster_bfs_cur_gen = 1;
+            }
+            const int base_x = (int)monster->x - MONSTER_BFS_R;
+            const int base_y = (int)monster->y - MONSTER_BFS_R;
+            const uint16_t start_idx = (uint16_t)((MONSTER_BFS_R << 5) | MONSTER_BFS_R);
+            g_monster_bfs[start_idx].gen = bfs_gen;
+            g_monster_bfs[start_idx].dir = -2;
+
+            if (monster->z < 16u && !g_virtual_tiny_world_active && g_spatial_idx_world == world) {
+                int min_cx = base_x >> 5;
+                int max_cx = (base_x + MONSTER_BFS_DIM - 1) >> 5;
+                int min_cy = base_y >> 5;
+                int max_cy = (base_y + MONSTER_BFS_DIM - 1) >> 5;
+                for (int cy = min_cy; cy <= max_cy; ++cy) {
+                    for (int cx = min_cx; cx <= max_cx; ++cx) {
+                        uint16_t cb = spatial_chunk_bucket(cx, cy, (int)monster->z);
+                        for (uint16_t i = g_chunk_head_p[cb]; i != SPATIAL_INVALID_SLOT; i = g_session_chunk_next[i]) {
+                            if (world->session_z[i] != monster->z) continue;
+                            int lx = (int)world->session_x[i] - base_x;
+                            int ly = (int)world->session_y[i] - base_y;
+                            if ((unsigned)lx < MONSTER_BFS_DIM && (unsigned)ly < MONSTER_BFS_DIM) {
+                                uint16_t idx = (uint16_t)((ly << 5) | lx);
+                                g_monster_bfs[idx].gen = bfs_gen;
+                                g_monster_bfs[idx].dir = -2;
+                            }
+                        }
+                        for (uint16_t i = g_chunk_head_m[cb]; i != SPATIAL_INVALID_SLOT; i = g_monster_chunk_next[i]) {
+                            if (world->monster_z[i] != monster->z) continue;
+                            int lx = (int)world->monster_x[i] - base_x;
+                            int ly = (int)world->monster_y[i] - base_y;
+                            if ((unsigned)lx < MONSTER_BFS_DIM && (unsigned)ly < MONSTER_BFS_DIM) {
+                                uint16_t idx = (uint16_t)((ly << 5) | lx);
+                                g_monster_bfs[idx].gen = bfs_gen;
+                                g_monster_bfs[idx].dir = -2;
+                            }
+                        }
+                    }
+                }
+            } else if (monster->z < 16u) {
+                const PlayerMask* fmask = &world->player_floor_mask[monster->z];
+                for (int pw = 0; pw < PLAYER_MASK_WORDS; ++pw) {
+                    uint64_t w = fmask->w[pw];
+                    while (w) {
+                        int i = (pw << 6) + ctz64(w);
+                        w &= w - 1u;
+                        int lx = (int)world->session_x[i] - base_x;
+                        int ly = (int)world->session_y[i] - base_y;
+                        if ((unsigned)lx < MONSTER_BFS_DIM && (unsigned)ly < MONSTER_BFS_DIM) {
+                            uint16_t idx = (uint16_t)((ly << 5) | lx);
+                            g_monster_bfs[idx].gen = bfs_gen;
+                            g_monster_bfs[idx].dir = -2;
+                        }
+                    }
+                }
+                for (int mw = 0; mw < MONSTER_MASK_WORDS; ++mw) {
+                    uint64_t mmask = world->monster_floor_mask[monster->z][mw];
+                    while (mmask) {
+                        int i = (mw << 6) + ctz64(mmask);
+                        mmask &= mmask - 1u;
+                        int lx = (int)world->monster_x[i] - base_x;
+                        int ly = (int)world->monster_y[i] - base_y;
+                        if ((unsigned)lx < MONSTER_BFS_DIM && (unsigned)ly < MONSTER_BFS_DIM) {
+                            uint16_t idx = (uint16_t)((ly << 5) | lx);
+                            g_monster_bfs[idx].gen = bfs_gen;
+                            g_monster_bfs[idx].dir = -2;
+                        }
+                    }
+                }
+            }
+            if (ai_window_may_have_npc(world, monster->z, base_x, base_y,
+                                       base_x + MONSTER_BFS_DIM - 1,
+                                       base_y + MONSTER_BFS_DIM - 1)) {
+                int npc_start = 0, npc_end = 0;
+                get_npc_x_range(world, monster->z, base_x, base_x + MONSTER_BFS_DIM - 1,
+                                &npc_start, &npc_end);
+                for (int i = npc_start; i < npc_end; ++i) {
+                    const Npc* npc = &world->npcs[i];
+                    if (npc->active && npc->z == monster->z) {
+                        int lx = (int)npc->x - base_x;
+                        int ly = (int)npc->y - base_y;
+                        if ((unsigned)lx < MONSTER_BFS_DIM && (unsigned)ly < MONSTER_BFS_DIM) {
+                            uint16_t idx = (uint16_t)((ly << 5) | lx);
+                            g_monster_bfs[idx].gen = bfs_gen;
+                            g_monster_bfs[idx].dir = -2;
+                        }
+                    }
+                }
+            }
+
+            int qhead = 0, qtail = 0;
+
+            for (int oi = 0; oi < 4; ++oi) {
+                int d = dir_order[oi];
+                int lx = MONSTER_BFS_R + candidates[d][0];
+                int ly = MONSTER_BFS_R + candidates[d][1];
+                uint16_t idx = (uint16_t)((ly << 5) | lx);
+                if (!(valid_root_mask & (1 << oi))) {
+                    g_monster_bfs[idx].gen = bfs_gen;
+                    g_monster_bfs[idx].dir = -2;
+                    continue;
+                }
+                g_monster_bfs[idx].gen = bfs_gen;
+                g_monster_bfs[idx].dir = (int8_t)d;
+                g_monster_bfs[idx].pdir = (uint8_t)d;
+                g_monster_bfs_queue[qtail++] = idx;
+            }
+
+            if (selected < 0 && qtail > 0) {
+                int gx_min = target_x - goal_r;
+                int gx_max = target_x + goal_r;
+                int gy_min = target_y - goal_r;
+                int gy_max = target_y + goal_r;
+                if (gx_min < base_x) gx_min = base_x;
+                if (gx_max > base_x + MONSTER_BFS_DIM - 1) gx_max = base_x + MONSTER_BFS_DIM - 1;
+                if (gy_min < base_y) gy_min = base_y;
+                if (gy_max > base_y + MONSTER_BFS_DIM - 1) gy_max = base_y + MONSTER_BFS_DIM - 1;
+                if (home) {
+                    int hx_min = (int)home->x - pursuit_r;
+                    int hx_max = (int)home->x + pursuit_r;
+                    int hy_min = (int)home->y - pursuit_r;
+                    int hy_max = (int)home->y + pursuit_r;
+                    if (gx_min < hx_min) gx_min = hx_min;
+                    if (gx_max > hx_max) gx_max = hx_max;
+                    if (gy_min < hy_min) gy_min = hy_min;
+                    if (gy_max > hy_max) gy_max = hy_max;
+                }
+                int has_goal = 0;
+                for (int gy = gy_min; gy <= gy_max && !has_goal; ++gy) {
+                    int ly = gy - base_y;
+                    for (int gx = gx_min; gx <= gx_max; ++gx) {
+                        int gdx = abs(gx - target_x);
+                        int gdy = abs(gy - target_y);
+                        int gdist = gdx > gdy ? gdx : gdy;
+                        if (is_distance_fighter ? (gdist < 2 || gdist > 4) : (gdist > 1)) {
+                            continue;
+                        }
+                        uint16_t idx = (uint16_t)((ly << 5) | (gx - base_x));
+                        if (g_monster_bfs[idx].gen == bfs_gen) {
+                            if (g_monster_bfs[idx].dir != -2) {
+                                has_goal = 1;
+                                break;
+                            }
+                            continue;
+                        }
+                        if (!MON_WIN_CWALK(gx, gy)) {
+                            g_monster_bfs[idx].gen = bfs_gen;
+                            g_monster_bfs[idx].dir = -2;
+                            continue;
+                        }
+                        g_monster_bfs[idx].gen = bfs_gen;
+                        g_monster_bfs[idx].dir = -3;
+                        has_goal = 1;
+                        break;
+                    }
+                }
+                if (!has_goal) {
+                    qhead = qtail;
+                }
+            }
+
+            int min_lx = 0, max_lx = MONSTER_BFS_DIM - 1;
+            int min_ly = 0, max_ly = MONSTER_BFS_DIM - 1;
+            if (home) {
+                int hlx0 = (int)home->x - pursuit_r - base_x;
+                int hlx1 = (int)home->x + pursuit_r - base_x;
+                int hly0 = (int)home->y - pursuit_r - base_y;
+                int hly1 = (int)home->y + pursuit_r - base_y;
+                if (hlx0 > min_lx) min_lx = hlx0;
+                if (hlx1 < max_lx) max_lx = hlx1;
+                if (hly0 > min_ly) min_ly = hly0;
+                if (hly1 < max_ly) max_ly = hly1;
+            }
+            const unsigned span_lx = (max_lx >= min_lx) ? (unsigned)(max_lx - min_lx) : 0u;
+            const unsigned span_ly = (max_ly >= min_ly) ? (unsigned)(max_ly - min_ly) : 0u;
+            const int bounds_empty = (max_lx < min_lx || max_ly < min_ly);
+            const uint32_t* single_rows = m_cwalk_single ? m_cwalk_rows[0] : 0;
+            const int b_ox = base_x & 31;
+            const int b_oy = base_y & 31;
+            const int tx_l = target_x - base_x;
+            const int ty_l = target_y - base_y;
+            if (bounds_empty) {
+                qhead = qtail;
+            }
+
+            while (qhead < qtail && selected < 0) {
+                uint16_t node = g_monster_bfs_queue[qhead++];
+                int lx = node & 31;
+                int ly = node >> 5;
+                int8_t root_dir = g_monster_bfs[node].dir;
+                for (int oi = 0; oi < 4; ++oi) {
+                    int d = dir_order[oi];
+                    int nlx = lx + candidates[d][0];
+                    int nly = ly + candidates[d][1];
+                    if ((unsigned)(nlx - min_lx) > span_lx ||
+                        (unsigned)(nly - min_ly) > span_ly) {
+                        continue;
+                    }
+                    uint16_t next = (uint16_t)((nly << 5) | nlx);
+                    MonBfsCell* cn = &g_monster_bfs[next];
+                    if (cn->gen == bfs_gen) {
+                        if (cn->dir != -3) {
+                            continue;
+                        }
+                    } else {
+                        int walk_ok = single_rows
+                            ? (int)((single_rows[(b_oy + nly) & 31] >> ((b_ox + nlx) & 31)) & 1u)
+                            : MON_WIN_CWALK(base_x + nlx, base_y + nly);
+                        if (!walk_ok) {
+                            cn->gen = bfs_gen;
+                            cn->dir = -2;
+                            continue;
+                        }
+                    }
+                    int gdx = nlx - tx_l; if (gdx < 0) gdx = -gdx;
+                    int gdy = nly - ty_l; if (gdy < 0) gdy = -gdy;
+                    int gdist = gdx > gdy ? gdx : gdy;
+                    if ((!is_distance_fighter && gdist <= 1) ||
+                        (is_distance_fighter && gdist >= 2 && gdist <= 4)) {
+                        selected = (int)root_dir;
+#if !defined(ESP_PLATFORM) && !defined(ARDUINO) && !defined(ESP32)
+                        if (!g_virtual_tiny_world_active && (unsigned)slot < MAX_MONSTERS) {
+                            uint8_t rev_dirs[64];
+                            int rev_len = 0;
+                            rev_dirs[rev_len++] = (uint8_t)d;
+                            uint16_t cur = node;
+                            while (cur != start_idx && rev_len < 64) {
+                                uint8_t pd = g_monster_bfs[cur].pdir;
+                                rev_dirs[rev_len++] = pd;
+                                int clx = (int)(cur & 31) - candidates[pd][0];
+                                int cly = (int)(cur >> 5) - candidates[pd][1];
+                                cur = (uint16_t)((cly << 5) | clx);
+                            }
+                            int save_n = rev_len - 1;
+                            if (save_n > MON_PATH_CACHE_STEPS) save_n = MON_PATH_CACHE_STEPS;
+                            if (save_n > 0) {
+                                MonNavCache* nc = &s_mon_nav[slot];
+                                nc->path_id = monster->id;
+                                nc->path_exp_x = (uint16_t)((int)monster->x + candidates[selected][0]);
+                                nc->path_exp_y = (uint16_t)((int)monster->y + candidates[selected][1]);
+                                nc->path_exp_z = monster->z;
+                                nc->path_tx = (uint16_t)target_x;
+                                nc->path_ty = (uint16_t)target_y;
+                                nc->path_idx = 0u;
+                                nc->path_cnt = (uint8_t)save_n;
+                                for (int ri = 0; ri < save_n; ++ri) {
+                                    nc->path_dirs[ri] = rev_dirs[rev_len - 2 - ri];
+                                }
+                            }
+                        }
+#endif
+                        break;
+                    }
+                    cn->gen = bfs_gen;
+                    cn->dir = root_dir;
+                    cn->pdir = (uint8_t)d;
+                    if (qtail < MONSTER_BFS_CAP) {
+                        g_monster_bfs_queue[qtail++] = next;
+                    }
+                }
+            }
+#if !defined(ESP_PLATFORM) && !defined(ARDUINO) && !defined(ESP32)
+            if (selected < 0 && !g_virtual_tiny_world_active &&
+                (unsigned)slot < MAX_MONSTERS) {
+                MonNavCache* nc = &s_mon_nav[slot];
+                nc->fail_id = monster->id;
+                nc->fail_mx = monster->x;
+                nc->fail_my = monster->y;
+                nc->fail_mz = monster->z;
+                nc->fail_tx = (uint16_t)target_x;
+                nc->fail_ty = (uint16_t)target_y;
+                nc->fail_nomove = 0u;
+                nc->fail_until = now + 3500u;
+            }
+#endif
         }
     }
 
@@ -14630,8 +20417,19 @@ static void move_monster_towards_impl(GameWorld* world, int slot,
                     continue;
                 }
             }
-            if (!tile_walkable_for_creature(world, nx, ny, monster->z) ||
-                tile_has_creature(world, nx, ny, monster->z)) {
+            if (bfs_gen != 0) {
+                uint16_t idx = (uint16_t)(((MONSTER_BFS_R + candidates[i][1]) << 5) |
+                                          (MONSTER_BFS_R + candidates[i][0]));
+                if (g_monster_bfs[idx].gen == bfs_gen &&
+                    g_monster_bfs[idx].dir == -2) {
+                    continue;
+                }
+            } else if (root_checked) {
+                if (!(valid_dir_mask & (1 << i))) {
+                    continue;
+                }
+            } else if (!MON_WIN_CWALK(nx, ny) ||
+                       tile_has_creature(world, nx, ny, monster->z)) {
                 continue;
             }
             int distance_x = nx > target_x ? nx - target_x : target_x - nx;
@@ -14645,15 +20443,38 @@ static void move_monster_towards_impl(GameWorld* world, int slot,
         }
         if (selected < 0 ||
             (!keep_away && selected_metric >= current_metric)) {
+#if !defined(ESP_PLATFORM) && !defined(ARDUINO) && !defined(ESP32)
+            if (!keep_away && !g_virtual_tiny_world_active &&
+                (unsigned)slot < MAX_MONSTERS) {
+                MonNavCache* nc = &s_mon_nav[slot];
+                nc->fail_id = monster->id;
+                nc->fail_mx = monster->x;
+                nc->fail_my = monster->y;
+                nc->fail_mz = monster->z;
+                nc->fail_tx = (uint16_t)target_x;
+                nc->fail_ty = (uint16_t)target_y;
+                nc->fail_nomove = 1u;
+                nc->fail_until = now + 3500u;
+            }
+#endif
+            #undef MON_WIN_CWALK
             return;
         }
     }
+    #undef MON_WIN_CWALK
+    }
 
-    int old_stack = tile_stack_position(world, monster->x, monster->y,
+    int old_stack = 0;
+    if (g_human_transport_word_mask &&
+        (world->human_transport_mask &
+         ((unsigned)monster->z < 16u ? world->player_floor_mask[monster->z]
+                                     : pmask_zero()))) {
+        old_stack = tile_stack_position(world, monster->x, monster->y,
                                         monster->z, TILE_THING_MONSTER,
-                                        (uint8_t)slot);
-    if (old_stack < 0) {
-        return;
+                                        (uint16_t)slot);
+        if (old_stack < 0) {
+            return;
+        }
     }
     int ox = monster->x;
     int oy = monster->y;
@@ -14662,6 +20483,10 @@ static void move_monster_towards_impl(GameWorld* world, int slot,
     int ny = monster->y + candidates[selected][1];
     monster->x = (uint16_t)nx;
     monster->y = (uint16_t)ny;
+    world->monster_x[slot] = (uint16_t)nx;
+    world->monster_y[slot] = (uint16_t)ny;
+    spatial_sync_monster(world, (uint16_t)slot, monster->active,
+                         (uint16_t)nx, (uint16_t)ny, (uint8_t)oz);
     if (candidates[selected][0] > 0) monster->dir = DIR_EAST;
     else if (candidates[selected][0] < 0) monster->dir = DIR_WEST;
     else if (candidates[selected][1] > 0) monster->dir = DIR_SOUTH;
@@ -14670,7 +20495,18 @@ static void move_monster_towards_impl(GameWorld* world, int slot,
                            (uint8_t)old_stack);
 
     WorldMapTile m_dest;
-    if (get_tile(world, nx, ny, oz, &m_dest)) {
+    int check_static_hazard = 1;
+    if (cached_step_xflags_valid) {
+        check_static_hazard = (cached_step_xflags & 0x08u) != 0u;
+    } else if (!g_virtual_tiny_world_active && world_map_enabled() &&
+               (unsigned)nx <= 65535u && (unsigned)ny <= 65535u && (unsigned)oz < 16u &&
+               !(world->item_change_limit > 0 &&
+                 (world->item_change_z_mask & (1u << oz)) &&
+                 (world->item_change_hash_mask & spatial_tile_bit(nx, ny)))) {
+        check_static_hazard =
+            (rook_get_static_tile_xflags_fwd(world, nx, ny, oz) & 0x08u) != 0u;
+    }
+    if (check_static_hazard && get_tile(world, nx, ny, oz, &m_dest)) {
         for (int i = 0; i < m_dest.count; ++i) {
             if (m_dest.items[i].id == 3482) {
                 transform_world_item(world, nx, ny, oz, (uint8_t)i, 3482, 3481, now);
@@ -14684,19 +20520,19 @@ static void move_monster_towards_impl(GameWorld* world, int slot,
                 break;
             }
             uint16_t tid = m_dest.items[i].id;
-            if ((tid >= 2118 && tid <= 2120) || (tid >= 1487 && tid <= 1495)) {
+            if ((tid >= 2118 && tid <= 2120) || (tid >= 2123 && tid <= 2125) || (tid >= 2131 && tid <= 2133)) {
                 if (!type->immune_fire) {
                     monster->burn_ticks = 5;
                     monster->burn_damage = 10;
                     monster->next_burn_ms = now + 3000;
                 }
-            } else if ((tid >= 2123 && tid <= 2125) || (tid >= 1496 && tid <= 1504)) {
+            } else if (tid == 2121 || tid == 2127 || tid == 2134) {
                 if (!type->immune_poison) {
                     monster->poison_ticks = 8;
                     monster->poison_damage = 5;
                     monster->next_poison_ms = now + 4000;
                 }
-            } else if (tid == 2127 || (tid >= 1505 && tid <= 1510)) {
+            } else if (tid == 2122 || tid == 2126 || tid == 2135) {
                 if (!type->immune_energy) {
                     monster->energy_ticks = 4;
                     monster->energy_damage = 25;
@@ -14706,36 +20542,45 @@ static void move_monster_towards_impl(GameWorld* world, int slot,
         }
     }
 
-    for (int fi = 0; fi < world->floor_count; ++fi) {
-        if (floor_item_at(&world->floor_items[fi], nx, ny, oz)) {
-            uint16_t fid = world->floor_items[fi].item.type;
-            if (fid == 3482) {
-                world->floor_items[fi].item.type = 3481;
-                broadcast_tile_refresh(world, nx, ny, oz, 0);
-                broadcast_animated_damage(world, nx, ny, oz, 30);
-                if (monster->health <= 30) {
-                    remove_dead_monster(world, slot, 0, now);
-                    return;
-                }
-                monster->health = (uint16_t)(monster->health - 30);
-                break;
-            } else if ((fid >= 2118 && fid <= 2120) || (fid >= 1487 && fid <= 1495)) {
-                if (!type->immune_fire) {
-                    monster->burn_ticks = 5;
-                    monster->burn_damage = 10;
-                    monster->next_burn_ms = now + 3000;
-                }
-            } else if ((fid >= 2123 && fid <= 2125) || (fid >= 1496 && fid <= 1504)) {
-                if (!type->immune_poison) {
-                    monster->poison_ticks = 8;
-                    monster->poison_damage = 5;
-                    monster->next_poison_ms = now + 4000;
-                }
-            } else if (fid == 2127 || (fid >= 1505 && fid <= 1510)) {
-                if (!type->immune_energy) {
-                    monster->energy_ticks = 4;
-                    monster->energy_damage = 25;
-                    monster->next_energy_ms = now + 2500;
+    if (world->hazard_floor_count > 0 && (unsigned)oz < 16u &&
+        (world->hazard_floor_z_mask & (1u << oz)) &&
+        (world->hazard_floor_hash_mask & spatial_tile_bit(nx, ny))) {
+        int use_hidx = (world->hazard_floor_count <= FLOOR_INDEX_CACHE_CAP);
+        int hcnt = use_hidx ? (int)world->hazard_floor_count : (int)world->floor_count;
+        for (int hi = 0; hi < hcnt; ++hi) {
+            int fi = use_hidx ? (int)world->hazard_floor_indices[hi] : hi;
+            if (floor_item_at(&world->floor_items[fi], nx, ny, oz)) {
+                uint16_t fid = world->floor_items[fi].item.type;
+                if (fid == 3482) {
+                    world->floor_items[fi].item.type = 3481;
+                    g_floor_flags[fi] = 0u;
+                    recalc_floor_masks(world);
+                    broadcast_tile_refresh(world, nx, ny, oz, 0);
+                    broadcast_animated_damage(world, nx, ny, oz, 30);
+                    if (monster->health <= 30) {
+                        remove_dead_monster(world, slot, 0, now);
+                        return;
+                    }
+                    monster->health = (uint16_t)(monster->health - 30);
+                    break;
+                } else if ((fid >= 2118 && fid <= 2120) || (fid >= 2123 && fid <= 2125) || (fid >= 2131 && fid <= 2133)) {
+                    if (!type->immune_fire) {
+                        monster->burn_ticks = 5;
+                        monster->burn_damage = 10;
+                        monster->next_burn_ms = now + 3000;
+                    }
+                } else if (fid == 2121 || fid == 2127 || fid == 2134) {
+                    if (!type->immune_poison) {
+                        monster->poison_ticks = 8;
+                        monster->poison_damage = 5;
+                        monster->next_poison_ms = now + 4000;
+                    }
+                } else if (fid == 2122 || fid == 2126 || fid == 2135) {
+                    if (!type->immune_energy) {
+                        monster->energy_ticks = 4;
+                        monster->energy_damage = 25;
+                        monster->next_energy_ms = now + 2500;
+                    }
                 }
             }
         }
@@ -14790,7 +20635,7 @@ static void monster_attack_monster(GameWorld* world, int attacker_slot,
 
     if (result.damage > 0) {
         if (attacker->master_slot < world->session_count) {
-            victim->damage_by_slot[attacker->master_slot] += result.damage;
+            monster_add_damage(victim, attacker->master_slot, result.damage);
         }
         broadcast_magic_effect_world(world, victim->x, victim->y, victim->z, EFFECT_BLOOD);
         broadcast_animated_damage(world, victim->x, victim->y, victim->z, result.damage);
@@ -14810,9 +20655,11 @@ static void monster_attack_monster(GameWorld* world, int attacker_slot,
 
 static int has_clear_line_of_sight(const GameWorld* world, int x0, int y0, int x1, int y1, int z)
 {
-    if (x0 == x1 && y0 == y1) return 1;
     int dx = abs(x1 - x0);
     int dy = abs(y1 - y0);
+    if (dx <= 1 && dy <= 1) return 1;
+    int fast_los = ai_has_clear_los_fast(world, x0, y0, x1, y1, z);
+    if (fast_los >= 0) return fast_los;
     int sx = (x0 < x1) ? 1 : -1;
     int sy = (y0 < y1) ? 1 : -1;
     int err = dx - dy;
@@ -14880,7 +20727,7 @@ static void apply_monster_spell_damage_at(GameWorld* world, Monster* caster,
     }
 }
 
-static void spawn_magic_field(GameWorld* world, int x, int y, int z, uint16_t field_id)
+static void spawn_magic_field(GameWorld* world, int x, int y, int z, uint16_t field_id, uint32_t now)
 {
     if (tile_is_protection_zone(world, x, y, z) || !tile_is_walkable(world, x, y, z)) {
         return;
@@ -14888,28 +20735,25 @@ static void spawn_magic_field(GameWorld* world, int x, int y, int z, uint16_t fi
     for (int fi = 0; fi < world->floor_count; ++fi) {
         if (floor_item_at(&world->floor_items[fi], x, y, z)) {
             uint16_t tid = world->floor_items[fi].item.type;
-            if ((tid >= 1487 && tid <= 1510) || (tid >= 2118 && tid <= 2127)) {
+            if (tid >= 2118 && tid <= 2135) {
                 world->floor_items[fi].item.type = field_id;
                 world->floor_items[fi].item.subtype = 0;
+                g_floor_flags[fi] = 0u;
+                inventory_start_decay(&world->floor_items[fi].item, now);
+                consider_item_decay(world->floor_items[fi].item.expires_at_ms, &world->next_item_decay_ms);
+                recalc_floor_masks(world);
                 broadcast_tile_refresh(world, x, y, z, 0);
                 return;
             }
         }
     }
-    if (world->floor_count < FLOOR_ITEM_CAPACITY) {
-        FloorItem* fi = &world->floor_items[world->floor_count++];
-        fi->x = (uint16_t)x;
-        fi->y = (uint16_t)y;
-        fi->z = (uint8_t)z;
-        fi->item.type = field_id;
-        fi->item.subtype = 0;
-        fi->item.container = INVENTORY_NO_CONTAINER;
-        fi->item.expires_at_ms = 0;
-        fi->item.action_id = 0;
-        if (z >= 0 && z < 16) {
-            world->floor_z_mask |= (uint16_t)(1u << z);
-            world->floor_hash_mask |= spatial_tile_bit(x, y);
-        }
+    InventoryItem field_item;
+    if (!inventory_make_item(field_id, 0, &field_item)) {
+        return;
+    }
+    inventory_start_decay(&field_item, now);
+    if (floor_add(world, (uint16_t)x, (uint16_t)y, (uint8_t)z, field_item)) {
+        consider_item_decay(field_item.expires_at_ms, &world->next_item_decay_ms);
         broadcast_tile_refresh(world, x, y, z, 0);
     }
 }
@@ -14946,6 +20790,7 @@ static void apply_monster_spell_conditions_to_player(GameSession* target_p,
         memset(target_p->illusion_colors, 0, sizeof(target_p->illusion_colors));
         broadcast_outfit(target_p);
     }
+    world_invalidate_session_due(target_p->world, target_p->slot);
 }
 
 static void monster_act(GameWorld* world, Monster* monster,
@@ -14958,6 +20803,7 @@ static void monster_act(GameWorld* world, Monster* monster,
         ? monster->definition : monster_catalog_fallback();
     int slot = (int)(monster - world->monsters);
 
+    if (type->spell_count > 0) {
     /* 1. Self-healing and Actor condition spells (haste/outfit/invisibility) */
     for (int s = 0; s < type->spell_count; ++s) {
         const MonsterSpellDefinition* spell = &type->spells[s];
@@ -14996,21 +20842,32 @@ static void monster_act(GameWorld* world, Monster* monster,
         for (int s = 0; s < type->spell_count; ++s) {
             const MonsterSpellDefinition* spell = &type->spells[s];
             if (spell->target_type == MONSTER_SPELL_TARGET_ORIGIN && spell->is_summon) {
+                if ((world_random(world) % (spell->chance > 0 ? spell->chance : 1u)) != 0) {
+                    continue;
+                }
                 uint8_t current_count = 0;
-                for (int sm = 0; sm < MAX_MONSTERS; ++sm) {
-                    if (world->monsters[sm].active &&
-                        world->monsters[sm].master_monster_slot == (uint8_t)slot &&
-                        world->monsters[sm].definition &&
-                        world->monsters[sm].definition->race_number == spell->summon_race) {
-                        current_count++;
+                for (int mw = 0; mw < MONSTER_MASK_WORDS; ++mw) {
+                    uint64_t mmask = world->monster_active_mask[mw];
+                    while (mmask) {
+                        int sm = (mw << 6) + ctz64(mmask);
+                        mmask &= mmask - 1u;
+                        if (world->monsters[sm].master_monster_slot == (uint16_t)slot &&
+                            world->monsters[sm].definition &&
+                            world->monsters[sm].definition->race_number == spell->summon_race) {
+                            current_count++;
+                        }
                     }
                 }
-                if (current_count < spell->summon_max && ((world_random(world) % (spell->chance > 0 ? spell->chance : 1u)) == 0)) {
+                if (current_count < spell->summon_max) {
                     int free_slot = -1;
-                    for (int sm = 0; sm < MAX_MONSTERS; ++sm) {
-                        if (!world->monsters[sm].active) {
-                            free_slot = sm;
-                            break;
+                    for (int mw = 0; mw < MONSTER_MASK_WORDS; ++mw) {
+                        uint64_t inv = ~world->monster_active_mask[mw];
+                        if (inv != 0u) {
+                            int cand = (mw << 6) + ctz64(inv);
+                            if (cand < MAX_MONSTERS) {
+                                free_slot = cand;
+                                break;
+                            }
                         }
                     }
                     if (free_slot >= 0) {
@@ -15019,9 +20876,9 @@ static void monster_act(GameWorld* world, Monster* monster,
                         if (find_adjacent_walkable(world, monster->x, monster->y, monster->z, &sx, &sy)) {
                             const MonsterDefinition* sdef = monster_catalog_find_race(spell->summon_race);
                             if (!sdef) sdef = monster_catalog_fallback();
-                            initialize_monster_at(world, (uint8_t)free_slot, sdef, sx, sy, monster->z, MONSTER_HOME_NONE, now);
-                            world->monsters[free_slot].master_slot = 0xFF;
-                            world->monsters[free_slot].master_monster_slot = (uint8_t)slot;
+                            initialize_monster_at(world, (uint16_t)free_slot, sdef, sx, sy, monster->z, MONSTER_HOME_NONE, now);
+                            world->monsters[free_slot].master_slot = NO_SESSION_SLOT;
+                            world->monsters[free_slot].master_monster_slot = (uint16_t)slot;
                             world->monsters[free_slot].target_slot = monster->target_slot;
                             broadcast_magic_effect_world(world, sx, sy, monster->z, spell->effect ? spell->effect : 13);
                             monster->next_attack_ms = now + COMBAT_INTERVAL_MS;
@@ -15032,6 +20889,7 @@ static void monster_act(GameWorld* world, Monster* monster,
             }
         }
     }
+    }
 
     /* Fleeing creatures do not perform offensive attacks */
     if (fleeing || !victim) {
@@ -15039,20 +20897,27 @@ static void monster_act(GameWorld* world, Monster* monster,
         return;
     }
 
-    int cur_dx = monster->x > victim->x ? monster->x - victim->x : victim->x - monster->x;
-    int cur_dy = monster->y > victim->y ? monster->y - victim->y : victim->y - monster->y;
-    int dist = cur_dx > cur_dy ? cur_dx : cur_dy;
     int adjacent = positions_adjacent(monster->x, monster->y, monster->z,
                                       victim->x, victim->y, victim->z);
 
     /* 3. Offensive spells and ranged attacks (Victim, Destination, Angle, Origin) */
+    if (type->spell_count > 0) {
+    int cur_dx = monster->x > victim->x ? monster->x - victim->x : victim->x - monster->x;
+    int cur_dy = monster->y > victim->y ? monster->y - victim->y : victim->y - monster->y;
+    int dist = cur_dx > cur_dy ? cur_dx : cur_dy;
+    int los_cached = -1;
     for (int s = 0; s < type->spell_count; ++s) {
         const MonsterSpellDefinition* spell = &type->spells[s];
         if (spell->target_type == MONSTER_SPELL_TARGET_VICTIM) {
-            if (dist <= spell->range && dist > 0 &&
-                has_clear_line_of_sight(world, monster->x, monster->y, victim->x, victim->y, monster->z)) {
+            if (dist <= spell->range && dist > 0) {
                 int should_shoot = (type->distance_fighting && dist > 1) || ((world_random(world) % (spell->chance > 0 ? spell->chance : 1u)) == 0);
                 if (should_shoot) {
+                    if (los_cached < 0) {
+                        los_cached = has_clear_line_of_sight(world, monster->x, monster->y, victim->x, victim->y, monster->z) ? 1 : 0;
+                    }
+                    if (!los_cached) {
+                        continue;
+                    }
                     turn_monster_toward(world, slot, victim);
                     monster->next_attack_ms = now + COMBAT_INTERVAL_MS;
                     if (spell->missile != 0) {
@@ -15074,9 +20939,14 @@ static void monster_act(GameWorld* world, Monster* monster,
                 }
             }
         } else if (spell->target_type == MONSTER_SPELL_TARGET_DESTINATION) {
-            if (dist <= spell->range && dist > 0 &&
-                has_clear_line_of_sight(world, monster->x, monster->y, victim->x, victim->y, monster->z)) {
+            if (dist <= spell->range && dist > 0) {
                 if ((world_random(world) % (spell->chance > 0 ? spell->chance : 1u)) == 0) {
+                    if (los_cached < 0) {
+                        los_cached = has_clear_line_of_sight(world, monster->x, monster->y, victim->x, victim->y, monster->z) ? 1 : 0;
+                    }
+                    if (!los_cached) {
+                        continue;
+                    }
                     turn_monster_toward(world, slot, victim);
                     monster->next_attack_ms = now + COMBAT_INTERVAL_MS;
                     if (spell->missile != 0) {
@@ -15087,8 +20957,13 @@ static void monster_act(GameWorld* world, Monster* monster,
                         broadcast_magic_effect_world(world, victim->x, victim->y, victim->z, spell->effect);
                     }
                     if (spell->is_field) {
-                        uint16_t fid = (spell->field_type == 1) ? 1487 : ((spell->field_type == 2) ? 1496 : 1505);
-                        spawn_magic_field(world, victim->x, victim->y, victim->z, fid);
+                        /* Tibia 7.72 objects.srv field TypeIDs:
+                         *   1 -> 2118 (a fire)
+                         *   2 -> 2121 (poison gas)
+                         *   3 -> 2122 (an energy field) */
+                        uint16_t fid = (spell->field_type == 1) ? 2118 : ((spell->field_type == 2) ? 2121 : 2122);
+                        spawn_magic_field(world, victim->x, victim->y, victim->z, fid, now);
+                        apply_tile_hazard(victim, fid, victim->x, victim->y, victim->z, now);
                     }
                     if (spell->max_value > 0) {
                         uint32_t dmg = spell->min_value;
@@ -15207,6 +21082,7 @@ static void monster_act(GameWorld* world, Monster* monster,
             }
         }
     }
+    }
 
     /* 4. Melee combat if adjacent */
     if (!adjacent) {
@@ -15322,6 +21198,45 @@ static const RaidDefinition g_world_raids[] = {
             {0, 0},
             {0, 0}
         }
+    },
+    {
+        "carlin_orcs",
+        "Orc scouts have been spotted outside Carlin's northern gate!",
+        32343, 31738, 7,
+        {
+            {"orc", 3},
+            {"orc spearman", 2},
+            {"orc warrior", 2},
+            {0, 0},
+            {0, 0},
+            {0, 0}
+        }
+    },
+    {
+        "venore_swamp",
+        "Swamp creatures are swarming near the southern bridges of Venore!",
+        32938, 32172, 7,
+        {
+            {"swamp troll", 4},
+            {"slime", 2},
+            {"rotworm", 2},
+            {0, 0},
+            {0, 0},
+            {0, 0}
+        }
+    },
+    {
+        "rook_rats",
+        "Rat plague in Rookgaard! Hungry rats are pouring out of the town sewers!",
+        32097, 32195, 7,
+        {
+            {"rat", 5},
+            {"cave rat", 3},
+            {0, 0},
+            {0, 0},
+            {0, 0},
+            {0, 0}
+        }
     }
 };
 
@@ -15423,7 +21338,7 @@ static int trigger_evt_raid(GameWorld* world, const char* name, uint32_t now)
                                 tile_is_walkable(world, tx, ty, cur_z) &&
                                 !tile_has_creature_at(world, tx, ty, cur_z) &&
                                 !tile_is_protection_zone(world, tx, ty, cur_z)) {
-                                initialize_monster_at(world, (uint8_t)free_slot, mdef, (uint16_t)tx, (uint16_t)ty, cur_z, MONSTER_HOME_NONE, now);
+                                initialize_monster_at(world, (uint16_t)free_slot, mdef, (uint16_t)tx, (uint16_t)ty, cur_z, MONSTER_HOME_NONE, now);
                                 broadcast_magic_effect_world(world, (uint16_t)tx, (uint16_t)ty, cur_z, EFFECT_PUFF);
                                 spawned_total++;
                                 break;
@@ -15442,6 +21357,12 @@ static int trigger_evt_raid(GameWorld* world, const char* name, uint32_t now)
     }
     return spawned_total > 0;
 }
+
+static uint16_t g_last_raid_x = 0u;
+static uint16_t g_last_raid_y = 0u;
+static uint8_t  g_last_raid_z = 7u;
+static uint16_t g_last_raid_min_lvl = 12u;
+static uint32_t g_last_raid_until_ms = 0u;
 
 int trigger_world_raid(GameWorld* world, const char* name, uint32_t now)
 {
@@ -15507,11 +21428,31 @@ int trigger_world_raid(GameWorld* world, const char* name, uint32_t now)
                 }
             }
             if (found_pos) {
-                initialize_monster_at(world, (uint8_t)free_slot, mdef, sx, sy, cz, MONSTER_HOME_NONE, now);
+                initialize_monster_at(world, (uint16_t)free_slot, mdef, sx, sy, cz, MONSTER_HOME_NONE, now);
                 broadcast_magic_effect_world(world, sx, sy, cz, EFFECT_PUFF);
                 spawned_total++;
             }
         }
+    }
+    if (spawned_total > 0) {
+        g_last_raid_x = cx;
+        g_last_raid_y = cy;
+        g_last_raid_z = cz;
+        if (strcasecmp(raid->name, "rook_rats") == 0) {
+            g_last_raid_min_lvl = 4u;
+        } else if (strcasecmp(raid->name, "rats") == 0 ||
+                   strcasecmp(raid->name, "venore_swamp") == 0) {
+            g_last_raid_min_lvl = 12u;
+        } else if (strcasecmp(raid->name, "carlin_orcs") == 0) {
+            g_last_raid_min_lvl = 16u;
+        } else if (strcasecmp(raid->name, "orcs") == 0 ||
+                   strcasecmp(raid->name, "undead") == 0) {
+            g_last_raid_min_lvl = 28u;
+        } else {
+            g_last_raid_min_lvl = 50u;
+        }
+        g_last_raid_until_ms = now + 90000u;
+        ai_director_on_raid_started(world, raid->name, cx, cy, cz, now);
     }
     return spawned_total > 0;
 }
@@ -15519,6 +21460,7 @@ int trigger_world_raid(GameWorld* world, const char* name, uint32_t now)
 static uint32_t g_perf_monster_ai_start;
 
 static void game_world_tick_impl(GameWorld* world, uint32_t now);
+static void game_world_autosave_tick(GameWorld* world, uint32_t now);
 
 void game_world_tick(GameWorld* world, uint32_t now)
 {
@@ -15547,220 +21489,441 @@ static void game_world_tick_impl(GameWorld* world, uint32_t now)
     if (world->next_raid_ms && (int32_t)(now - world->next_raid_ms) >= 0) {
         world->next_raid_ms = now + (30 * 60 * 1000);
         trigger_world_raid(world, "random", now);
+    } else if (!world->next_raid_ms && now >= 120000u) {
+        /* On populated full-world servers (>30 online), schedule natural regional
+         * raids (Thais/Carlin/Venore/Rookgaard — non-boss waves) every 10 min! */
+        static const char* const kAutoRaids[6] = {
+            "rats", "orcs", "undead", "carlin_orcs", "venore_swamp", "rook_rats"
+        };
+        static const GameWorld* s_auto_raid_world = 0;
+        static uint32_t s_next_auto_raid_ms = 0u;
+        if (s_auto_raid_world != world) {
+            s_auto_raid_world = world;
+            s_next_auto_raid_ms = now;
+        }
+        if ((int32_t)(now - s_next_auto_raid_ms) >= 0) {
+            uint32_t r_online = 0u;
+            for (int pw = 0; pw < PLAYER_MASK_WORDS && r_online <= 32u; ++pw) {
+                uint64_t w = world->logged_in_mask.w[pw];
+                while (w && r_online <= 32u) { w &= w - 1u; ++r_online; }
+            }
+            s_next_auto_raid_ms = now + 600000u;
+            if (r_online > 30u) {
+                trigger_world_raid(world, kAutoRaids[world_random(world) % 6u], now);
+            }
+        }
+    }
+    if (g_human_transport_word_mask) {
+        static uint32_t s_last_wlight_chk_ms = 0u;
+        static uint8_t  s_last_wlight_lvl = LIGHT_LEVEL_DAY;
+        if ((int32_t)(now - s_last_wlight_chk_ms) >= 30000) {
+            s_last_wlight_chk_ms = now;
+            uint8_t cur_wl = world_ambient_light_level(now);
+            if (cur_wl != s_last_wlight_lvl) {
+                s_last_wlight_lvl = cur_wl;
+                PlayerMask hm = world->human_transport_mask;
+                while (hm) {
+                    int hi = ctz64(hm);
+                    hm &= hm - 1u;
+                    GameSession* viewer = &world->sessions[hi];
+                    if (has_client_transport(viewer) && viewer->logged_in) {
+                        NetMsgWriter lw;
+                        out_begin(&lw);
+                        nmw_u8(&lw, SERVER_WORLD_LIGHT);
+                        nmw_u8(&lw, cur_wl);
+                        nmw_u8(&lw, LIGHT_COLOR_WHITE);
+                        out_send(viewer, &lw);
+                    }
+                }
+            }
+        }
     }
     static uint32_t s_last_npc_focus_ms = 0;
     if ((int32_t)(now - s_last_npc_focus_ms) >= 500) {
         s_last_npc_focus_ms = now;
         release_stale_npc_focus(world, now);
     }
-    process_item_decay(world, now);
-    int item_change_cleared = 0;
-    for (int i = 0; i < (int)world->item_change_limit; ++i) {
-        WorldItemChange* change = &world->item_changes[i];
-        if (!change->active || change->expires_at_ms == 0 ||
-            (int32_t)(now - change->expires_at_ms) < 0) {
-            continue;
-        }
-        uint16_t target = world_map_expire_target(change->current_id);
-        int x = change->x;
-        int y = change->y;
-        int z = change->z;
-        if (!target || target == change->original_id) {
-            memset(change, 0, sizeof(*change));
-            item_change_cleared = 1;
-        } else {
-            change->current_id = target;
-            change->expires_at_ms = world_item_change_deadline(
-                now, world_map_total_expire_time(target));
-        }
-        broadcast_tile_refresh(world, x, y, z, 0);
+    if (world->next_item_decay_ms != 0 && (int32_t)(now - world->next_item_decay_ms) >= 0) {
+        PERF_SCOPE(PERF_FLOOR_DECAY);
+        process_item_decay(world, now);
     }
-    if (item_change_cleared) {
-        recalc_item_change_limit(world);
+    if (world->item_change_limit > 0) {
+        static const GameWorld* s_ic_exp_world = 0;
+        static uint16_t s_ic_exp_lim = 0u;
+        static uint64_t s_ic_exp_hmask = 0u;
+        static uint32_t s_ic_exp_due_ms = 0u;
+        static int      s_ic_exp_has_due = 0;
+        if (s_ic_exp_world != world || s_ic_exp_lim != world->item_change_limit ||
+            s_ic_exp_hmask != world->item_change_hash_mask ||
+            (s_ic_exp_has_due && (int32_t)(now - s_ic_exp_due_ms) >= 0)) {
+            int item_change_cleared = 0;
+            uint32_t min_exp = 0u;
+            int has_exp = 0;
+            for (int i = 0; i < (int)world->item_change_limit; ++i) {
+                WorldItemChange* change = &world->item_changes[i];
+                if (!change->active || change->expires_at_ms == 0) {
+                    continue;
+                }
+                if ((int32_t)(now - change->expires_at_ms) < 0) {
+                    if (!has_exp || (int32_t)(change->expires_at_ms - min_exp) < 0) {
+                        min_exp = change->expires_at_ms;
+                        has_exp = 1;
+                    }
+                    continue;
+                }
+                uint16_t target = world_map_expire_target(change->current_id);
+                int x = change->x;
+                int y = change->y;
+                int z = change->z;
+                if (!target || target == change->original_id) {
+                    memset(change, 0, sizeof(*change));
+                    item_change_cleared = 1;
+                } else {
+                    change->current_id = target;
+                    change->expires_at_ms = world_item_change_deadline(
+                        now, world_map_total_expire_time(target));
+                    if (change->expires_at_ms != 0 &&
+                        (!has_exp || (int32_t)(change->expires_at_ms - min_exp) < 0)) {
+                        min_exp = change->expires_at_ms;
+                        has_exp = 1;
+                    }
+                }
+                broadcast_tile_refresh(world, x, y, z, 0);
+            }
+            if (item_change_cleared) {
+                recalc_item_change_limit(world);
+            }
+            s_ic_exp_world = world;
+            s_ic_exp_lim = world->item_change_limit;
+            s_ic_exp_hmask = world->item_change_hash_mask;
+            s_ic_exp_due_ms = min_exp;
+            s_ic_exp_has_due = has_exp;
+        }
     }
-    process_monster_homes(world, now);
+    if (world->next_monster_home_tick_ms == 0 ||
+        (int32_t)(now - world->next_monster_home_tick_ms) >= 0) {
+        PERF_SCOPE(PERF_MONSTER_SPAWN);
+        process_monster_homes(world, now);
+    }
+    process_autonomous_player_bots(world, now);
+    ai_director_tick(world, now);
 
-    uint16_t active_player_z_mask = 0;
-    for (int pi = 0; pi < world->session_count; ++pi) {
-        const GameSession* p = &world->sessions[pi];
-        if (p->active && p->logged_in && !p->dead && p->z < 16) {
-            active_player_z_mask |= (uint16_t)(1u << p->z);
-        }
+    game_world_autosave_tick(world, now);
+
+    if (s_mon_due_world != world) {
+        memset(s_mon_due_ms, 0, sizeof(s_mon_due_ms));
+        memset(s_mon_word_due_ms, 0, sizeof(s_mon_word_due_ms));
+        memset(s_mon_word_dirty, 1, sizeof(s_mon_word_dirty));
+        s_mon_global_dirty = 1u;
+        s_mon_global_due_ms = 0u;
+        s_mon_due_world = world;
     }
+    if (!s_mon_global_dirty && (int32_t)(now - s_mon_global_due_ms) < 0) {
+        return;
+    }
+
+    if (s_pfz_world != world || s_pfz_dirty) {
+        uint16_t zm = 0u;
+        for (int fz = 0; fz < 16; ++fz) {
+            if (world->player_floor_mask[fz]) {
+                zm |= (uint16_t)(1u << fz);
+            }
+        }
+        s_pfz_world = world;
+        s_pfz_cached_mask = zm;
+        s_pfz_dirty = 0u;
+    }
+    uint16_t active_player_z_mask = s_pfz_cached_mask;
 
     g_perf_monster_ai_start = perf_now_us();
-    for (int i = 0; i < MAX_MONSTERS; ++i) {
-        Monster* monster = &world->monsters[i];
-        if (!monster->active) {
+    uint32_t global_min_due = now + 60000u;
+    int global_has_due = 0;
+    s_mon_global_dirty = 0u;
+    for (int mw = 0; mw < MONSTER_MASK_WORDS; ++mw) {
+        uint64_t mmask = world->monster_active_mask[mw];
+        if (!mmask) {
+            s_mon_word_dirty[mw] = 0u;
+            s_mon_word_due_ms[mw] = now + 60000u;
             continue;
         }
-        process_monster_conditions(world, i, now);
-        if (!monster->active) {
-            continue;
-        }
-        if (monster->master_slot == 0xFF && monster->master_monster_slot == 0xFF &&
-            monster->z < 16 && !(active_player_z_mask & (1u << monster->z))) {
-            monster->target_slot = 0xFF;
-            if ((int32_t)(now - monster->next_ai_ms) >= 0) {
-                monster->next_ai_ms = now + MONSTER_AI_INTERVAL_MS;
+        if (!s_mon_word_dirty[mw] && (int32_t)(now - s_mon_word_due_ms[mw]) < 0) {
+            uint32_t wdue = s_mon_word_due_ms[mw];
+            if (!global_has_due || (int32_t)(wdue - global_min_due) < 0) {
+                global_min_due = wdue;
+                global_has_due = 1;
             }
             continue;
         }
-        const MonsterDefinition* m_type = monster->definition
-            ? monster->definition : monster_catalog_fallback();
-        if (m_type->talk_count > 0 && (int32_t)(now - monster->next_yell_ms) >= 0) {
-            monster->next_yell_ms = now + 3000u + (world_random(world) % 2500u);
-            uint8_t talk_idx = (uint8_t)(world_random(world) % m_type->talk_count);
-            broadcast_monster_speech(world, monster, m_type->talk_words[talk_idx], m_type->talk_is_yell[talk_idx]);
-        }
-        if (monster->master_slot != 0xFF) {
-            /* Summon AI: follow master, attack master's target or enemies attacking master */
-            if (monster->master_slot >= world->session_count) {
-                remove_dead_monster(world, i, 0, now);
-                continue;
-            }
-            GameSession* master = &world->sessions[monster->master_slot];
-            if (!master->active || !master->logged_in || master->dead) {
-                remove_dead_monster(world, i, 0, now);
-                continue;
-            }
-            if ((int32_t)(now - monster->next_ai_ms) >= 0) {
-                monster->next_ai_ms = now + MONSTER_AI_INTERVAL_MS;
-            }
-            int m_dist_x = monster->x > master->x ? monster->x - master->x : master->x - monster->x;
-            int m_dist_y = monster->y > master->y ? monster->y - master->y : master->y - monster->y;
-            if (monster->z != master->z || m_dist_x > 15 || m_dist_y > 15) {
-                uint16_t adj_x = master->x, adj_y = master->y;
-                find_adjacent_walkable(world, master->x, master->y, master->z, &adj_x, &adj_y);
-                teleport_monster(world, i, adj_x, adj_y, master->z);
-                continue;
-            }
-            if ((int32_t)(now - monster->next_step_ms) < 0 &&
-                (int32_t)(now - monster->next_attack_ms) < 0) {
-                continue;
-            }
-            if (master->attack_target_id != 0) {
-                monster->summon_target_id = master->attack_target_id;
-            }
-            int enemy_slot = -1;
-            if (monster->summon_target_id != 0) {
-                for (int j = 0; j < MAX_MONSTERS; ++j) {
-                    if (world->monsters[j].active && world->monsters[j].id == monster->summon_target_id) {
-                        if (world->monsters[j].z == monster->z) {
-                            enemy_slot = j;
-                        }
-                        break;
-                    }
+        s_mon_word_dirty[mw] = 0u;
+        uint32_t word_min_due = now + 60000u;
+        int word_has_due = 0;
+        while (mmask) {
+            int i = (mw << 6) + ctz64(mmask);
+            mmask &= mmask - 1u;
+            uint32_t cached_due = s_mon_due_ms[i];
+            if (cached_due != 0u && (int32_t)(now - cached_due) < 0) {
+                if (!word_has_due || (int32_t)(cached_due - word_min_due) < 0) {
+                    word_min_due = cached_due;
+                    word_has_due = 1;
                 }
-                if (enemy_slot < 0) {
-                    monster->summon_target_id = 0;
+                continue;
+            }
+            Monster* monster = &world->monsters[i];
+#if !defined(ESP_PLATFORM) && !defined(ARDUINO) && !defined(ESP32) && (defined(__GNUC__) || defined(__clang__))
+            if (mmask) {
+                int ni = (mw << 6) + ctz64(mmask);
+                uint32_t ndue = s_mon_due_ms[ni];
+                if (ndue == 0u || (int32_t)(now - ndue) >= 0) {
+                    __builtin_prefetch(&world->monsters[ni], 1, 1);
+                    __builtin_prefetch(&s_mon_nav[ni], 0, 1);
                 }
             }
-            if (monster->summon_target_id == 0) {
-                for (int j = 0; j < MAX_MONSTERS; ++j) {
-                    Monster* other = &world->monsters[j];
-                    if (other->active && other->master_slot == 0xFF && other->z == monster->z &&
-                        other->target_slot == monster->master_slot) {
-                        enemy_slot = j;
-                        monster->summon_target_id = other->id;
-                        break;
-                    }
+#endif
+            if (!monster->active) {
+                continue;
+            }
+            do {
+            if ((monster->burn_ticks | monster->poison_ticks | monster->energy_ticks) != 0 ||
+                monster->paralyze_until_ms != 0) {
+                process_monster_conditions(world, i, now);
+                if (!monster->active) {
+                    break;
                 }
             }
-            if (enemy_slot >= 0) {
-                Monster* enemy = &world->monsters[enemy_slot];
-                move_monster_towards(world, i, enemy->x, enemy->y, enemy->z, now, 0);
-                const MonsterDefinition* type = monster->definition
+            if (monster->master_slot == NO_SESSION_SLOT && monster->master_monster_slot == NO_MONSTER_SLOT &&
+                monster->z < 16 && !(active_player_z_mask & (1u << monster->z))) {
+                monster->target_slot = NO_SESSION_SLOT;
+                if ((int32_t)(now - monster->next_ai_ms) >= 0) {
+                    monster->next_ai_ms = now + MONSTER_AI_INTERVAL_MS;
+                }
+                break;
+            }
+            if (g_human_transport_word_mask && (int32_t)(now - monster->next_yell_ms) >= 0) {
+                const MonsterDefinition* m_type = monster->definition
                     ? monster->definition : monster_catalog_fallback();
-                if (monster->active && type->fist_fighting > 0) {
-                    monster_attack_monster(world, i, enemy_slot, now);
-                }
-            } else {
-                if ((int32_t)(now - monster->next_attack_ms) >= 0) {
-                    monster->next_attack_ms = now + COMBAT_INTERVAL_MS;
-                }
-                if (!positions_adjacent(monster->x, monster->y, monster->z,
-                                        master->x, master->y, master->z)) {
-                    move_monster_towards(world, i, master->x, master->y, master->z, now, 0);
+                if (m_type->talk_count > 0) {
+                    monster->next_yell_ms = now + 3000u + (world_random(world) % 2500u);
+                    uint8_t talk_idx = (uint8_t)(world_random(world) % m_type->talk_count);
+                    broadcast_monster_speech(world, monster, m_type->talk_words[talk_idx], m_type->talk_is_yell[talk_idx]);
                 } else {
-                    turn_monster_toward(world, i, master);
+                    monster->next_yell_ms = now + 60000u;
+                }
+            }
+            if (monster->master_slot != NO_SESSION_SLOT) {
+                /* Summon AI: follow master, attack master's target or enemies attacking master */
+                if (monster->master_slot >= world->session_count) {
+                    remove_dead_monster(world, i, 0, now);
+                    break;
+                }
+                GameSession* master = &world->sessions[monster->master_slot];
+                if (!master->active || !master->logged_in || master->dead) {
+                    remove_dead_monster(world, i, 0, now);
+                    break;
+                }
+                if ((int32_t)(now - monster->next_ai_ms) >= 0) {
+                    monster->next_ai_ms = now + MONSTER_AI_INTERVAL_MS;
+                }
+                int m_dist_x = monster->x > master->x ? monster->x - master->x : master->x - monster->x;
+                int m_dist_y = monster->y > master->y ? monster->y - master->y : master->y - monster->y;
+                if (monster->z != master->z || m_dist_x > 15 || m_dist_y > 15) {
+                    uint16_t adj_x = master->x, adj_y = master->y;
+                    find_adjacent_walkable(world, master->x, master->y, master->z, &adj_x, &adj_y);
+                    teleport_monster(world, i, adj_x, adj_y, master->z);
                     if ((int32_t)(now - monster->next_step_ms) >= 0) {
                         monster->next_step_ms = now + MONSTER_STEP_MS;
                     }
+                    if ((int32_t)(now - monster->next_attack_ms) >= 0) {
+                        monster->next_attack_ms = now + COMBAT_INTERVAL_MS;
+                    }
+                    break;
+                }
+                if ((int32_t)(now - monster->next_step_ms) < 0 &&
+                    (int32_t)(now - monster->next_attack_ms) < 0) {
+                    break;
+                }
+                if (master->attack_target_id != 0) {
+                    monster->summon_target_id = master->attack_target_id;
+                }
+                int enemy_slot = -1;
+                if (monster->summon_target_id != 0) {
+                    int mslot = -1;
+                    Monster* em = monster_by_id(world, monster->summon_target_id, &mslot);
+                    if (em && em->z == monster->z) {
+                        enemy_slot = mslot;
+                    }
+                    if (enemy_slot < 0) {
+                        monster->summon_target_id = 0;
+                    }
+                }
+                if (monster->summon_target_id == 0 && monster->z < 16u) {
+                    for (int ew = 0; ew < MONSTER_MASK_WORDS && enemy_slot < 0; ++ew) {
+                        uint64_t emask = world->monster_floor_mask[monster->z][ew];
+                        while (emask) {
+                            int j = (ew << 6) + ctz64(emask);
+                            emask &= emask - 1u;
+                            Monster* other = &world->monsters[j];
+                            if (other->active && other->master_slot == NO_SESSION_SLOT &&
+                                other->z == monster->z &&
+                                other->target_slot == monster->master_slot) {
+                                enemy_slot = j;
+                                monster->summon_target_id = other->id;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (enemy_slot >= 0) {
+                    Monster* enemy = &world->monsters[enemy_slot];
+                    move_monster_towards(world, i, enemy->x, enemy->y, enemy->z, now, 0);
+                    const MonsterDefinition* type = monster->definition
+                        ? monster->definition : monster_catalog_fallback();
+                    if (monster->active && type->fist_fighting > 0) {
+                        monster_attack_monster(world, i, enemy_slot, now);
+                    } else if (monster->active && (int32_t)(now - monster->next_attack_ms) >= 0) {
+                        monster->next_attack_ms = now + COMBAT_INTERVAL_MS;
+                    }
+                } else {
+                    if ((int32_t)(now - monster->next_attack_ms) >= 0) {
+                        monster->next_attack_ms = now + COMBAT_INTERVAL_MS;
+                    }
+                    if (!positions_adjacent(monster->x, monster->y, monster->z,
+                                            master->x, master->y, master->z)) {
+                        move_monster_towards(world, i, master->x, master->y, master->z, now, 0);
+                    } else {
+                        turn_monster_toward(world, i, master);
+                        if ((int32_t)(now - monster->next_step_ms) >= 0) {
+                            monster->next_step_ms = now + MONSTER_STEP_MS;
+                        }
+                    }
+                }
+                break;
+            }
+
+            if (monster->master_monster_slot != NO_MONSTER_SLOT) {
+                /* Monster minion AI: follow master monster and attack master's target */
+                if (monster->master_monster_slot >= MAX_MONSTERS ||
+                    !world->monsters[monster->master_monster_slot].active) {
+                    broadcast_magic_effect_world(world, monster->x, monster->y, monster->z, EFFECT_PUFF);
+                    remove_dead_monster(world, i, 0, now);
+                    break;
+                }
+                if ((int32_t)(now - monster->next_ai_ms) >= 0) {
+                    monster->next_ai_ms = now + MONSTER_AI_INTERVAL_MS;
+                }
+                Monster* master_m = &world->monsters[monster->master_monster_slot];
+                if (master_m->target_slot < world->session_count) {
+                    monster->target_slot = master_m->target_slot;
+                } else {
+                    monster->target_slot = NO_SESSION_SLOT;
+                }
+                if (monster->target_slot < world->session_count &&
+                    monster_can_target_player(monster, &world->sessions[monster->target_slot])) {
+                    GameSession* target = &world->sessions[monster->target_slot];
+                    int fleeing = monster_is_fleeing(monster);
+                    move_monster_for_target(world, i, target, now, fleeing);
+                    if (monster->active) {
+                        monster_act(world, monster, target, now, fleeing);
+                    }
+                } else {
+                    int mm_dist_x = monster->x > master_m->x ? monster->x - master_m->x : master_m->x - monster->x;
+                    int mm_dist_y = monster->y > master_m->y ? monster->y - master_m->y : master_m->y - monster->y;
+                    if (monster->z != master_m->z || mm_dist_x > 15 || mm_dist_y > 15) {
+                        uint16_t adj_x = master_m->x, adj_y = master_m->y;
+                        find_adjacent_walkable(world, master_m->x, master_m->y, master_m->z, &adj_x, &adj_y);
+                        teleport_monster(world, i, adj_x, adj_y, master_m->z);
+                        if ((int32_t)(now - monster->next_step_ms) >= 0) {
+                            monster->next_step_ms = now + MONSTER_STEP_MS;
+                        }
+                    } else if (!positions_adjacent(monster->x, monster->y, monster->z, master_m->x, master_m->y, master_m->z)) {
+                        move_monster_towards(world, i, master_m->x, master_m->y, master_m->z, now, 0);
+                    } else {
+                        turn_monster_toward_pos(world, i, master_m->x, master_m->y);
+                        if ((int32_t)(now - monster->next_step_ms) >= 0) {
+                            monster->next_step_ms = now + MONSTER_STEP_MS;
+                        }
+                    }
+                    if ((int32_t)(now - monster->next_attack_ms) >= 0) {
+                        monster->next_attack_ms = now + COMBAT_INTERVAL_MS;
+                    }
+                }
+                break;
+            }
+
+            /* Wild monster AI */
+            int ai_due = (int32_t)(now - monster->next_ai_ms) >= 0;
+            if (!ai_due) {
+                if (monster->target_slot >= world->session_count) {
+                    break;
+                }
+                if ((int32_t)(now - monster->next_step_ms) < 0 &&
+                    (int32_t)(now - monster->next_attack_ms) < 0) {
+                    break;
                 }
             }
-            continue;
-        }
-
-        if (monster->master_monster_slot != 0xFF) {
-            /* Monster minion AI: follow master monster and attack master's target */
-            if (monster->master_monster_slot >= MAX_MONSTERS ||
-                !world->monsters[monster->master_monster_slot].active) {
-                broadcast_magic_effect_world(world, monster->x, monster->y, monster->z, EFFECT_PUFF);
-                remove_dead_monster(world, i, 0, now);
-                continue;
+            if (monster->target_slot >= world->session_count ||
+                !monster_can_target_player(
+                    monster, &world->sessions[monster->target_slot])) {
+                monster->target_slot = NO_SESSION_SLOT;
             }
-            if ((int32_t)(now - monster->next_ai_ms) >= 0) {
+            if (ai_due) {
+                const MonsterDefinition* type = monster->definition
+                    ? monster->definition : monster_catalog_fallback();
                 monster->next_ai_ms = now + MONSTER_AI_INTERVAL_MS;
+                if (monster->target_slot != NO_SESSION_SLOT && type->lose_target > 0 &&
+                    world_random(world) % 100u < (uint32_t)type->lose_target) {
+                    monster->target_slot = NO_SESSION_SLOT;
+                }
+                if (monster->target_slot == NO_SESSION_SLOT) {
+                    int nearest_p_dist = 999;
+                    monster->target_slot = acquire_monster_target(world, monster, &nearest_p_dist);
+                    if (monster->target_slot == NO_SESSION_SLOT &&
+                        !g_virtual_tiny_world_active && !g_human_transport_word_mask) {
+                        if (nearest_p_dist > 28) {
+                            monster->next_ai_ms = now + 2500u;
+                        } else if (nearest_p_dist > 18) {
+                            monster->next_ai_ms = now + 2000u;
+                        }
+                    }
+                }
             }
-            Monster* master_m = &world->monsters[monster->master_monster_slot];
-            if (master_m->target_slot < world->session_count) {
-                monster->target_slot = master_m->target_slot;
-            } else {
-                monster->target_slot = 0xFF;
+            if (monster->target_slot >= world->session_count) {
+                break;
             }
-            if (monster->target_slot < world->session_count &&
-                monster_can_target_player(monster, &world->sessions[monster->target_slot])) {
-                GameSession* target = &world->sessions[monster->target_slot];
-                int fleeing = monster_is_fleeing(monster);
+            GameSession* target = &world->sessions[monster->target_slot];
+            const MonsterDefinition* mdef = monster->definition
+                ? monster->definition : monster_catalog_fallback();
+            int fleeing = (mdef && mdef->flee_threshold > 0 &&
+                           monster->health <= (uint32_t)mdef->flee_threshold);
+            if ((int32_t)(now - monster->next_step_ms) >= 0) {
                 move_monster_for_target(world, i, target, now, fleeing);
-                if (monster->active) {
+            }
+            if (monster->active && (int32_t)(now - monster->next_attack_ms) >= 0) {
+                if (mdef->spell_count == 0 && !fleeing &&
+                    !positions_adjacent(monster->x, monster->y, monster->z,
+                                        target->x, target->y, target->z)) {
+                    monster->next_attack_ms = now + MONSTER_STEP_MS;
+                } else {
                     monster_act(world, monster, target, now, fleeing);
                 }
-            } else {
-                int mm_dist_x = monster->x > master_m->x ? monster->x - master_m->x : master_m->x - monster->x;
-                int mm_dist_y = monster->y > master_m->y ? monster->y - master_m->y : master_m->y - monster->y;
-                if (monster->z != master_m->z || mm_dist_x > 15 || mm_dist_y > 15) {
-                    uint16_t adj_x = master_m->x, adj_y = master_m->y;
-                    find_adjacent_walkable(world, master_m->x, master_m->y, master_m->z, &adj_x, &adj_y);
-                    teleport_monster(world, i, adj_x, adj_y, master_m->z);
-                } else if (!positions_adjacent(monster->x, monster->y, monster->z, master_m->x, master_m->y, master_m->z)) {
-                    move_monster_towards(world, i, master_m->x, master_m->y, master_m->z, now, 0);
-                } else {
-                    turn_monster_toward_pos(world, i, master_m->x, master_m->y);
+            }
+            } while (0);
+            if (monster->active) {
+                uint32_t next_md = monster_compute_next_due_ms(world, monster, now);
+                s_mon_due_ms[i] = next_md;
+                if (!word_has_due || (int32_t)(next_md - word_min_due) < 0) {
+                    word_min_due = next_md;
+                    word_has_due = 1;
                 }
             }
-            continue;
         }
-
-        /* Wild monster AI */
-        if (monster->target_slot >= world->session_count ||
-            !monster_can_target_player(
-                monster, &world->sessions[monster->target_slot])) {
-            monster->target_slot = 0xFF;
-        }
-        if ((int32_t)(now - monster->next_ai_ms) >= 0) {
-            const MonsterDefinition* type = monster->definition
-                ? monster->definition : monster_catalog_fallback();
-            monster->next_ai_ms = now + MONSTER_AI_INTERVAL_MS;
-            if (monster->target_slot != 0xFF && type->lose_target > 0 &&
-                world_random(world) % 100u < (uint32_t)type->lose_target) {
-                monster->target_slot = 0xFF;
-            }
-            if (monster->target_slot == 0xFF) {
-                monster->target_slot = acquire_monster_target(world, monster);
-            }
-        }
-        if (monster->target_slot >= world->session_count) {
-            continue;
-        }
-        GameSession* target = &world->sessions[monster->target_slot];
-        int fleeing = monster_is_fleeing(monster);
-        move_monster_for_target(world, i, target, now, fleeing);
-        if (monster->active) {
-            monster_act(world, monster, target, now, fleeing);
+        uint32_t final_wdue = word_has_due ? word_min_due : (now + 60000u);
+        s_mon_word_due_ms[mw] = final_wdue;
+        if (!global_has_due || (int32_t)(final_wdue - global_min_due) < 0) {
+            global_min_due = final_wdue;
+            global_has_due = 1;
         }
     }
+    s_mon_global_due_ms = global_has_due ? global_min_due : (now + 60000u);
 }
 
 int game_world_timeout_ms(const GameWorld* world, uint32_t now)
@@ -15777,35 +21940,163 @@ int game_world_timeout_ms(const GameWorld* world, uint32_t now)
         int32_t decay = (int32_t)(world->next_item_decay_ms - now);
         if (decay < wait) wait = decay;
     }
+    if (world->next_bot_spawn_ms != 0) {
+        int32_t bots = (int32_t)(world->next_bot_spawn_ms - now);
+        if (bots < wait) wait = bots;
+    }
+    int ai_wait = ai_director_timeout_ms(now);
+    if (ai_wait < wait) wait = ai_wait;
+    if (wait <= 0) return 0;
     for (int i = 0; i < (int)world->item_change_limit; ++i) {
         const WorldItemChange* change = &world->item_changes[i];
         if (change->active && change->expires_at_ms != 0) {
             int32_t expire = (int32_t)(change->expires_at_ms - now);
-            if (expire < wait) wait = expire;
+            if (expire < wait) {
+                wait = expire;
+                if (wait <= 0) return 0;
+            }
         }
     }
-    for (int i = 0; i < MAX_MONSTERS; ++i) {
-        const Monster* monster = &world->monsters[i];
-        if (!monster->active) {
+    if (s_mon_due_world == world && !s_mon_global_dirty) {
+        int32_t gdue = (int32_t)(s_mon_global_due_ms - now);
+        if (gdue < wait) {
+            wait = gdue;
+            if (wait <= 0) return 0;
+        }
+        return wait < 0 ? 0 : wait;
+    }
+    for (int mw = 0; mw < MONSTER_MASK_WORDS; ++mw) {
+        uint64_t mmask = world->monster_active_mask[mw];
+        if (!mmask) continue;
+        if (s_mon_due_world == world && !s_mon_word_dirty[mw]) {
+            int32_t wdue = (int32_t)(s_mon_word_due_ms[mw] - now);
+            if (wdue < wait) {
+                wait = wdue;
+                if (wait <= 0) return 0;
+            }
             continue;
         }
-        int32_t ai = (int32_t)(monster->next_ai_ms - now);
-        if (ai < wait) wait = ai;
-        if (monster->target_slot < world->session_count || monster->master_slot != 0xFF) {
-            int32_t step = (int32_t)(monster->next_step_ms - now);
-            if (step < wait) wait = step;
-            const MonsterDefinition* type = monster->definition
-                ? monster->definition : monster_catalog_fallback();
-            if (!monster_is_fleeing(monster) && type->fist_fighting > 0) {
+        while (mmask) {
+            int i = (mw << 6) + ctz64(mmask);
+            mmask &= mmask - 1u;
+            const Monster* monster = &world->monsters[i];
+            if (!monster->active) {
+                continue;
+            }
+            int32_t ai = (int32_t)(monster->next_ai_ms - now);
+            if (ai < wait) {
+                wait = ai;
+                if (wait <= 0) return 0;
+            }
+            if (monster->target_slot < world->session_count || monster->master_slot != NO_SESSION_SLOT) {
+                int32_t step = (int32_t)(monster->next_step_ms - now);
+                if (step < wait) {
+                    wait = step;
+                    if (wait <= 0) return 0;
+                }
                 int32_t attack = (int32_t)(monster->next_attack_ms - now);
-                if (attack < wait) wait = attack;
+                if (attack < wait) {
+                    const MonsterDefinition* type = monster->definition
+                        ? monster->definition : monster_catalog_fallback();
+                    if (!monster_is_fleeing(monster) && type->fist_fighting > 0) {
+                        wait = attack;
+                        if (wait <= 0) return 0;
+                    }
+                }
             }
         }
     }
     return wait < 0 ? 0 : wait;
 }
 
+static inline void consider_session_due_ms(uint32_t* earliest, uint32_t candidate)
+{
+    if ((int32_t)(candidate - *earliest) < 0) {
+        *earliest = candidate;
+    }
+}
+
+static uint32_t compute_session_next_due_ms(const GameSession* s, uint32_t now)
+{
+    if (s->dead) {
+        return s->death_disconnect_ms;
+    }
+    if (!s->logged_in) {
+        return s->login_deadline_ms;
+    }
+    uint32_t due;
+    if (s->is_bot) {
+        due = s->bot_next_think_ms;
+    } else {
+        due = s->next_ping_ms;
+        consider_session_due_ms(
+            &due, s->last_activity_ms + PLAYER_IDLE_TIMEOUT_MS * net_get_time_scale());
+    }
+    if (s->walk_count > 0 || s->follow_target_id != 0 ||
+        (s->chase_mode && s->attack_target_id != 0)) {
+        consider_session_due_ms(&due, s->next_step_ms);
+    }
+    if (s->attack_target_id != 0) {
+        consider_session_due_ms(&due, s->next_attack_ms);
+    }
+    if (s->food_seconds > 0) {
+        consider_session_due_ms(&due, s->next_food_tick_ms);
+    }
+    if (s->spell_light_level > 0 && s->light_step_ms > 0) {
+        consider_session_due_ms(&due, s->next_light_tick_ms);
+    }
+    if (s->burn_ticks > 0) {
+        consider_session_due_ms(&due, s->next_burn_ms);
+    }
+    if (s->poison_ticks > 0) {
+        consider_session_due_ms(&due, s->next_poison_ms);
+    }
+    if (s->energy_ticks > 0) {
+        consider_session_due_ms(&due, s->next_energy_ms);
+    }
+    if (s->invisible_until_ms) {
+        consider_session_due_ms(&due, s->invisible_until_ms);
+    }
+    if (s->illusion_until_ms) {
+        consider_session_due_ms(&due, s->illusion_until_ms);
+    }
+    if (s->magic_shield_until_ms) {
+        consider_session_due_ms(&due, s->magic_shield_until_ms);
+    }
+    if (s->paralyze_until_ms) {
+        consider_session_due_ms(&due, s->paralyze_until_ms);
+    }
+    if (s->haste_until_ms) {
+        consider_session_due_ms(&due, s->haste_until_ms);
+    }
+    if (s->drunk_until_ms) {
+        if (s->inventory.slots[9].type == ITEM_DWARVEN_RING_ACTIVE) {
+            consider_session_due_ms(&due, now);
+        } else {
+            consider_session_due_ms(&due, s->drunk_until_ms);
+        }
+    }
+    if (s->inventory.slots[9].type != 0) {
+        if (s->inventory.slots[9].expires_at_ms != 0) {
+            consider_session_due_ms(&due, s->inventory.slots[9].expires_at_ms);
+        }
+        uint16_t rtype = s->inventory.slots[9].type;
+        if (rtype == ITEM_RING_OF_HEALING_ACTIVE || rtype == ITEM_LIFE_RING_ACTIVE) {
+            consider_session_due_ms(&due, s->next_ring_hp_tick_ms);
+            consider_session_due_ms(&due, s->next_ring_mana_tick_ms);
+        }
+    }
+    if (s->skull != SKULL_NONE && s->skull_deadline_ms != 0) {
+        consider_session_due_ms(&due, s->skull_deadline_ms);
+    }
+    return due;
+}
+
+static void game_session_tick_body(GameSession* s, uint32_t now);
 static void game_session_tick_impl(GameSession* s, uint32_t now);
+#if !defined(ESP_PLATFORM) && !defined(ARDUINO) && !defined(ESP32)
+static void ai_prefetch_session_runtime(uint16_t slot);
+#endif
 
 void game_session_tick(GameSession* s, uint32_t now)
 {
@@ -15817,7 +22108,92 @@ void game_session_tick(GameSession* s, uint32_t now)
     perf_add(PERF_SESSION_TICK, perf_now_us() - t0);
 }
 
+void game_world_sessions_tick(GameWorld* world, uint32_t now)
+{
+    if (!world || !world->sessions) {
+        return;
+    }
+    uint32_t t0 = perf_now_us();
+    uint32_t ticked = 0u;
+    int n = (int)world->session_count;
+#if !defined(ESP_PLATFORM) && !defined(ARDUINO) && !defined(ESP32) && (defined(__GNUC__) || defined(__clang__))
+    uint16_t due_slots[MAX_GAME_SESSIONS];
+    int due_cnt = 0;
+    const uint8_t* act_f = world->session_active_flag;
+    const uint8_t* due_v = world->session_due_valid;
+    const uint32_t* due_ms = world->session_next_due_ms;
+    for (int i = 0; i < n; ++i) {
+        if (!act_f[i]) {
+            continue;
+        }
+        if (due_v[i] && (int32_t)(now - due_ms[i]) < 0) {
+            continue;
+        }
+        due_slots[due_cnt++] = (uint16_t)i;
+    }
+    for (int k = 0; k < due_cnt; ++k) {
+        if (k + 1 < due_cnt) {
+            uint16_t ns = due_slots[k + 1];
+            const char* nptr = (const char*)&world->sessions[ns];
+            __builtin_prefetch(nptr, 1, 1);
+            __builtin_prefetch(nptr + 64, 0, 1);
+            __builtin_prefetch(nptr + 128, 0, 1);
+            ai_prefetch_session_runtime(ns);
+        }
+        int i = (int)due_slots[k];
+        GameSession* s = &world->sessions[i];
+        if (!s->active) {
+            world->session_active_flag[i] = 0u;
+            world->session_due_valid[i] = 0u;
+            continue;
+        }
+        ++ticked;
+        game_session_tick_impl(s, now);
+    }
+#else
+    for (int i = 0; i < n; ++i) {
+        if (!world->session_active_flag[i]) {
+            continue;
+        }
+        if (world->session_due_valid[i] &&
+            (int32_t)(now - world->session_next_due_ms[i]) < 0) {
+            continue;
+        }
+        GameSession* s = &world->sessions[i];
+        if (!s->active) {
+            world->session_active_flag[i] = 0u;
+            world->session_due_valid[i] = 0u;
+            continue;
+        }
+        ++ticked;
+        game_session_tick_impl(s, now);
+    }
+#endif
+    if (ticked > 0u) {
+        perf_add_many(PERF_SESSION_TICK, ticked, perf_now_us() - t0);
+    }
+}
+
 static void game_session_tick_impl(GameSession* s, uint32_t now)
+{
+    if (!s->active) {
+        return;
+    }
+    game_session_tick_body(s, now);
+    GameWorld* world = s->world;
+    if (world && s->slot < MAX_GAME_SESSIONS) {
+        if (s->active) {
+            world->session_active_flag[s->slot] = s->is_bot ? 1u : 2u;
+            world->session_next_due_ms[s->slot] = compute_session_next_due_ms(s, now);
+            world->session_due_valid[s->slot] = 1u;
+        } else {
+            world->session_active_flag[s->slot] = 0u;
+            world->session_due_valid[s->slot] = 0u;
+        }
+    }
+}
+
+static void game_session_tick_body(GameSession* s, uint32_t now)
 {
     if (!s->active) {
         return;
@@ -15835,37 +22211,60 @@ static void game_session_tick_impl(GameSession* s, uint32_t now)
         }
         return;
     }
-    if ((int32_t)(now - s->last_activity_ms) >= PLAYER_IDLE_TIMEOUT_MS) {
+    if (!s->is_bot &&
+        (int32_t)(now - s->last_activity_ms) >=
+            (int32_t)(PLAYER_IDLE_TIMEOUT_MS * net_get_time_scale())) {
         printf("[%s] %s timed out waiting for client traffic\n",
                s->peer_ip, s->name);
         game_session_close(s);
         return;
     }
-    process_walk_queue(s, now);
+    process_player_bot_ai(s, now);
     if (!s->active || !s->logged_in) {
         return;
     }
-    process_chase(s, now);
-    if (!s->active || !s->logged_in) {
-        return;
+    if (s->walk_count > 0 && (int32_t)(now - s->next_step_ms) >= 0) {
+        process_walk_queue(s, now);
+        if (!s->active || !s->logged_in) {
+            return;
+        }
     }
-    process_food_regeneration(s, now);
-    if (!s->active || !s->logged_in) {
-        return;
+    if ((s->follow_target_id | s->attack_target_id) != 0) {
+        process_chase(s, now);
+        if (!s->active || !s->logged_in) {
+            return;
+        }
     }
-    process_light_decay(s, now);
-    if (!s->active || !s->logged_in) {
-        return;
+    if (s->food_seconds > 0 && (int32_t)(now - s->next_food_tick_ms) >= 0) {
+        process_food_regeneration(s, now);
+        if (!s->active || !s->logged_in) {
+            return;
+        }
     }
-    process_player_conditions(s, now);
-    if (!s->active || !s->logged_in) {
-        return;
+    if (s->spell_light_level > 0) {
+        process_light_decay(s, now);
+        if (!s->active || !s->logged_in) {
+            return;
+        }
     }
-    process_active_rings(s, now);
-    if (!s->active || !s->logged_in) {
-        return;
+    if (((s->burn_ticks | s->poison_ticks | s->energy_ticks) != 0) ||
+        ((s->invisible_until_ms | s->illusion_until_ms | s->magic_shield_until_ms |
+          s->paralyze_until_ms | s->haste_until_ms | s->drunk_until_ms) != 0)) {
+        process_player_conditions(s, now);
+        if (!s->active || !s->logged_in) {
+            return;
+        }
     }
-    player_attack_target(s, now);
+    if (s->inventory.slots[9].type != 0) {
+        process_active_rings(s, now);
+        if (!s->active || !s->logged_in) {
+            return;
+        }
+    }
+    if (s->attack_target_id != 0 && (int32_t)(now - s->next_attack_ms) >= 0) {
+        PERF_SCOPE(PERF_COMBAT_TICK);
+        player_attack_target(s, now);
+    }
     if (!s->active || !s->logged_in) {
         return;
     }
@@ -15880,82 +22279,59 @@ static void game_session_tick_impl(GameSession* s, uint32_t now)
             send_text(s, MESSAGE_EVENT_DEFAULT, "Your skull has vanished.");
         }
     }
-    if (s->active && (int32_t)(now - s->next_ping_ms) >= 0) {
+    if (!s->is_bot && s->active &&
+        (int32_t)(now - s->next_ping_ms) >= 0) {
         NetMsgWriter w;
         out_begin(&w);
         nmw_u8(&w, SERVER_PING);
         out_send(s, &w);
-        s->next_ping_ms = now + PING_INTERVAL_MS;
+        s->next_ping_ms = now + PING_INTERVAL_MS * net_get_time_scale();
     }
 }
 
 int game_session_timeout_ms(const GameSession* s, uint32_t now)
 {
-    if (!s->active) {
+    if (!s || !s->active) {
         return 1000;
     }
-    if (s->dead) {
-        int32_t dead = (int32_t)(s->death_disconnect_ms - now);
-        if (dead < 0) {
+    uint32_t due = compute_session_next_due_ms(s, now);
+    int32_t wait = (int32_t)(due - now);
+    if (wait <= 0) {
+        return 0;
+    }
+    return wait < 1000 ? (int)wait : 1000;
+}
+
+int game_world_sessions_timeout_ms(const GameWorld* world, uint32_t now)
+{
+    int wait = 1000;
+    if (!world || !world->sessions) {
+        return wait;
+    }
+    int n = (int)world->session_count;
+    for (int i = 0; i < n; ++i) {
+        if (!world->session_active_flag[i]) {
+            continue;
+        }
+        int32_t sw;
+        if (world->session_due_valid[i]) {
+            sw = (int32_t)(world->session_next_due_ms[i] - now);
+        } else {
+            sw = (int32_t)game_session_timeout_ms(&world->sessions[i], now);
+        }
+        if (sw <= 0) {
             return 0;
         }
-        return dead < 1000 ? (int)dead : 1000;
-    }
-    if (!s->logged_in) {
-        int32_t login = (int32_t)(s->login_deadline_ms - now);
-        if (login < 0) {
-            return 0;
-        }
-        return login < 1000 ? (int)login : 1000;
-    }
-    int32_t wait = (int32_t)(s->next_ping_ms - now);
-    int32_t idle = (int32_t)(s->last_activity_ms + PLAYER_IDLE_TIMEOUT_MS - now);
-    if (idle < wait) {
-        wait = idle;
-    }
-    if (s->walk_count > 0 || s->follow_target_id != 0 ||
-        (s->chase_mode && s->attack_target_id != 0)) {
-        int32_t step = (int32_t)(s->next_step_ms - now);
-        if (step < wait) {
-            wait = step;
+        if (sw < wait) {
+            wait = (int)sw;
         }
     }
-    if (s->attack_target_id != 0) {
-        int32_t attack = (int32_t)(s->next_attack_ms - now);
-        if (attack < wait) {
-            wait = attack;
-        }
-    }
-    if (s->food_seconds > 0) {
-        int32_t food = (int32_t)(s->next_food_tick_ms - now);
-        if (food < wait) {
-            wait = food;
-        }
-    }
-    if (s->inventory.slots[9].type != 0 && s->inventory.slots[9].expires_at_ms != 0) {
-        int32_t ring = (int32_t)(s->inventory.slots[9].expires_at_ms - now);
-        if (ring < wait) {
-            wait = ring;
-        }
-    }
-    if (s->spell_light_level > 0 && s->light_step_ms > 0) {
-        int32_t light = (int32_t)(s->next_light_tick_ms - now);
-        if (light < wait) {
-            wait = light;
-        }
-    }
-    if (wait < 0) {
-        wait = 0;
-    }
-    if (wait > 1000) {
-        wait = 1000;
-    }
-    return (int)wait;
+    return wait;
 }
 
 void broadcast_server_message(GameWorld* world, uint8_t type, const char* text)
 {
-    if (!world || !world->sessions || !text) {
+    if (!world || !world->sessions || !text || !world->human_transport_mask) {
         return;
     }
     uint8_t raw_pkt[512];
@@ -15976,9 +22352,12 @@ void broadcast_server_message(GameWorld* world, uint8_t type, const char* text)
     if (rw.error) {
         return;
     }
-    for (int i = 0; i < world->session_count; ++i) {
+    PlayerMask hmask = world->human_transport_mask;
+    while (hmask) {
+        int i = ctz64(hmask);
+        hmask &= hmask - 1u;
         GameSession* s = &world->sessions[i];
-        if (s->active && s->logged_in && !s->dead) {
+        if (has_client_transport(s) && s->logged_in && !s->dead) {
             NetMsgWriter w;
             out_begin(&w);
             memcpy(w.buf, raw_pkt, (size_t)rw.len);
@@ -15987,6 +22366,10 @@ void broadcast_server_message(GameWorld* world, uint8_t type, const char* text)
         }
     }
 }
+
+static void ai_director_on_admin_update(GameSession* online);
+static GameSession* ai_director_ensure_bot_online_for_admin(GameWorld* world,
+                                                            int player_index);
 
 int game_world_admin_update_player(GameWorld* world, const char* name,
                                    int level, int vocation,
@@ -15999,6 +22382,9 @@ int game_world_admin_update_player(GameWorld* world, const char* name,
     const AccountRecord* acc = account_by_name(name);
     int player_index = acc ? (int)acc->player_index : -1;
     GameSession* online = find_online_player_by_name(world, name);
+    if (!online && x > 0 && y > 0 && z >= 0 && z <= 15 && player_index >= 0) {
+        online = ai_director_ensure_bot_online_for_admin(world, player_index);
+    }
     if (online) {
         if (vocation >= 0 && vocation <= 8) {
             online->vocation = (uint8_t)vocation;
@@ -16020,14 +22406,22 @@ int game_world_admin_update_player(GameWorld* world, const char* name,
             online->bank_balance = (uint32_t)bank_balance;
         }
         if (x > 0 && y > 0 && z >= 0 && z <= 15) {
-            teleport_player(online, x, y, z);
+            GameSession* occ = find_player_at(world, x, y, z);
+            if (occ && occ != online) {
+                uint16_t ax = (uint16_t)x, ay = (uint16_t)y;
+                if (find_adjacent_walkable(world, x, y, z, &ax, &ay)) {
+                    force_move_player_to(occ, ax, ay, z);
+                }
+            }
+            force_move_player_to(online, x, y, z);
         }
+        ai_director_on_admin_update(online);
         send_stats(online);
         save_character_state(online);
         return 1;
     }
     if (player_index >= 0 && player_index < ACCOUNT_COUNT) {
-        initialize_character(world, (uint8_t)player_index);
+        initialize_character(world, (uint16_t)player_index);
         CharacterRuntimeState* st = &world->characters[player_index];
         if (vocation >= 0 && vocation <= 8) {
             st->vocation = (uint8_t)vocation;
@@ -16050,9 +22444,333 @@ int game_world_admin_update_player(GameWorld* world, const char* name,
             st->y = (uint16_t)y;
             st->z = (uint8_t)z;
         }
-        player_store_save(world, (uint8_t)player_index);
+        player_store_save(world, (uint16_t)player_index);
         return 1;
     }
     return 0;
 }
 
+static int ai_virtual_tiny_world_selftest(GameWorld* world, GameSession* sessions,
+                                          uint16_t session_count);
+
+int game_world_index_selftest(GameWorld* world, GameSession* sessions,
+                              uint16_t session_count)
+{
+    if (!world || !sessions || session_count < 3u || MAX_MONSTERS < 4) {
+        return 0;
+    }
+    memset(world, 0, sizeof(*world));
+    world_spatial_index_reset(world);
+    memset(sessions, 0, sizeof(GameSession) * session_count);
+    world->sessions = sessions;
+    world->session_count = session_count;
+    memset(world->player_slot_hint, 0xFF, sizeof(world->player_slot_hint));
+    for (int i = 0; i < MONSTER_ID_HINT_SIZE; ++i) {
+        world->monster_slot_hint[i] = 0xFFFFu;
+    }
+    for (uint16_t i = 0; i < session_count; ++i) {
+        game_session_init(&sessions[i], world, i);
+    }
+
+    int ok = 1;
+
+    /* 1. Creature ID partitioning and sentinel bounds safety. */
+    if (player_by_creature_id(world, 0u) != 0 ||
+        player_by_creature_id(world, 0x40000001u) != 0 ||
+        monster_by_id(world, 0x10010001u, 0) != 0 ||
+        monster_by_id(world, 0x40010000u, 0) != 0 ||
+        monster_by_id(world, 0x400000FFu, 0) != 0 ||
+        npc_by_id(world, 0x40000001u) != 0) {
+        ok = 0;
+    }
+
+    /* 2. Pre-login, login, floor change, and post-death lingering socket. */
+    GameSession* human = &sessions[0];
+    human->active = 1;
+    human->is_bot = 0;
+    human->sock = (net_sock)1;
+    human->logged_in = 0;
+    world_sync_session_index(human);
+    if (world->human_transport_mask != session_slot_bit(0) ||
+        world->logged_in_mask != pmask_zero() ||
+        world->player_floor_mask[7] != pmask_zero()) {
+        ok = 0;
+    }
+
+    human->logged_in = 1;
+    human->creature_id = 0x10000001u;
+    human->z = 7;
+    world_sync_session_index(human);
+    if (world->human_transport_mask != session_slot_bit(0) ||
+        world->logged_in_mask != session_slot_bit(0) ||
+        world->player_floor_mask[7] != session_slot_bit(0) ||
+        player_by_creature_id(world, 0x10000001u) != human) {
+        ok = 0;
+    }
+
+    human->z = 8;
+    world_sync_session_index(human);
+    if (world->player_floor_mask[7] != pmask_zero() ||
+        world->player_floor_mask[8] != session_slot_bit(0)) {
+        ok = 0;
+    }
+
+    /* Post-death socket remains open briefly to flush the death dialog. */
+    human->logged_in = 0;
+    human->dead = 1;
+    world_sync_session_index(human);
+    if (world->human_transport_mask != session_slot_bit(0) ||
+        world->logged_in_mask != pmask_zero() ||
+        world->player_floor_mask[8] != pmask_zero() ||
+        player_by_creature_id(world, 0x10000001u) != 0) {
+        ok = 0;
+    }
+    human->active = 0;
+    human->dead = 0;
+    human->sock = NET_INVALID_SOCK;
+    world_clear_session_slot(world, 0, 0x10000001u);
+    if (world->human_transport_mask != pmask_zero()) {
+        ok = 0;
+    }
+
+    /* 3. Socketless player bots and ID-hint hash collision fallback. */
+    const uint16_t hi_slot = (uint16_t)(session_count - 1u);
+    GameSession* bot_a = &sessions[1];
+    GameSession* bot_b = &sessions[hi_slot];
+    bot_a->active = 1;
+    bot_a->is_bot = 1;
+    bot_a->logged_in = 1;
+    bot_a->z = 7;
+    bot_a->creature_id = 0x10010005u;
+    bot_b->active = 1;
+    bot_b->is_bot = 1;
+    bot_b->logged_in = 1;
+    bot_b->z = 7;
+    bot_b->creature_id = 0x10010005u + PLAYER_ID_HINT_SIZE;
+    world_sync_session_index(bot_a);
+    world_sync_session_index(bot_b);
+    PlayerMask expected_bots = session_slot_bit(1) | session_slot_bit(hi_slot);
+    if (world->human_transport_mask != pmask_zero() ||
+        world->logged_in_mask != expected_bots ||
+        world->player_floor_mask[7] != expected_bots ||
+        player_by_creature_id(world, bot_a->creature_id) != bot_a ||
+        player_by_creature_id(world, bot_b->creature_id) != bot_b) {
+        ok = 0;
+    }
+    world_clear_session_slot(world, 1, bot_a->creature_id);
+    world_clear_session_slot(world, hi_slot, bot_b->creature_id);
+
+    /* 4. Multi-word monster bitmasks and hint collision fallback. */
+    const int slot_a = 2;
+    const int slot_b = MAX_MONSTERS - 1;
+    world->monsters[slot_a].active = 1;
+    world->monsters[slot_a].z = 9;
+    world->monsters[slot_a].id = 0x40020007u;
+    world->monsters[slot_b].active = 1;
+    world->monsters[slot_b].z = 9;
+    world->monsters[slot_b].id = 0x40020007u + MONSTER_ID_HINT_SIZE;
+    world_sync_monster_index(world, slot_a);
+    world_sync_monster_index(world, slot_b);
+
+    int resolved_a = -1;
+    int resolved_b = -1;
+    if (monster_by_id(world, world->monsters[slot_a].id, &resolved_a) !=
+            &world->monsters[slot_a] ||
+        resolved_a != slot_a ||
+        monster_by_id(world, world->monsters[slot_b].id, &resolved_b) !=
+            &world->monsters[slot_b] ||
+        resolved_b != slot_b) {
+        ok = 0;
+    }
+
+    world->monsters[slot_b].z = 10;
+    world_sync_monster_index(world, slot_b);
+    const int word_b = slot_b >> 6;
+    const uint64_t bit_b = static_cast<uint64_t>(1) << (slot_b & 63);
+    if ((world->monster_floor_mask[9][word_b] & bit_b) != 0u ||
+        (world->monster_floor_mask[10][word_b] & bit_b) == 0u) {
+        ok = 0;
+    }
+
+    uint32_t old_a = world->monsters[slot_a].id;
+    uint32_t old_b = world->monsters[slot_b].id;
+    world->monsters[slot_a].active = 0;
+    world->monsters[slot_b].active = 0;
+    world_untrack_monster(world, slot_a, old_a);
+    world_untrack_monster(world, slot_b, old_b);
+    if (monster_by_id(world, old_a, 0) != 0 ||
+        monster_by_id(world, old_b, 0) != 0) {
+        ok = 0;
+    }
+
+    /* 5. Direct O(1) NPC ID indexing. */
+    world->npc_count = 2;
+    world->npcs[1].active = 1;
+    world->npcs[1].id = 0x40010001u;
+    if (npc_by_id(world, 0x40010001u) != &world->npcs[1] ||
+        npc_by_id(world, 0x40010002u) != 0) {
+        ok = 0;
+    }
+
+    /* 5b. Wave 7 L1 session due-timer & compact Monster damager invariants. */
+    if (sizeof(Monster) > 256u) {
+        ok = 0;
+    }
+    {
+        Monster dm;
+        memset(&dm, 0, sizeof(dm));
+        for (uint16_t k = 0; k < MONSTER_MAX_DAMAGERS; ++k) {
+            monster_add_damage(&dm, (uint16_t)(10u + k), (uint32_t)(10u + k * 5u));
+        }
+        monster_add_damage(&dm, 99u, 500u); /* evicts slot 10 (lowest=10) */
+        monster_add_damage(&dm, 12u, 30u);  /* accumulates on slot 12 (20+30=50) */
+        monster_clear_damage(&dm, 13u);
+        if (monster_get_damage(&dm, 10u) != 0u ||
+            monster_get_damage(&dm, 99u) != 500u ||
+            monster_get_damage(&dm, 12u) != 50u ||
+            monster_get_damage(&dm, 13u) != 0u) {
+            ok = 0;
+        }
+        sessions[2].active = 1;
+        sessions[2].is_bot = 1;
+        sessions[2].logged_in = 1;
+        sessions[2].bot_next_think_ms = 5000u;
+        world_sync_session_index(&sessions[2]);
+        world->session_next_due_ms[2] = 5350u;
+        world->session_due_valid[2] = 1u;
+        if (world->session_active_flag[2] != 1u ||
+            game_world_sessions_timeout_ms(world, 5000u) != 350 ||
+            game_world_sessions_timeout_ms(world, 5400u) != 0) {
+            ok = 0;
+        }
+        sessions[2].active = 0;
+        sessions[2].logged_in = 0;
+        sessions[2].is_bot = 0;
+        world_clear_session_slot(world, 2, 0u);
+    }
+
+    /* 6. Virtual Tiny World 100-Round 2-Character Behavioral AI Self-Test Suite. */
+    if (ok && !ai_virtual_tiny_world_selftest(world, sessions, session_count)) {
+        ok = 0;
+    }
+
+    memset(world, 0, sizeof(*world));
+    memset(sessions, 0, sizeof(GameSession) * session_count);
+    return ok;
+}
+
+int game_world_server_save(GameWorld* world)
+{
+    if (!world) return 0;
+    int saved_players = 0;
+    uint8_t saved_online[ACCOUNT_COUNT];
+    memset(saved_online, 0, sizeof(saved_online));
+
+    for (int i = 0; i < world->session_count; ++i) {
+        if (!world->session_active_flag[i]) continue;
+        GameSession* s = &world->sessions[i];
+        if (!s->active || !s->logged_in || s->dead ||
+            s->player_index >= ACCOUNT_COUNT) {
+            continue;
+        }
+        uint16_t pidx = s->player_index;
+        CharacterRuntimeState* ch = &world->characters[pidx];
+        if (!ch->initialized) continue;
+        save_character_state(s);
+        /* While online, GameSession retains ownership of live container handles. */
+        make_empty_inventory_state(&ch->inventory, &world->inventory_store);
+        ch->inventory_ready = 0;
+        saved_online[pidx] = 1u;
+        ++saved_players;
+    }
+
+    for (uint16_t i = 0; i < ACCOUNT_COUNT; ++i) {
+        if (!saved_online[i] && world->characters[i].initialized &&
+            world->characters[i].inventory_ready) {
+            if (player_store_save(world, i)) {
+                ++saved_players;
+            }
+        }
+    }
+
+    player_store_save_house_items(world);
+    player_store_save_world_floor(world);
+    houses_save();
+    world_map_save_all_dirty();
+    ai_director_save_state(world);
+    save_queue_drain();
+    return saved_players;
+}
+
+static void game_world_autosave_tick(GameWorld* world, uint32_t now)
+{
+    static uint32_t s_next_autosave_ms = 0u;
+    static uint16_t s_autosave_cursor = 0xFFFFu;
+    static uint8_t  s_autosave_online[ACCOUNT_COUNT];
+
+    if (!world) return;
+    if (s_autosave_cursor == 0xFFFFu) {
+        if (s_next_autosave_ms == 0u) {
+            s_next_autosave_ms = now + (5u * 60u * 1000u) * net_get_time_scale();
+            return;
+        }
+        if ((int32_t)(now - s_next_autosave_ms) < 0) {
+            return;
+        }
+        s_next_autosave_ms = now + (5u * 60u * 1000u) * net_get_time_scale();
+        if (!player_store_enabled()) {
+            return;
+        }
+        memset(s_autosave_online, 0, sizeof(s_autosave_online));
+        s_autosave_cursor = 0u;
+    }
+
+    if (!player_store_enabled()) {
+        s_autosave_cursor = 0xFFFFu;
+        return;
+    }
+
+    if (s_autosave_cursor < world->session_count) {
+        int end_i = (int)s_autosave_cursor + 64;
+        if (end_i > (int)world->session_count) {
+            end_i = (int)world->session_count;
+        }
+        for (int i = (int)s_autosave_cursor; i < end_i; ++i) {
+            if (!world->session_active_flag[i]) continue;
+            GameSession* s = &world->sessions[i];
+            if (!s->active || !s->logged_in || s->dead ||
+                s->player_index >= ACCOUNT_COUNT) {
+                continue;
+            }
+            uint16_t pidx = s->player_index;
+            CharacterRuntimeState* ch = &world->characters[pidx];
+            if (!ch->initialized) continue;
+            save_character_state(s);
+            make_empty_inventory_state(&ch->inventory, &world->inventory_store);
+            ch->inventory_ready = 0;
+            s_autosave_online[pidx] = 1u;
+        }
+        s_autosave_cursor = (uint16_t)end_i;
+        return;
+    }
+
+    for (uint16_t i = 0; i < ACCOUNT_COUNT; ++i) {
+        if (!s_autosave_online[i] && world->characters[i].initialized &&
+            world->characters[i].inventory_ready) {
+            player_store_save(world, i);
+        }
+    }
+    player_store_save_house_items(world);
+    player_store_save_world_floor(world);
+    houses_save();
+    world_map_save_all_dirty();
+    ai_director_save_state(world);
+    s_autosave_cursor = 0xFFFFu;
+}
+
+#include "static_tile_cache.inc"
+#if ENABLE_AI
+#include "rookgaard_ai.inc"
+#else
+#include "rookgaard_ai_stubs.inc"
+#endif

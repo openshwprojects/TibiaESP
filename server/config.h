@@ -21,7 +21,7 @@
 
 /* Address handed to the client in the character list. It must be reachable
  * from the machine running Tibia.exe. */
-#define GAME_IP                 "192.168.0.213"
+#define GAME_IP                 "127.0.0.1"
 
 /* Milliseconds to wait for a client's first packet before giving up. */
 #define CLIENT_TIMEOUT_MS       5000
@@ -109,6 +109,18 @@
 #define ROOKGAARD_MAX_X         32200
 #define ROOKGAARD_MIN_Y         32050
 #define ROOKGAARD_MAX_Y         32300
+
+/* Persistent AI players, the AI director and their navigation caches
+ * (rookgaard_ai.inc). Those tables need about 1.4 MB of static RAM, more
+ * than the ESP32's internal SRAM, so the ESP32 build leaves them out and
+ * links rookgaard_ai_stubs.inc instead. */
+#ifndef ENABLE_AI
+#if defined(ESP_PLATFORM) || defined(ARDUINO) || defined(ESP32)
+#define ENABLE_AI               0
+#else
+#define ENABLE_AI               1
+#endif
+#endif
 
 /* ---- player ------------------------------------------------------------ */
 

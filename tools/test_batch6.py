@@ -812,9 +812,12 @@ def main():
             server_logs.append(line.decode('latin1', errors='replace'))
         pipe.close()
 
+    env = os.environ.copy()
+    env["TIBIAESP_TEST_HOUSES"] = "1"
     proc = subprocess.Popen(
         [SERVER_EXE],
         cwd=os.path.dirname(SERVER_EXE),
+        env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
     )

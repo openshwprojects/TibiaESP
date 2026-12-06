@@ -8,7 +8,7 @@ answers one ping and logs out again.
 Usage:
     test_game.py [host] [account] [password] [character] [--v770]
 
-Defaults: host 192.168.0.213, account 1234, password 1234, character Test,
+Defaults: host 127.0.0.1, account 1234, password 1234, character Test,
 7.72 login layout. --v770 sends the 7.70 layout (OS and version inside the
 RSA block), which is what the attached client does.
 """
@@ -464,7 +464,7 @@ class Client:
 def main(argv):
     v770 = "--v770" in argv
     args = [a for a in argv[1:] if not a.startswith("--")]
-    host = args[0] if len(args) > 0 else "192.168.0.213"
+    host = args[0] if len(args) > 0 else "127.0.0.1"
     account = int(args[1]) if len(args) > 1 else 1234
     password = args[2] if len(args) > 2 else "1234"
     character = args[3] if len(args) > 3 else "Test"

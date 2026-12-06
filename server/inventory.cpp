@@ -2,6 +2,7 @@
  * inventory.cpp - see inventory.h
  */
 #include "inventory.h"
+#include "combat_model.h"
 #include "fluids.h"
 #include "world_map.h"
 #include "net.h"
@@ -72,9 +73,14 @@ static const InventoryItemType g_item_types[] = {
     {3552, INVENTORY_ITEM_PLAIN,     0,  "leather boots",    "leather boots",  0},
     {3572, INVENTORY_ITEM_PLAIN,     0,  "a scarf",          "scarves",        0},
     {3577, INVENTORY_ITEM_STACKABLE, 15, "meat",             "pieces of meat", "Munch."},
+    {3578, INVENTORY_ITEM_STACKABLE, 12, "a fish",           "fish",           "Munch."},
+    {3579, INVENTORY_ITEM_STACKABLE, 10, "salmon",           "salmon",         "Munch."},
     {3582, INVENTORY_ITEM_STACKABLE, 30, "ham",              "pieces of ham",  "Munch."},
     {3585, INVENTORY_ITEM_STACKABLE, 6,  "an apple",         "apples",         "Yum."},
+    {3590, INVENTORY_ITEM_STACKABLE, 1,  "a cherry",         "cherries",       "Munch."},
+    {3595, INVENTORY_ITEM_STACKABLE, 8,  "a carrot",         "carrots",        "Crunch."},
     {3600, INVENTORY_ITEM_STACKABLE, 10, "bread",            "loaves of bread","Crunch."},
+    {3606, INVENTORY_ITEM_STACKABLE, 6,  "an egg",           "eggs",           "Munch."},
     {3607, INVENTORY_ITEM_PLAIN,     9,  "cheese",           "pieces of cheese","Munch."},
     {3588, INVENTORY_ITEM_STACKABLE, 1,  "a blueberry",      "blueberries",    "Munch."},
     {2874, INVENTORY_ITEM_FLUID,      0,  "a vial",           "vials",          0}
@@ -96,33 +102,33 @@ static const ContainerNameOverride g_container_names[] = {
 };
 
 static const InventoryItem g_initial_backpack[] = {
-    {ITEM_ROPE,       0, INVENTORY_NO_CONTAINER, 0, 0},
-    {ITEM_GOLD_COIN, 75, INVENTORY_NO_CONTAINER, 0, 0},
-    {ITEM_BAG,        0, INVENTORY_NO_CONTAINER, 0, 0},
-    {ITEM_MEAT,       1, INVENTORY_NO_CONTAINER, 0, 0},
-    {ITEM_VIAL,      10, INVENTORY_NO_CONTAINER, 0, 0}   /* logical mana fluid */
+    {ITEM_ROPE,      INVENTORY_NO_CONTAINER, 0, 0,  0},
+    {ITEM_GOLD_COIN, INVENTORY_NO_CONTAINER, 0, 0, 75},
+    {ITEM_BAG,       INVENTORY_NO_CONTAINER, 0, 0,  0},
+    {ITEM_MEAT,      INVENTORY_NO_CONTAINER, 0, 0,  1},
+    {ITEM_VIAL,      INVENTORY_NO_CONTAINER, 0, 0, 10}   /* logical mana fluid */
 };
 
 static const InventoryItem g_initial_bag[] = {
-    {ITEM_GOLD_COIN, 37, INVENTORY_NO_CONTAINER, 0, 0},
-    {ITEM_APPLE,      1, INVENTORY_NO_CONTAINER, 0, 0},
-    {ITEM_BREAD,      1, INVENTORY_NO_CONTAINER, 0, 0},
-    {ITEM_TORCH,      0, INVENTORY_NO_CONTAINER, 0, 0},
-    {ITEM_MAGIC_LIGHT_WAND, 0, INVENTORY_NO_CONTAINER, 0, 0}
+    {ITEM_GOLD_COIN, INVENTORY_NO_CONTAINER, 0, 0, 37},
+    {ITEM_APPLE,     INVENTORY_NO_CONTAINER, 0, 0,  1},
+    {ITEM_BREAD,     INVENTORY_NO_CONTAINER, 0, 0,  1},
+    {ITEM_TORCH,     INVENTORY_NO_CONTAINER, 0, 0,  0},
+    {ITEM_MAGIC_LIGHT_WAND, INVENTORY_NO_CONTAINER, 0, 0, 0}
 };
 
 static const InventoryItem g_initial_slots[INVENTORY_LAST_SLOT + 1] = {
-    {ITEM_NONE,           0, INVENTORY_NO_CONTAINER, 0, 0}, /* unused slot zero */
-    {ITEM_STEEL_HELMET,   0, INVENTORY_NO_CONTAINER, 0, 0},
-    {ITEM_SCARF,          0, INVENTORY_NO_CONTAINER, 0, 0},
-    {ITEM_BACKPACK,       0, INVENTORY_NO_CONTAINER, 0, 0},
-    {ITEM_CHAIN_ARMOR,    0, INVENTORY_NO_CONTAINER, 0, 0},
-    {ITEM_SWORD,          0, INVENTORY_NO_CONTAINER, 0, 0},
-    {ITEM_WOODEN_SHIELD,  0, INVENTORY_NO_CONTAINER, 0, 0},
-    {ITEM_STUDDED_LEGS,   0, INVENTORY_NO_CONTAINER, 0, 0},
-    {ITEM_LEATHER_BOOTS,  0, INVENTORY_NO_CONTAINER, 0, 0},
-    {ITEM_CRYSTAL_RING,   0, INVENTORY_NO_CONTAINER, 0, 0},
-    {ITEM_ARROW,         20, INVENTORY_NO_CONTAINER, 0, 0}
+    {ITEM_NONE,          INVENTORY_NO_CONTAINER, 0, 0,  0}, /* unused slot zero */
+    {ITEM_STEEL_HELMET,  INVENTORY_NO_CONTAINER, 0, 0,  0},
+    {ITEM_SCARF,         INVENTORY_NO_CONTAINER, 0, 0,  0},
+    {ITEM_BACKPACK,      INVENTORY_NO_CONTAINER, 0, 0,  0},
+    {ITEM_CHAIN_ARMOR,   INVENTORY_NO_CONTAINER, 0, 0,  0},
+    {ITEM_SWORD,         INVENTORY_NO_CONTAINER, 0, 0,  0},
+    {ITEM_WOODEN_SHIELD, INVENTORY_NO_CONTAINER, 0, 0,  0},
+    {ITEM_STUDDED_LEGS,  INVENTORY_NO_CONTAINER, 0, 0,  0},
+    {ITEM_LEATHER_BOOTS, INVENTORY_NO_CONTAINER, 0, 0,  0},
+    {ITEM_CRYSTAL_RING,  INVENTORY_NO_CONTAINER, 0, 0,  0},
+    {ITEM_ARROW,         INVENTORY_NO_CONTAINER, 0, 0, 20}
 };
 
 /* Set exactly once from mon/human.mon during world initialization. */
@@ -142,14 +148,208 @@ struct ItemLocation {
     uint8_t index;
 };
 
+/* Traversals used to reserve a 4096-entry uint16_t stack plus a 4096-byte
+ * visited array in every caller (12 KiB of ESP task stack). A pair of
+ * bitsets represents the visited and pending sets in 1024 bytes total.
+ * next_hint makes normal allocation-order walks linear; corrupt graphs are
+ * still bounded by the fixed pool and every handle is processed at most once.
+ * The server runs inventory operations on one game thread, so one reusable
+ * workspace is sufficient and keeps even this compact state off that stack. */
+#define INVENTORY_TRAVERSAL_BYTES \
+    ((INVENTORY_CONTAINER_COUNT + 7u) / 8u)
+
+#define INVENTORY_FAST_LIST_CAP 32u
+
+struct InventoryTraversal {
+    uint8_t visited[INVENTORY_TRAVERSAL_BYTES];
+    uint8_t pending[INVENTORY_TRAVERSAL_BYTES];
+    uint16_t visited_list[INVENTORY_FAST_LIST_CAP];
+    uint16_t pending_list[INVENTORY_FAST_LIST_CAP];
+    uint16_t next_hint;
+    uint16_t min_visited_byte;
+    uint16_t max_visited_byte;
+    uint16_t max_pending_byte;
+    uint8_t visited_count;
+    uint8_t pending_head;
+    uint8_t pending_tail;
+    uint8_t used_bitset;
+    uint8_t initialized;
+};
+
+static InventoryTraversal g_inventory_traversal;
+/* inventory_delete_item walks ownership with the primary workspace while it
+ * accumulates removed container roots here. Keeping both reusable contexts in
+ * BSS avoids putting either 1 KiB bitset pair on the ESP game-task stack. */
+static InventoryTraversal g_inventory_deferred_releases;
+
+static void traversal_reset(InventoryTraversal* traversal)
+{
+    if (!traversal->initialized) {
+        memset(traversal, 0, sizeof(*traversal));
+        traversal->initialized = 1;
+        traversal->next_hint = INVENTORY_CONTAINER_COUNT;
+        traversal->min_visited_byte = INVENTORY_TRAVERSAL_BYTES;
+        return;
+    }
+    if (!traversal->used_bitset) {
+        for (uint8_t i = 0; i < traversal->visited_count; ++i) {
+            traversal->visited[traversal->visited_list[i] >> 3] = 0;
+        }
+        traversal->visited_count = 0;
+        traversal->pending_head = 0;
+        traversal->pending_tail = 0;
+        return;
+    }
+    if (traversal->min_visited_byte <= traversal->max_visited_byte &&
+        traversal->max_visited_byte < INVENTORY_TRAVERSAL_BYTES) {
+        uint16_t lo = traversal->min_visited_byte;
+        uint16_t hi = traversal->max_visited_byte;
+        if (lo == hi) {
+            traversal->visited[lo] = 0;
+            traversal->pending[lo] = 0;
+        } else {
+            size_t span = (size_t)(hi - lo + 1u);
+            memset(&traversal->visited[lo], 0, span);
+            memset(&traversal->pending[lo], 0, span);
+        }
+    }
+    traversal->next_hint = INVENTORY_CONTAINER_COUNT;
+    traversal->min_visited_byte = INVENTORY_TRAVERSAL_BYTES;
+    traversal->max_visited_byte = 0;
+    traversal->max_pending_byte = 0;
+    traversal->visited_count = 0;
+    traversal->pending_head = 0;
+    traversal->pending_tail = 0;
+    traversal->used_bitset = 0;
+}
+
+static int traversal_queue(InventoryTraversal* traversal, uint16_t handle)
+{
+    if (!traversal || handle >= INVENTORY_CONTAINER_COUNT) {
+        return 0;
+    }
+    const uint16_t byte = (uint16_t)(handle >> 3);
+    const uint8_t mask = (uint8_t)(1u << (handle & 7u));
+    if (traversal->visited[byte] & mask) {
+        return 0;
+    }
+    traversal->visited[byte] |= mask;
+    if (!traversal->used_bitset) {
+        if (traversal->visited_count < INVENTORY_FAST_LIST_CAP) {
+            traversal->visited_list[traversal->visited_count++] = handle;
+            traversal->pending_list[traversal->pending_tail++] = handle;
+            return 1;
+        }
+        /* Spill from fast list to full bitset when an inventory owns > 32 containers. */
+        traversal->next_hint = INVENTORY_CONTAINER_COUNT;
+        traversal->min_visited_byte = INVENTORY_TRAVERSAL_BYTES;
+        traversal->max_visited_byte = 0;
+        traversal->max_pending_byte = 0;
+        for (uint8_t i = 0; i < traversal->visited_count; ++i) {
+            uint16_t vb = (uint16_t)(traversal->visited_list[i] >> 3);
+            if (vb < traversal->min_visited_byte) traversal->min_visited_byte = vb;
+            if (vb > traversal->max_visited_byte) traversal->max_visited_byte = vb;
+        }
+        for (uint8_t i = traversal->pending_head; i < traversal->pending_tail; ++i) {
+            uint16_t ph = traversal->pending_list[i];
+            uint16_t pb = (uint16_t)(ph >> 3);
+            traversal->pending[pb] |= (uint8_t)(1u << (ph & 7u));
+            if (pb > traversal->max_pending_byte) traversal->max_pending_byte = pb;
+            if (ph < traversal->next_hint) traversal->next_hint = ph;
+        }
+        traversal->used_bitset = 1;
+    }
+    traversal->pending[byte] |= mask;
+    if (byte < traversal->min_visited_byte) {
+        traversal->min_visited_byte = byte;
+    }
+    if (byte > traversal->max_visited_byte) {
+        traversal->max_visited_byte = byte;
+    }
+    if (byte > traversal->max_pending_byte) {
+        traversal->max_pending_byte = byte;
+    }
+    if (handle < traversal->next_hint) {
+        traversal->next_hint = handle;
+    }
+    return 1;
+}
+
+static uint16_t traversal_pop(InventoryTraversal* traversal)
+{
+    if (!traversal) {
+        return INVENTORY_NO_CONTAINER;
+    }
+    if (!traversal->used_bitset) {
+        if (traversal->pending_head < traversal->pending_tail) {
+            return traversal->pending_list[traversal->pending_head++];
+        }
+        return INVENTORY_NO_CONTAINER;
+    }
+    if (traversal->next_hint >= INVENTORY_CONTAINER_COUNT) {
+        return INVENTORY_NO_CONTAINER;
+    }
+    uint16_t byte = (uint16_t)(traversal->next_hint >> 3);
+    const uint8_t first_bit = (uint8_t)(traversal->next_hint & 7u);
+    const uint16_t max_byte = traversal->max_pending_byte;
+    for (; byte <= max_byte; ++byte) {
+        uint8_t bits = traversal->pending[byte];
+        if (first_bit && byte == (uint16_t)(traversal->next_hint >> 3)) {
+            bits &= (uint8_t)(0xFFu << first_bit);
+        }
+        if (!bits) {
+            continue;
+        }
+        const uint8_t bit = (uint8_t)__builtin_ctz((unsigned)bits);
+        const uint16_t handle = (uint16_t)(byte * 8u + bit);
+        traversal->pending[byte] &= (uint8_t)~(1u << bit);
+        if (byte == max_byte && traversal->pending[byte] == 0) {
+            traversal->next_hint = INVENTORY_CONTAINER_COUNT;
+            traversal->max_pending_byte = 0;
+        } else {
+            traversal->next_hint = (uint16_t)(handle + 1u);
+        }
+        return handle;
+    }
+    traversal->next_hint = INVENTORY_CONTAINER_COUNT;
+    traversal->max_pending_byte = 0;
+    return INVENTORY_NO_CONTAINER;
+}
+
+static uint8_t g_known_item_idx[4096];
+static uint8_t g_known_item_idx_ready = 0;
+static const InventoryStore* g_free_container_store = 0;
+static uint16_t g_next_free_container_hint = 0;
+
 static const InventoryItemType* known_item_type(uint16_t client_id)
 {
+    if (!g_known_item_idx_ready) {
+        memset(g_known_item_idx, 0, sizeof(g_known_item_idx));
+        for (unsigned i = 1; i < sizeof(g_item_types) / sizeof(g_item_types[0]); ++i) {
+            uint16_t cid = g_item_types[i].client_id;
+            if (cid < 4096u) {
+                g_known_item_idx[cid] = (uint8_t)i;
+            }
+        }
+        g_known_item_idx_ready = 1;
+    }
+    if (client_id < 4096u) {
+        uint8_t idx = g_known_item_idx[client_id];
+        return idx ? &g_item_types[idx] : 0;
+    }
     for (unsigned i = 1; i < sizeof(g_item_types) / sizeof(g_item_types[0]); ++i) {
         if (g_item_types[i].client_id == client_id) {
             return &g_item_types[i];
         }
     }
     return 0;
+}
+
+static int is_fallback_stackable_id(uint16_t type)
+{
+    return type == 3277u || type == 3287u || type == 3298u ||
+           type == 1781u || type == 3446u || type == 3448u ||
+           type == 3449u || type == 3450u || type == 3587u;
 }
 
 static uint8_t item_kind(const InventoryItem* item)
@@ -166,6 +366,9 @@ static uint8_t item_kind(const InventoryItem* item)
     }
     if (world_map_item_type_flags(item->type) & WORLD_MAP_ITEM_FLUID) {
         return INVENTORY_ITEM_FLUID;
+    }
+    if (is_fallback_stackable_id(item->type) && !world_map_enabled()) {
+        return INVENTORY_ITEM_STACKABLE;
     }
     return INVENTORY_ITEM_PLAIN;
 }
@@ -184,8 +387,18 @@ static const ContainerNameOverride* container_name_override(
 
 static uint8_t container_capacity(uint16_t item_type_id)
 {
-    const uint8_t catalog_capacity =
+    uint8_t catalog_capacity =
         world_map_container_capacity(item_type_id);
+    if (catalog_capacity == 0 && !world_map_enabled()) {
+        if (item_type_id == ITEM_BACKPACK || item_type_id == 3502u ||
+            (item_type_id >= 3497u && item_type_id <= 3500u)) {
+            catalog_capacity = 20u;
+        } else if (item_type_id == ITEM_BAG) {
+            catalog_capacity = 8u;
+        } else if (item_type_id == 4240u || item_type_id == 4247u || item_type_id == 4097u) {
+            catalog_capacity = 10u;
+        }
+    }
     return catalog_capacity < INVENTORY_CONTAINER_MAX
         ? catalog_capacity : INVENTORY_CONTAINER_MAX;
 }
@@ -236,54 +449,87 @@ static uint16_t allocate_container(InventoryStore* store, uint16_t item_type_id,
         size > INVENTORY_CONTAINER_MAX) {
         return INVENTORY_NO_CONTAINER;
     }
-    for (uint16_t id = 0; id < INVENTORY_CONTAINER_COUNT; ++id) {
-        InventoryContainer* container = &store->containers[id];
-        if (container->used) {
-            continue;
+    if (g_free_container_store != store) {
+        g_free_container_store = store;
+        g_next_free_container_hint = 0;
+    }
+    uint16_t start_id = g_next_free_container_hint < INVENTORY_CONTAINER_COUNT
+        ? g_next_free_container_hint : 0u;
+    for (uint16_t pass = 0; pass < 2; ++pass) {
+        uint16_t lo = (pass == 0) ? start_id : 0u;
+        uint16_t hi = (pass == 0) ? (uint16_t)INVENTORY_CONTAINER_COUNT : start_id;
+        for (uint16_t id = lo; id < hi; ++id) {
+            InventoryContainer* container = &store->containers[id];
+            if (container->used) {
+                continue;
+            }
+            memset(container, 0, sizeof(*container));
+            container->used = 1;
+            container->item_type = item_type_id;
+            container->size = size;
+            if (size > 0) {
+                memcpy(container->items, items, size * sizeof(items[0]));
+            }
+            g_next_free_container_hint = (uint16_t)(id + 1u);
+            return id;
         }
-        memset(container, 0, sizeof(*container));
-        container->used = 1;
-        container->item_type = item_type_id;
-        container->size = size;
-        if (size > 0) {
-            memcpy(container->items, items, size * sizeof(items[0]));
-        }
-        return id;
     }
     return INVENTORY_NO_CONTAINER;
 }
 
-static void release_container_tree(InventoryStore* store, uint16_t id,
-                                   uint8_t visited[INVENTORY_CONTAINER_COUNT])
+static int queue_release_container(InventoryStore* store,
+                                   InventoryTraversal* traversal,
+                                   uint16_t id, uint16_t item_type)
 {
-    if (!store || id >= INVENTORY_CONTAINER_COUNT || visited[id] ||
-        !store->containers[id].used) {
+    if (!store || id >= INVENTORY_CONTAINER_COUNT || item_type == ITEM_NONE) {
+        return 0;
+    }
+    const InventoryContainer* container = &store->containers[id];
+    if (!container->used || container->item_type != item_type) {
+        return 0;
+    }
+    return traversal_queue(traversal, id);
+}
+
+static void release_queued_containers(InventoryStore* store,
+                                      InventoryTraversal* traversal)
+{
+    if (!store || !traversal) {
         return;
     }
-
     /* Iterative traversal keeps worst-case cleanup off the ESP task's call
-     * stack. Each fixed-pool handle is pushed at most once, even if corrupt
-     * input ever creates a cycle or duplicate reference. */
-    uint16_t pending[INVENTORY_CONTAINER_COUNT];
-    uint16_t pending_count = 0;
-    visited[id] = 1;
-    pending[pending_count++] = id;
-    while (pending_count > 0) {
-        uint16_t current = pending[--pending_count];
+     * stack. Each fixed-pool handle is queued at most once, even if corrupt
+     * input ever creates a cycle or duplicate reference. Type validation on
+     * every edge prevents a stale handle from releasing unrelated backing
+     * that has since reused the same fixed-pool slot. */
+    uint16_t current;
+    while ((current = traversal_pop(traversal)) != INVENTORY_NO_CONTAINER) {
         InventoryContainer* container = &store->containers[current];
         if (!container->used) {
             continue;
         }
-        for (uint8_t i = 0; i < container->size; ++i) {
-            uint16_t child = container->items[i].container;
-            if (child < INVENTORY_CONTAINER_COUNT && !visited[child] &&
-                store->containers[child].used) {
-                visited[child] = 1;
-                pending[pending_count++] = child;
-            }
+        const uint8_t size = container->size < INVENTORY_CONTAINER_MAX
+            ? container->size : INVENTORY_CONTAINER_MAX;
+        for (uint8_t i = 0; i < size; ++i) {
+            const InventoryItem* child = &container->items[i];
+            queue_release_container(store, traversal, child->container,
+                                    child->type);
         }
         memset(container, 0, sizeof(*container));
+        if (g_free_container_store == store && current < g_next_free_container_hint) {
+            g_next_free_container_hint = current;
+        }
     }
+}
+
+static void release_container_tree(InventoryStore* store, uint16_t id,
+                                   uint16_t item_type,
+                                   InventoryTraversal* traversal)
+{
+    if (!queue_release_container(store, traversal, id, item_type)) {
+        return;
+    }
+    release_queued_containers(store, traversal);
 }
 
 static void clear_item(InventoryItem* item)
@@ -304,10 +550,11 @@ int inventory_make_item(uint16_t client_id, uint8_t subtype,
     clear_item(item);
 
     const InventoryItemType* known = known_item_type(client_id);
-    if (!known && !world_map_item_exists(client_id)) {
+    if (!known && !world_map_item_exists(client_id) &&
+        !(!world_map_enabled() && client_id >= 100u && client_id < 5000u)) {
         return 0;
     }
-    InventoryItem probe = {client_id, subtype, INVENTORY_NO_CONTAINER, 0, 0};
+    InventoryItem probe = {client_id, INVENTORY_NO_CONTAINER, 0, 0, subtype};
     uint8_t kind = known ? known->kind : item_kind(&probe);
     if (kind == INVENTORY_ITEM_STACKABLE &&
         (subtype == 0 || subtype > 100)) {
@@ -344,9 +591,9 @@ void inventory_release_item(InventoryStore* store, InventoryItem* item)
         return;
     }
     if (store && item->container < INVENTORY_CONTAINER_COUNT) {
-        uint8_t visited[INVENTORY_CONTAINER_COUNT];
-        memset(visited, 0, sizeof(visited));
-        release_container_tree(store, item->container, visited);
+        traversal_reset(&g_inventory_traversal);
+        release_container_tree(store, item->container, item->type,
+                               &g_inventory_traversal);
     }
     clear_item(item);
 }
@@ -550,99 +797,117 @@ InventoryCombatStats inventory_combat_stats(const InventoryState* state)
         return stats;
     }
 
-    WorldMapEquipmentInfo shield;
-    WorldMapEquipmentInfo close_weapon;
-    WorldMapEquipmentInfo bow;
-    WorldMapEquipmentInfo thrown;
-    WorldMapEquipmentInfo wand;
+    uint8_t shield_def = 0;
+    uint8_t close_wtype = 0, close_atk = 0, close_def = 0;
+    uint8_t bow_range = 0, bow_ammo = 0;
+    uint8_t throw_atk = 0, throw_def = 0, throw_range = 0;
+    uint8_t wand_range = 0;
     int has_close = 0;
     int has_bow = 0;
     int has_throw = 0;
     int has_wand = 0;
-    memset(&shield, 0, sizeof(shield));
-    memset(&close_weapon, 0, sizeof(close_weapon));
-    memset(&bow, 0, sizeof(bow));
-    memset(&thrown, 0, sizeof(thrown));
-    memset(&wand, 0, sizeof(wand));
+
+    unsigned armor = g_race_armor;
 
     /* The original scans right then left and keeps the last object of each
      * class. Slot validation guarantees at most one attack weapon. */
     for (uint8_t slot = 5; slot <= 6; ++slot) {
-        WorldMapEquipmentInfo info;
-        if (!world_map_item_equipment_info(state->slots[slot].type, &info)) {
+        uint16_t stype = state->slots[slot].type;
+        if (!stype) {
             continue;
         }
+        WorldMapEquipmentInfo info;
+        if (!world_map_item_equipment_info(stype, &info)) {
+            continue;
+        }
+        if ((info.flags & (WORLD_MAP_EQUIPMENT_CLOTHES | WORLD_MAP_EQUIPMENT_ARMOR)) ==
+                (WORLD_MAP_EQUIPMENT_CLOTHES | WORLD_MAP_EQUIPMENT_ARMOR) &&
+            info.body_position == slot) {
+            armor += info.armor;
+        }
         if (info.flags & WORLD_MAP_EQUIPMENT_SHIELD) {
-            shield = info;
+            shield_def = info.defense;
             stats.has_shield = 1;
         }
         if (info.flags & WORLD_MAP_EQUIPMENT_WEAPON) {
-            close_weapon = info;
+            close_wtype = info.weapon_type;
+            close_atk = info.attack;
+            close_def = info.defense;
             has_close = 1;
         }
         if (info.flags & WORLD_MAP_EQUIPMENT_BOW) {
-            bow = info;
+            bow_range = info.range;
+            bow_ammo = info.ammo_type;
             has_bow = 1;
         }
         if (info.flags & WORLD_MAP_EQUIPMENT_THROW) {
-            thrown = info;
+            throw_atk = info.attack;
+            throw_def = info.defense;
+            throw_range = info.range;
             has_throw = 1;
         }
         if (info.flags & WORLD_MAP_EQUIPMENT_WAND) {
-            wand = info;
+            wand_range = info.range;
             has_wand = 1;
         }
     }
 
     if (has_close) {
-        switch (close_weapon.weapon_type) {
+        switch (close_wtype) {
         case 1: stats.attack_skill = 2; break; /* sword */
         case 2: stats.attack_skill = 1; break; /* club */
         case 3: stats.attack_skill = 3; break; /* axe */
         default: stats.attack_skill = 0; break;
         }
         stats.defense_skill = stats.attack_skill;
-        stats.attack = close_weapon.attack;
-        stats.defense = close_weapon.defense;
+        stats.attack = close_atk;
+        stats.defense = close_def;
     } else if (has_bow) {
         WorldMapEquipmentInfo ammo;
         stats.attack_skill = 4;               /* distance */
         stats.defense_skill = 4;
         stats.attack = 0;
         stats.defense = 0;
-        stats.range = bow.range;
-        if (world_map_item_equipment_info(state->slots[10].type, &ammo) &&
+        stats.range = bow_range;
+        if (state->slots[10].type &&
+            world_map_item_equipment_info(state->slots[10].type, &ammo) &&
             (ammo.flags & WORLD_MAP_EQUIPMENT_AMMO) &&
-            ammo.ammo_type == bow.ammo_type) {
+            ammo.ammo_type == bow_ammo) {
             stats.attack = ammo.attack;
         }
     } else if (has_throw) {
         stats.attack_skill = 4;               /* distance */
         stats.defense_skill = 4;
-        stats.attack = thrown.attack;
-        stats.defense = thrown.defense;
-        stats.range = thrown.range;
+        stats.attack = throw_atk;
+        stats.defense = throw_def;
+        stats.range = throw_range;
     } else if (has_wand) {
         /* Wands have a separate mana/magic damage path in the original. */
         stats.attack = 0;
-        stats.range = wand.range;
+        stats.range = wand_range;
     }
 
     if (stats.has_shield) {
         stats.defense_skill = 5;              /* shielding */
-        stats.defense = shield.defense;
+        stats.defense = shield_def;
     }
     if (stats.range == 0) {
         stats.range = 1;
     }
 
-    unsigned armor = g_race_armor;
     for (uint8_t slot = INVENTORY_FIRST_SLOT;
          slot <= INVENTORY_LAST_SLOT; ++slot) {
+        if (slot == 3 || slot == 5 || slot == 6) {
+            continue;
+        }
+        uint16_t stype = state->slots[slot].type;
+        if (!stype) {
+            continue;
+        }
         WorldMapEquipmentInfo info;
-        if (world_map_item_equipment_info(state->slots[slot].type, &info) &&
-            (info.flags & WORLD_MAP_EQUIPMENT_CLOTHES) &&
-            (info.flags & WORLD_MAP_EQUIPMENT_ARMOR) &&
+        if (world_map_item_equipment_info(stype, &info) &&
+            (info.flags & (WORLD_MAP_EQUIPMENT_CLOTHES | WORLD_MAP_EQUIPMENT_ARMOR)) ==
+                (WORLD_MAP_EQUIPMENT_CLOTHES | WORLD_MAP_EQUIPMENT_ARMOR) &&
             info.body_position == slot) {
             armor += info.armor;
         }
@@ -676,7 +941,20 @@ uint16_t inventory_client_id(const InventoryItem* item)
 
 int inventory_item_is_stackable(const InventoryItem* item)
 {
-    return item_kind(item) == INVENTORY_ITEM_STACKABLE;
+    if (!item || item->type == ITEM_NONE) {
+        return 0;
+    }
+    const InventoryItemType* known = known_item_type(item->type);
+    if (known) {
+        return known->kind == INVENTORY_ITEM_STACKABLE;
+    }
+    if (world_map_item_is_stackable(item->type)) {
+        return 1;
+    }
+    if (is_fallback_stackable_id(item->type) && !world_map_enabled()) {
+        return 1;
+    }
+    return 0;
 }
 
 int inventory_item_is_container(const InventoryItem* item)
@@ -705,38 +983,36 @@ static void add_catalog_weight(uint64_t* total, const InventoryItem* item,
 
 static int queue_item_container(const InventoryStore* store,
                                 const InventoryItem* item,
-                                uint16_t pending[INVENTORY_CONTAINER_COUNT],
-                                uint16_t* pending_count,
-                                uint8_t visited[INVENTORY_CONTAINER_COUNT])
+                                InventoryTraversal* traversal)
 {
-    if (!store || !item || item->container >= INVENTORY_CONTAINER_COUNT ||
-        visited[item->container]) {
+    if (!store || !item || item->container >= INVENTORY_CONTAINER_COUNT) {
         return 0;
     }
     const InventoryContainer* container = &store->containers[item->container];
-    if (!container->used || container->item_type != item->type ||
-        *pending_count >= INVENTORY_CONTAINER_COUNT) {
+    if (!container->used || container->item_type != item->type) {
         return 0;
     }
-    visited[item->container] = 1;
-    pending[(*pending_count)++] = item->container;
-    return 1;
+    return traversal_queue(traversal, item->container);
 }
 
 static void add_nested_container_weight(
     const InventoryStore* store,
-    uint16_t pending[INVENTORY_CONTAINER_COUNT], uint16_t* pending_count,
-    uint8_t visited[INVENTORY_CONTAINER_COUNT], uint64_t* total)
+    InventoryTraversal* traversal, uint64_t* total)
 {
-    while (*pending_count > 0 && *total < 0xFFFFFFFFu) {
-        const uint16_t handle = pending[--(*pending_count)];
+    uint16_t handle;
+    while (*total < 0xFFFFFFFFu &&
+           (handle = traversal_pop(traversal)) != INVENTORY_NO_CONTAINER) {
         const InventoryContainer* container = &store->containers[handle];
         const uint8_t size = container->size < INVENTORY_CONTAINER_MAX
             ? container->size : INVENTORY_CONTAINER_MAX;
         for (uint8_t i = 0; i < size; ++i) {
             const InventoryItem* child = &container->items[i];
-            add_catalog_weight(total, child, 0);
-            queue_item_container(store, child, pending, pending_count, visited);
+            if (child->type) {
+                add_catalog_weight(total, child, 0);
+                if (child->container < INVENTORY_CONTAINER_COUNT) {
+                    queue_item_container(store, child, traversal);
+                }
+            }
         }
     }
 }
@@ -749,15 +1025,14 @@ uint32_t inventory_item_complete_weight(const InventoryStore* store,
         return 0;
     }
     uint64_t total = 0;
-    uint16_t pending[INVENTORY_CONTAINER_COUNT];
-    uint8_t visited[INVENTORY_CONTAINER_COUNT];
-    uint16_t pending_count = 0;
-    memset(visited, 0, sizeof(visited));
-
     add_catalog_weight(&total, item, count);
-    queue_item_container(store, item, pending, &pending_count, visited);
-    add_nested_container_weight(store, pending, &pending_count, visited,
-                                &total);
+    if (!store || item->container >= INVENTORY_CONTAINER_COUNT) {
+        return (uint32_t)total;
+    }
+    InventoryTraversal* traversal = &g_inventory_traversal;
+    traversal_reset(traversal);
+    queue_item_container(store, item, traversal);
+    add_nested_container_weight(store, traversal, &total);
     return (uint32_t)total;
 }
 
@@ -767,20 +1042,56 @@ uint32_t inventory_total_weight(const InventoryState* state)
         return 0;
     }
     uint64_t total = 0;
-    uint16_t pending[INVENTORY_CONTAINER_COUNT];
-    uint8_t visited[INVENTORY_CONTAINER_COUNT];
-    uint16_t pending_count = 0;
-    memset(visited, 0, sizeof(visited));
+    InventoryTraversal* traversal = &g_inventory_traversal;
+    int queued_any = 0;
+    const InventoryItem* single_root = 0;
 
     for (uint8_t slot = INVENTORY_FIRST_SLOT;
          slot <= INVENTORY_LAST_SLOT; ++slot) {
         const InventoryItem* item = &state->slots[slot];
+        if (!item->type) {
+            continue;
+        }
         add_catalog_weight(&total, item, 0);
-        queue_item_container(state->store, item, pending, &pending_count,
-                             visited);
+        if (item->container < INVENTORY_CONTAINER_COUNT) {
+            if (!queued_any && !single_root) {
+                single_root = item;
+            } else {
+                if (!queued_any) {
+                    traversal_reset(traversal);
+                    queue_item_container(state->store, single_root, traversal);
+                    queued_any = 1;
+                }
+                queue_item_container(state->store, item, traversal);
+            }
+        }
     }
-    add_nested_container_weight(state->store, pending, &pending_count, visited,
-                                &total);
+    if (!queued_any && single_root && state->store) {
+        const InventoryContainer* container =
+            &state->store->containers[single_root->container];
+        if (container->used && container->item_type == single_root->type) {
+            const uint8_t size = container->size < INVENTORY_CONTAINER_MAX
+                ? container->size : INVENTORY_CONTAINER_MAX;
+            for (uint8_t i = 0; i < size && total < 0xFFFFFFFFu; ++i) {
+                const InventoryItem* child = &container->items[i];
+                if (child->type) {
+                    add_catalog_weight(&total, child, 0);
+                    if (child->container < INVENTORY_CONTAINER_COUNT) {
+                        if (!queued_any) {
+                            traversal_reset(traversal);
+                            traversal_queue(traversal, single_root->container);
+                            (void)traversal_pop(traversal);
+                            queued_any = 1;
+                        }
+                        queue_item_container(state->store, child, traversal);
+                    }
+                }
+            }
+        }
+    }
+    if (queued_any) {
+        add_nested_container_weight(state->store, traversal, &total);
+    }
     return (uint32_t)total;
 }
 
@@ -849,6 +1160,8 @@ void inventory_store_init(InventoryStore* store)
 {
     if (store) {
         memset(store, 0, sizeof(*store));
+        g_free_container_store = store;
+        g_next_free_container_hint = 0;
     }
 }
 
@@ -866,14 +1179,15 @@ void inventory_state_clear(InventoryState* state)
         return;
     }
     InventoryStore* store = state->store;
-    uint8_t visited[INVENTORY_CONTAINER_COUNT];
-    memset(visited, 0, sizeof(visited));
+    traversal_reset(&g_inventory_traversal);
     if (store) {
         for (uint8_t slot = INVENTORY_FIRST_SLOT;
              slot <= INVENTORY_LAST_SLOT; ++slot) {
             uint16_t container = state->slots[slot].container;
             if (container < INVENTORY_CONTAINER_COUNT) {
-                release_container_tree(store, container, visited);
+                release_container_tree(store, container,
+                                       state->slots[slot].type,
+                                       &g_inventory_traversal);
             }
         }
     }
@@ -917,13 +1231,335 @@ int inventory_state_init(InventoryState* state, InventoryStore* store)
         store, ITEM_BACKPACK, backpack_items,
         (uint8_t)(sizeof(backpack_items) / sizeof(backpack_items[0])));
     if (backpack == INVENTORY_NO_CONTAINER) {
-        uint8_t visited[INVENTORY_CONTAINER_COUNT];
-        memset(visited, 0, sizeof(visited));
-        release_container_tree(store, bag, visited);
+        traversal_reset(&g_inventory_traversal);
+        release_container_tree(store, bag, ITEM_BAG,
+                               &g_inventory_traversal);
         inventory_state_clear(state);
         return 0;
     }
     state->slots[3].container = backpack;
+    return 1;
+}
+
+int inventory_state_init_rookgaard_newbie(InventoryState* state, InventoryStore* store)
+{
+    if (!state || !store) {
+        return 0;
+    }
+    memset(state, 0, sizeof(*state));
+    state->store = store;
+    for (uint8_t slot = 0; slot <= INVENTORY_LAST_SLOT; ++slot) {
+        clear_item(&state->slots[slot]);
+    }
+    for (uint8_t w = 0; w < INVENTORY_WINDOW_COUNT; ++w) {
+        state->open[w] = INVENTORY_NO_CONTAINER;
+        state->open_anchor[w] = INVENTORY_NO_CONTAINER;
+    }
+
+    static const InventoryItem newbie_bag_items[2] = {
+        {ITEM_TORCH, INVENTORY_NO_CONTAINER, 0, 0, 0},
+        {ITEM_APPLE, INVENTORY_NO_CONTAINER, 0, 0, 1}
+    };
+    uint16_t bag = allocate_container(store, ITEM_BAG, newbie_bag_items, 2);
+    if (bag == INVENTORY_NO_CONTAINER) {
+        inventory_state_clear(state);
+        return 0;
+    }
+
+    /* Classic Tibia 7.7 Rookgaard arrival kit: Coat (3562), Club (3270),
+     * and Bag (2853) containing a Torch (2920) and Red Apple (3585). */
+    state->slots[3].type = ITEM_BAG;
+    state->slots[3].container = bag;
+    state->slots[4].type = 3562; /* coat */
+    state->slots[4].container = INVENTORY_NO_CONTAINER;
+    state->slots[5].type = 3270; /* club */
+    state->slots[5].container = INVENTORY_NO_CONTAINER;
+    return 1;
+}
+
+static uint32_t play_kit_random(uint32_t* seed)
+{
+    *seed = *seed * 1664525u + 1013904223u;
+    return *seed >> 16;
+}
+
+struct PlayGearTier {
+    uint16_t helmet[2];
+    uint16_t armor[2];
+    uint16_t legs[2];
+    uint16_t weapon[2];
+    uint16_t shield[2];
+};
+
+/* All IDs and combat/weight facts are from the 7.70 objects.srv catalogue.
+ * Adjacent choices vary the kit without handing beginners endgame gear. */
+static const PlayGearTier g_play_fighter_gear[] = {
+    {{3353,3354}, {3359,3378}, {3362,3558}, {3285,3286}, {3412,3412}},
+    {{3351,3373}, {3357,3380}, {3372,3557}, {3271,3297}, {3425,3413}},
+    {{3385,3391}, {3370,3381}, {3371,3382}, {3280,3295}, {3415,3416}},
+    {{3391,3392}, {3360,3386}, {3382,3364}, {3295,3288}, {3419,3434}},
+    {{3392,3387}, {3366,3388}, {3364,3389}, {3288,3319}, {3420,3414}}
+};
+
+static const PlayGearTier g_play_caster_gear[] = {
+    {{3573,3574}, {3379,3564}, {3559,3362}, {3267,3272}, {3412,3412}},
+    {{3574,3210}, {3567,3567}, {3362,3372}, {3271,3297}, {3418,3425}},
+    {{3210,3385}, {3567,3567}, {3372,3557}, {3280,3295}, {3415,3434}},
+    {{3210,3385}, {3567,3567}, {3382,3364}, {3280,3295}, {3434,3420}},
+    {{3385,3387}, {3567,3567}, {3364,3389}, {3280,3295}, {3420,3414}}
+};
+
+static uint16_t play_kit_lighter(uint16_t first, uint16_t second)
+{
+    return world_map_item_weight(first) <= world_map_item_weight(second)
+        ? first : second;
+}
+
+enum PlaySupplyGroup { PLAY_TOOLS, PLAY_HEALING, PLAY_MANA, PLAY_ATTACK,
+                       PLAY_AMMO, PLAY_GROUP_COUNT };
+
+struct PlayKitPacking {
+    InventoryState* state;
+    uint32_t weight, limit;
+    uint16_t page, packs[PLAY_GROUP_COUNT];
+    unsigned containers;
+    int failed, compact;
+};
+
+static int play_kit_child(PlayKitPacking* packing, uint16_t parent,
+                           uint16_t* handle)
+{
+    InventoryContainer* container = container_mut(packing->state, parent);
+    if (!container || container->size >= container_capacity(container->item_type) ||
+        packing->containers >= 320) {
+        packing->failed = 1;
+        return 0;
+    }
+    InventoryItem item;
+    if (!inventory_make_container(packing->state->store, ITEM_BACKPACK, 0, 0, &item)) {
+        packing->failed = 1;
+        return 0;
+    }
+    container->items[container->size++] = item;
+    *handle = item.container;
+    packing->weight += world_map_item_weight(ITEM_BACKPACK);
+    ++packing->containers;
+    return 1;
+}
+
+/* Cache weight while packing thousands of physical runes/vials. Backpacks
+ * are grouped by supply kind, at most root -> page -> supply backpack deep. */
+static int play_kit_append(PlayKitPacking* packing, unsigned group,
+                            uint16_t type, uint8_t subtype)
+{
+    /* Explicit low-capacity custom kits share a supply backpack, leaving
+     * separate space for tools without spending the budget on empty bags. */
+    if (packing->compact && group != PLAY_TOOLS) group = PLAY_HEALING;
+    InventoryItem item;
+    if (!inventory_make_item(type, subtype, &item)) return 0;
+    if (type >= 3148 && type <= 3203) item.subtype = subtype;
+    uint64_t item_weight = 0;
+    add_catalog_weight(&item_weight, &item, 0);
+    uint32_t weight = (uint32_t)item_weight;
+    InventoryContainer* pack = container_mut(packing->state, packing->packs[group]);
+    InventoryItem* last = pack && pack->size ? &pack->items[pack->size - 1] : 0;
+    const int merge = last && item_kind(&item) == INVENTORY_ITEM_STACKABLE &&
+        last->type == item.type && (unsigned)last->subtype + item.subtype <= 100;
+    const int need_pack = !pack || (!merge && pack->size >= container_capacity(pack->item_type));
+    InventoryContainer* page = container_mut(packing->state, packing->page);
+    const int need_page = need_pack && !packing->compact && group != PLAY_TOOLS &&
+        (!page || page->size >= container_capacity(page->item_type));
+    const uint32_t overhead = (need_pack + need_page) * world_map_item_weight(ITEM_BACKPACK);
+    if (packing->weight > packing->limit ||
+        (uint64_t)weight + overhead > packing->limit - packing->weight) return 0;
+    const uint16_t root = packing->state->slots[3].container;
+    if (need_page && !play_kit_child(packing, root, &packing->page)) return 0;
+    if (need_pack) {
+        if (!play_kit_child(packing, group == PLAY_TOOLS || packing->compact ? root : packing->page,
+                            &packing->packs[group])) return 0;
+        pack = container_mut(packing->state, packing->packs[group]);
+    }
+    if (merge) last->subtype = (uint8_t)(last->subtype + item.subtype);
+    else pack->items[pack->size++] = item;
+    packing->weight += weight;
+    return 1;
+}
+
+static int play_kit_attack(PlayKitPacking* packing, unsigned level, uint32_t* seed)
+{
+    unsigned choice = play_kit_random(seed) % 10u;
+    if (level >= 45 && choice < 3) return play_kit_append(packing, PLAY_ATTACK, 3155, 1);
+    if (level >= 31 && choice < 5) return play_kit_append(packing, PLAY_ATTACK, 3200, 3);
+    if (level >= 23 && choice < 7) return play_kit_append(packing, PLAY_ATTACK, 3191, 2);
+    return play_kit_append(packing, PLAY_ATTACK, level < 15 ? 3174 : 3198, 5);
+}
+
+int inventory_build_play_loadout(InventoryState* out, InventoryStore* store,
+                                 uint16_t level, uint8_t vocation,
+                                 uint32_t random_seed,
+                                 uint32_t capacity_hundredths)
+{
+    if (!out || !store || level < 8 || level > 500 ||
+        vocation < 1 || vocation > 8) {
+        return 0;
+    }
+    const unsigned base_vocation = ((unsigned)vocation - 1u) % 4u + 1u;
+    const int caster = base_vocation >= 3;
+    const unsigned tier = level >= 120 ? 4 : level >= 80 ? 3 :
+                          level >= 40 ? 2 : level >= 20 ? 1 : 0;
+    const PlayGearTier* gear = caster ? &g_play_caster_gear[tier]
+                                     : &g_play_fighter_gear[tier];
+    /* Fill carrying capacity while retaining five percent for initial loot. */
+    const uint32_t original_capacity = combat_capacity_hundredths(level, vocation, 400, 10);
+    const uint32_t capacity = capacity_hundredths
+        ? capacity_hundredths : original_capacity;
+    const uint32_t max_weight = (uint32_t)((uint64_t)capacity * 95u / 100u);
+    /* Custom worlds can keep carrying strength at 400 oz at every level.
+     * Their compact kits retain tier weapons and protective light equipment
+     * while reserving weight for supplies instead of assuming level growth. */
+    const int compact = capacity < original_capacity;
+    InventoryState state;
+    memset(&state, 0, sizeof(state));
+    state.store = store;
+    for (uint8_t slot = 0; slot <= INVENTORY_LAST_SLOT; ++slot) {
+        clear_item(&state.slots[slot]);
+    }
+    for (uint8_t window = 0; window < INVENTORY_WINDOW_COUNT; ++window) {
+        state.open[window] = INVENTORY_NO_CONTAINER;
+        state.open_anchor[window] = INVENTORY_NO_CONTAINER;
+    }
+
+    uint16_t equipment[INVENTORY_LAST_SLOT + 1];
+    memset(equipment, 0, sizeof(equipment));
+    equipment[1] = gear->helmet[play_kit_random(&random_seed) % 2u];
+    equipment[2] = ITEM_SCARF;
+    equipment[4] = gear->armor[play_kit_random(&random_seed) % 2u];
+    equipment[5] = gear->weapon[play_kit_random(&random_seed) % 2u];
+    equipment[6] = gear->shield[play_kit_random(&random_seed) % 2u];
+    equipment[7] = gear->legs[play_kit_random(&random_seed) % 2u];
+    equipment[8] = !caster && tier >= 2 ? 3554 : ITEM_LEATHER_BOOTS;
+    equipment[9] = level < 40 ? ITEM_LIFE_RING : ITEM_RING_OF_HEALING;
+    equipment[10] = ITEM_MAGIC_LIGHT_WAND;
+    if (compact) {
+        equipment[1] = play_kit_lighter(gear->helmet[0], gear->helmet[1]);
+        equipment[4] = play_kit_lighter(gear->armor[0], gear->armor[1]);
+        equipment[5] = play_kit_lighter(gear->weapon[0], gear->weapon[1]);
+        equipment[6] = play_kit_lighter(gear->shield[0], gear->shield[1]);
+        equipment[7] = play_kit_lighter(gear->legs[0], gear->legs[1]);
+        equipment[8] = ITEM_LEATHER_BOOTS;
+        if (!caster && tier > 0) {
+            equipment[4] = 3567; /* Blue robe: eleven armor at 22 oz. */
+            if (tier == 1) equipment[6] = 3418;
+            if (tier == 2) equipment[6] = 3434;
+            if (tier >= 3) {
+                equipment[1] = tier == 3 ? 3385 : 3387;
+                equipment[6] = 3420;
+            }
+        }
+    }
+    uint8_t ammunition = 0;
+    if (base_vocation == 2) {
+        equipment[5] = level < 20 || (level < 80 &&
+            play_kit_random(&random_seed) % 2u) ? 3350 : 3349;
+        equipment[6] = 0; /* Both bows are two-handed. */
+        equipment[10] = equipment[5] == 3350 ? 3447 : level >= 80 ? 3450 : 3446;
+        ammunition = level < 20 ? (uint8_t)(45u +
+            play_kit_random(&random_seed) % 11u) : 100;
+        if (tier == 0) equipment[4] = 3361; /* Leave room for arrows. */
+        if (tier == 1) equipment[4] = 3359;
+        if (compact) {
+            ammunition = level >= 80 ? 40 : 50;
+            if (tier > 0) equipment[4] = 3567;
+            if (tier == 2) equipment[7] = 3557;
+        }
+    }
+    for (uint8_t slot = INVENTORY_FIRST_SLOT; slot <= INVENTORY_LAST_SLOT; ++slot) {
+        if (equipment[slot] && !inventory_make_item(equipment[slot],
+                slot == 10 ? ammunition : 0, &state.slots[slot])) {
+            inventory_state_clear(&state);
+            return 0;
+        }
+    }
+    if (base_vocation != 2) inventory_toggle_light_item(&state.slots[10], net_now_ms());
+    if (!inventory_make_container(store, ITEM_BACKPACK, 0, 0, &state.slots[3])) {
+        inventory_state_clear(&state);
+        return 0;
+    }
+    PlayKitPacking packing;
+    packing.state = &state;
+    packing.weight = inventory_total_weight(&state);
+    packing.limit = max_weight;
+    packing.page = INVENTORY_NO_CONTAINER;
+    packing.containers = 1;
+    packing.failed = 0;
+    packing.compact = compact;
+    for (unsigned group = 0; group < PLAY_GROUP_COUNT; ++group)
+        packing.packs[group] = INVENTORY_NO_CONTAINER;
+    const uint16_t healing = level < 25 ? ITEM_INTENSE_HEALING_RUNE : 3160;
+    /* Real 7.7 rune charges, separate backpacks, and usable minimums before
+     * filling the rest. Failed construction never replaces the old kit. */
+    int complete =
+        play_kit_append(&packing, PLAY_TOOLS, ITEM_ROPE, 0) &&
+        play_kit_append(&packing, PLAY_TOOLS, 3457, 0) &&
+        play_kit_append(&packing, PLAY_TOOLS, 3725, compact ? 10 : (uint8_t)(10u + tier * 10u)) &&
+        play_kit_append(&packing, PLAY_TOOLS, ITEM_PLATINUM_COIN,
+            (uint8_t)(3u + tier * 3u + play_kit_random(&random_seed) % 4u)) &&
+        play_kit_append(&packing, PLAY_TOOLS, ITEM_LIFE_RING, 0) &&
+        play_kit_append(&packing, PLAY_TOOLS, ITEM_ANTIDOTE_RUNE, 1) &&
+        play_kit_append(&packing, PLAY_TOOLS, 3148, 3);
+    if (complete && base_vocation == 2)
+        complete = play_kit_append(&packing, PLAY_TOOLS, ITEM_MAGIC_LIGHT_WAND, 0);
+    const unsigned minimum = compact || level < 25 ? 3u : level < 120 ? 10u : 40u;
+    for (unsigned i = 0; complete && i < minimum; ++i)
+        complete = play_kit_append(&packing, PLAY_HEALING, healing, 1) &&
+                   play_kit_append(&packing, PLAY_MANA, ITEM_VIAL, LIQUID_MANA);
+    const unsigned attacks = !compact && caster && level >= 25 ? (level < 120 ? 12u : 80u) : 1u;
+    for (unsigned i = 0; complete && i < attacks; ++i)
+        complete = play_kit_attack(&packing, level, &random_seed);
+    if (complete && base_vocation == 2) {
+        const unsigned arrows = compact || level < 20 ? 30 : level < 25 ? 50 : level < 120 ? 150 : 800;
+        for (unsigned i = 0; complete && i < arrows; i += 10)
+            complete = play_kit_append(&packing, PLAY_AMMO, equipment[10], 10);
+    }
+    if (complete && caster && level >= 25) {
+        complete = play_kit_append(&packing, PLAY_ATTACK, 3191, 2);
+    }
+    if (!complete) {
+        inventory_state_clear(&state);
+        return 0;
+    }
+
+    const unsigned rings = 2u + tier * 2u + level / 40u;
+    for (unsigned i = 0; i < rings; ++i) {
+        uint16_t ring = i % 3u == 0 ? ITEM_LIFE_RING :
+            i % 3u == 1 ? ITEM_TIME_RING : level >= 40 ? ITEM_RING_OF_HEALING : ITEM_STEALTH_RING;
+        if (caster && i % 4u == 3) ring = ITEM_ENERGY_RING;
+        play_kit_append(&packing, PLAY_TOOLS, ring, 0);
+    }
+    if (level >= 32) play_kit_append(&packing, PLAY_TOOLS, 3180, 3);
+    /* Interleave refills so one supply never consumes the entire budget.
+     * Knights favour healing backpacks; mages offensive runes and mana;
+     * paladins ammunition with healing and mana support. */
+    const unsigned heals = caster ? 2u : base_vocation == 1 ? 12u : 6u;
+    const unsigned mana = caster ? 6u : base_vocation == 1 ? 4u : 8u;
+    const unsigned offense = caster ? 10u : 2u;
+    for (unsigned pass = 0; pass < 1024; ++pass) {
+        const uint32_t before = packing.weight;
+        for (unsigned i = 0; i < heals; ++i)
+            play_kit_append(&packing, PLAY_HEALING, healing, 1);
+        for (unsigned i = 0; i < mana; ++i)
+            play_kit_append(&packing, PLAY_MANA, ITEM_VIAL, LIQUID_MANA);
+        for (unsigned i = 0; i < offense; ++i)
+            play_kit_attack(&packing, level, &random_seed);
+        if (base_vocation == 2)
+            play_kit_append(&packing, PLAY_AMMO, equipment[10], 20);
+        if (packing.weight == before) break;
+    }
+    if (packing.failed || (!compact && packing.weight < (uint64_t)capacity * 90u / 100u)) {
+        inventory_state_clear(&state);
+        return 0;
+    }
+    *out = state;
     return 1;
 }
 
@@ -1922,6 +2558,9 @@ static const size_t g_ring_count = sizeof(g_ring_definitions) / sizeof(g_ring_de
 
 const RingDefinition* ring_definition_by_inactive(uint16_t id)
 {
+    if (id < 3049u || id > 3098u) {
+        return 0;
+    }
     for (size_t i = 0; i < g_ring_count; ++i) {
         if (g_ring_definitions[i].inactive_id == id) return &g_ring_definitions[i];
     }
@@ -1930,6 +2569,9 @@ const RingDefinition* ring_definition_by_inactive(uint16_t id)
 
 const RingDefinition* ring_definition_by_active(uint16_t id)
 {
+    if (id < 3086u || id > 3100u) {
+        return 0;
+    }
     for (size_t i = 0; i < g_ring_count; ++i) {
         if (g_ring_definitions[i].active_id == id) return &g_ring_definitions[i];
     }
@@ -1938,6 +2580,9 @@ const RingDefinition* ring_definition_by_active(uint16_t id)
 
 const RingDefinition* ring_definition_find(uint16_t id)
 {
+    if (id < 3049u || id > 3100u) {
+        return 0;
+    }
     for (size_t i = 0; i < g_ring_count; ++i) {
         if (g_ring_definitions[i].inactive_id == id || g_ring_definitions[i].active_id == id) {
             return &g_ring_definitions[i];
@@ -2035,21 +2680,61 @@ uint32_t inventory_count_item(const InventoryState* state, uint16_t item_type)
         return 0;
     }
     uint32_t count = 0;
-    uint16_t pending[INVENTORY_CONTAINER_COUNT];
-    uint8_t visited[INVENTORY_CONTAINER_COUNT];
-    uint16_t pending_count = 0;
-    memset(visited, 0, sizeof(visited));
+    int want_stack = -1;
+    InventoryTraversal* traversal = &g_inventory_traversal;
+    int queued_any = 0;
+    const InventoryItem* single_root = 0;
 
     for (uint8_t slot = INVENTORY_FIRST_SLOT; slot <= INVENTORY_LAST_SLOT; ++slot) {
         const InventoryItem* item = &state->slots[slot];
         if (item->type == item_type) {
-            count += inventory_item_is_stackable(item)
+            if (want_stack < 0) want_stack = inventory_item_is_stackable(item);
+            count += want_stack
                 ? (item->subtype > 0 ? (uint32_t)item->subtype : 1u) : 1u;
         }
-        queue_item_container(state->store, item, pending, &pending_count, visited);
+        if (item->container < INVENTORY_CONTAINER_COUNT) {
+            if (!queued_any && !single_root) {
+                single_root = item;
+            } else {
+                if (!queued_any) {
+                    traversal_reset(traversal);
+                    queue_item_container(state->store, single_root, traversal);
+                    queued_any = 1;
+                }
+                queue_item_container(state->store, item, traversal);
+            }
+        }
     }
-    while (pending_count > 0) {
-        uint16_t container_id = pending[--pending_count];
+    if (!queued_any && single_root && state->store) {
+        const InventoryContainer* container =
+            &state->store->containers[single_root->container];
+        if (container->used && container->item_type == single_root->type) {
+            uint8_t size = container->size > INVENTORY_CONTAINER_MAX
+                ? (uint8_t)INVENTORY_CONTAINER_MAX : container->size;
+            for (uint8_t i = 0; i < size; ++i) {
+                const InventoryItem* child = &container->items[i];
+                if (child->type == item_type) {
+                    if (want_stack < 0) want_stack = inventory_item_is_stackable(child);
+                    count += want_stack
+                        ? (child->subtype > 0 ? (uint32_t)child->subtype : 1u) : 1u;
+                }
+                if (child->container < INVENTORY_CONTAINER_COUNT) {
+                    if (!queued_any) {
+                        traversal_reset(traversal);
+                        traversal_queue(traversal, single_root->container);
+                        (void)traversal_pop(traversal);
+                        queued_any = 1;
+                    }
+                    queue_item_container(state->store, child, traversal);
+                }
+            }
+        }
+    }
+    if (!queued_any) {
+        return count;
+    }
+    uint16_t container_id;
+    while ((container_id = traversal_pop(traversal)) != INVENTORY_NO_CONTAINER) {
         const InventoryContainer* container = container_at(state, container_id);
         if (!container) continue;
         uint8_t size = container->size > INVENTORY_CONTAINER_MAX
@@ -2057,13 +2742,33 @@ uint32_t inventory_count_item(const InventoryState* state, uint16_t item_type)
         for (uint8_t i = 0; i < size; ++i) {
             const InventoryItem* child = &container->items[i];
             if (child->type == item_type) {
-                count += inventory_item_is_stackable(child)
+                if (want_stack < 0) want_stack = inventory_item_is_stackable(child);
+                count += want_stack
                     ? (child->subtype > 0 ? (uint32_t)child->subtype : 1u) : 1u;
             }
-            queue_item_container(state->store, child, pending, &pending_count, visited);
+            if (child->container < INVENTORY_CONTAINER_COUNT) {
+                queue_item_container(state->store, child, traversal);
+            }
         }
     }
     return count;
+}
+
+static uint32_t coin_value_for_item(const InventoryItem* item)
+{
+    uint16_t t = item->type;
+    if (t >= ITEM_GOLD_COIN_ID && t <= ITEM_CRYSTAL_COIN_ID) {
+        if (t == ITEM_GOLD_COIN_ID) {
+            return (uint32_t)(item->subtype > 0 ? item->subtype : 1);
+        }
+        if (t == ITEM_PLATINUM_COIN_ID) {
+            return (uint32_t)(item->subtype > 0 ? item->subtype : 1) * 100u;
+        }
+        if (t == ITEM_CRYSTAL_COIN_ID) {
+            return (uint32_t)(item->subtype > 0 ? item->subtype : 1) * 10000u;
+        }
+    }
+    return 0u;
 }
 
 uint32_t inventory_count_money(const InventoryState* state)
@@ -2072,38 +2777,62 @@ uint32_t inventory_count_money(const InventoryState* state)
         return 0;
     }
     uint64_t total = 0;
-    uint16_t pending[INVENTORY_CONTAINER_COUNT];
-    uint8_t visited[INVENTORY_CONTAINER_COUNT];
-    uint16_t pending_count = 0;
-    memset(visited, 0, sizeof(visited));
+    InventoryTraversal* traversal = &g_inventory_traversal;
+    int queued_any = 0;
+    const InventoryItem* single_root = 0;
 
     for (uint8_t slot = INVENTORY_FIRST_SLOT; slot <= INVENTORY_LAST_SLOT; ++slot) {
         const InventoryItem* item = &state->slots[slot];
-        if (item->type == ITEM_GOLD_COIN_ID) {
-            total += (uint32_t)(item->subtype > 0 ? item->subtype : 1);
-        } else if (item->type == ITEM_PLATINUM_COIN_ID) {
-            total += (uint32_t)(item->subtype > 0 ? item->subtype : 1) * 100u;
-        } else if (item->type == ITEM_CRYSTAL_COIN_ID) {
-            total += (uint32_t)(item->subtype > 0 ? item->subtype : 1) * 10000u;
+        total += coin_value_for_item(item);
+        if (item->container < INVENTORY_CONTAINER_COUNT) {
+            if (!queued_any && !single_root) {
+                single_root = item;
+            } else {
+                if (!queued_any) {
+                    traversal_reset(traversal);
+                    queue_item_container(state->store, single_root, traversal);
+                    queued_any = 1;
+                }
+                queue_item_container(state->store, item, traversal);
+            }
         }
-        queue_item_container(state->store, item, pending, &pending_count, visited);
     }
-    while (pending_count > 0) {
-        uint16_t container_id = pending[--pending_count];
+    if (!queued_any && single_root && state->store) {
+        const InventoryContainer* container =
+            &state->store->containers[single_root->container];
+        if (container->used && container->item_type == single_root->type) {
+            uint8_t size = container->size > INVENTORY_CONTAINER_MAX
+                ? (uint8_t)INVENTORY_CONTAINER_MAX : container->size;
+            for (uint8_t i = 0; i < size; ++i) {
+                const InventoryItem* child = &container->items[i];
+                total += coin_value_for_item(child);
+                if (child->container < INVENTORY_CONTAINER_COUNT) {
+                    if (!queued_any) {
+                        traversal_reset(traversal);
+                        traversal_queue(traversal, single_root->container);
+                        (void)traversal_pop(traversal);
+                        queued_any = 1;
+                    }
+                    queue_item_container(state->store, child, traversal);
+                }
+            }
+        }
+    }
+    if (!queued_any) {
+        return total > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t)total;
+    }
+    uint16_t container_id;
+    while ((container_id = traversal_pop(traversal)) != INVENTORY_NO_CONTAINER) {
         const InventoryContainer* container = container_at(state, container_id);
         if (!container) continue;
         uint8_t size = container->size > INVENTORY_CONTAINER_MAX
             ? (uint8_t)INVENTORY_CONTAINER_MAX : container->size;
         for (uint8_t i = 0; i < size; ++i) {
             const InventoryItem* child = &container->items[i];
-            if (child->type == ITEM_GOLD_COIN_ID) {
-                total += (uint32_t)(child->subtype > 0 ? child->subtype : 1);
-            } else if (child->type == ITEM_PLATINUM_COIN_ID) {
-                total += (uint32_t)(child->subtype > 0 ? child->subtype : 1) * 100u;
-            } else if (child->type == ITEM_CRYSTAL_COIN_ID) {
-                total += (uint32_t)(child->subtype > 0 ? child->subtype : 1) * 10000u;
+            total += coin_value_for_item(child);
+            if (child->container < INVENTORY_CONTAINER_COUNT) {
+                queue_item_container(state->store, child, traversal);
             }
-            queue_item_container(state->store, child, pending, &pending_count, visited);
         }
     }
     return total > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t)total;
@@ -2120,28 +2849,35 @@ int inventory_delete_item(InventoryState* state, uint16_t item_type, uint32_t am
     uint32_t remaining = amount;
 
     /* First pass: containers */
-    uint16_t pending[INVENTORY_CONTAINER_COUNT];
-    uint8_t visited[INVENTORY_CONTAINER_COUNT];
-    uint16_t pending_count = 0;
-    memset(visited, 0, sizeof(visited));
+    InventoryTraversal* traversal = &g_inventory_traversal;
+    traversal_reset(traversal);
+    /* A matching item may itself own a container tree. Releasing it inside
+     * the outer walk would reset the shared traversal and skip or revisit
+     * unrelated inventory. Queue those roots in a separate reusable bitset
+     * and drain them only after both deletion passes finish. */
+    InventoryTraversal* deferred_releases = &g_inventory_deferred_releases;
+    traversal_reset(deferred_releases);
 
     for (uint8_t slot = INVENTORY_FIRST_SLOT; slot <= INVENTORY_LAST_SLOT; ++slot) {
-        queue_item_container(state->store, &state->slots[slot], pending, &pending_count, visited);
+        queue_item_container(state->store, &state->slots[slot], traversal);
     }
-    while (pending_count > 0 && remaining > 0) {
-        uint16_t container_id = pending[--pending_count];
+    uint16_t container_id;
+    while (remaining > 0 &&
+           (container_id = traversal_pop(traversal)) != INVENTORY_NO_CONTAINER) {
         InventoryContainer* container = container_mut(state, container_id);
         if (!container || !container->used) continue;
         for (int i = (int)container->size - 1; i >= 0 && remaining > 0; --i) {
             InventoryItem* child = &container->items[i];
             if (child->type != item_type) {
-                queue_item_container(state->store, child, pending, &pending_count, visited);
+                queue_item_container(state->store, child, traversal);
                 continue;
             }
             if (inventory_item_is_stackable(child)) {
                 uint8_t count = child->subtype > 0 ? child->subtype : 1;
                 if (count <= remaining) {
                     remaining -= count;
+                    queue_release_container(state->store, deferred_releases,
+                                            child->container, child->type);
                     for (uint8_t j = (uint8_t)i; j + 1 < container->size; ++j) {
                         container->items[j] = container->items[j + 1];
                     }
@@ -2154,6 +2890,8 @@ int inventory_delete_item(InventoryState* state, uint16_t item_type, uint32_t am
                 }
             } else {
                 remaining -= 1;
+                queue_release_container(state->store, deferred_releases,
+                                        child->container, child->type);
                 for (uint8_t j = (uint8_t)i; j + 1 < container->size; ++j) {
                     container->items[j] = container->items[j + 1];
                 }
@@ -2171,6 +2909,8 @@ int inventory_delete_item(InventoryState* state, uint16_t item_type, uint32_t am
             uint8_t count = item->subtype > 0 ? item->subtype : 1;
             if (count <= remaining) {
                 remaining -= count;
+                queue_release_container(state->store, deferred_releases,
+                                        item->container, item->type);
                 clear_item(item);
             } else {
                 item->subtype = (uint8_t)(count - remaining);
@@ -2179,10 +2919,132 @@ int inventory_delete_item(InventoryState* state, uint16_t item_type, uint32_t am
             }
         } else {
             remaining -= 1;
+            queue_release_container(state->store, deferred_releases,
+                                    item->container, item->type);
             clear_item(item);
         }
     }
+    release_queued_containers(state->store, deferred_releases);
     return remaining == 0;
+}
+
+static uint8_t bow_ammo_type_info(uint16_t item_type)
+{
+    WorldMapEquipmentInfo weapon;
+    if (world_map_item_equipment_info(item_type, &weapon) &&
+        (weapon.flags & WORLD_MAP_EQUIPMENT_BOW) &&
+        weapon.ammo_type != 0) {
+        return weapon.ammo_type;
+    }
+    if (item_type == 3350u) return 2u; /* Bow -> Arrows */
+    if (item_type == 3349u) return 1u; /* Crossbow -> Bolts */
+    return 0u;
+}
+
+static int ammo_item_info(uint16_t item_type, uint8_t* out_ammo_type,
+                          uint8_t* out_attack)
+{
+    WorldMapEquipmentInfo ammunition;
+    if (world_map_item_equipment_info(item_type, &ammunition) &&
+        (ammunition.flags & WORLD_MAP_EQUIPMENT_AMMO) &&
+        ammunition.ammo_type != 0) {
+        if (out_ammo_type) *out_ammo_type = ammunition.ammo_type;
+        if (out_attack) *out_attack = ammunition.attack;
+        return 1;
+    }
+    switch (item_type) {
+    case 3450u: /* Power Bolt */
+        if (out_ammo_type) *out_ammo_type = 1u;
+        if (out_attack) *out_attack = 50u;
+        return 1;
+    case 3446u: /* Bolt */
+        if (out_ammo_type) *out_ammo_type = 1u;
+        if (out_attack) *out_attack = 30u;
+        return 1;
+    case 3449u: /* Burst Arrow */
+        if (out_ammo_type) *out_ammo_type = 2u;
+        if (out_attack) *out_attack = 28u;
+        return 1;
+    case 3447u: /* Arrow */
+        if (out_ammo_type) *out_ammo_type = 2u;
+        if (out_attack) *out_attack = 25u;
+        return 1;
+    case 3448u: /* Poison Arrow */
+        if (out_ammo_type) *out_ammo_type = 2u;
+        if (out_attack) *out_attack = 22u;
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+int inventory_reload_ammunition(InventoryState* state)
+{
+    if (!state || !state->store || state->slots[10].type != ITEM_NONE) {
+        return 0;
+    }
+
+    uint8_t ammo_type = 0;
+    for (uint8_t slot = 5; slot <= 6; ++slot) {
+        ammo_type = bow_ammo_type_info(state->slots[slot].type);
+        if (ammo_type != 0) {
+            break;
+        }
+    }
+    if (ammo_type == 0) {
+        return 0;
+    }
+
+    /* Follow only roots attached to carried slots. Open floor-container
+     * windows are deliberately excluded, even if they happen to be valid.
+     * Prefer highest-attack compatible ammunition (e.g. Power Bolt > Bolt). */
+    InventoryTraversal* traversal = &g_inventory_traversal;
+    traversal_reset(traversal);
+    for (uint8_t slot = INVENTORY_FIRST_SLOT;
+         slot <= INVENTORY_LAST_SLOT; ++slot) {
+        queue_item_container(state->store, &state->slots[slot], traversal);
+    }
+
+    uint16_t best_cid = INVENTORY_NO_CONTAINER;
+    uint8_t best_index = 0;
+    uint8_t best_attack = 0;
+
+    uint16_t container_id;
+    while ((container_id = traversal_pop(traversal)) != INVENTORY_NO_CONTAINER) {
+        InventoryContainer* container = container_mut(state, container_id);
+        if (!container || container->size > INVENTORY_CONTAINER_MAX) {
+            continue;
+        }
+        for (uint8_t index = 0; index < container->size; ++index) {
+            InventoryItem* item = &container->items[index];
+            uint8_t cand_ammo = 0;
+            uint8_t cand_atk = 0;
+            if (item->subtype > 0 && inventory_item_is_stackable(item) &&
+                ammo_item_info(item->type, &cand_ammo, &cand_atk) &&
+                cand_ammo == ammo_type) {
+                if (best_cid == INVENTORY_NO_CONTAINER || cand_atk > best_attack) {
+                    best_cid = container_id;
+                    best_index = index;
+                    best_attack = cand_atk;
+                }
+            }
+            queue_item_container(state->store, item, traversal);
+        }
+    }
+    if (best_cid != INVENTORY_NO_CONTAINER) {
+        InventoryContainer* best_c = container_mut(state, best_cid);
+        if (best_c && best_index < best_c->size) {
+            const InventoryItem loaded = best_c->items[best_index];
+            ItemLocation source;
+            source.kind = LOCATION_CONTAINER;
+            source.owner = best_cid;
+            source.index = best_index;
+            remove_location(state, &source);
+            state->slots[10] = loaded;
+            return 1;
+        }
+    }
+    return 0;
 }
 
 int inventory_give_item(InventoryState* state, InventoryItem item)
@@ -2191,31 +3053,69 @@ int inventory_give_item(InventoryState* state, InventoryItem item)
         return 0;
     }
     /* 1. Try to merge into an existing stackable stack in carried containers */
-    if (inventory_item_is_stackable(&item) && item.subtype > 0) {
-        uint16_t pending[INVENTORY_CONTAINER_COUNT];
-        uint8_t visited[INVENTORY_CONTAINER_COUNT];
-        uint16_t pending_count = 0;
-        memset(visited, 0, sizeof(visited));
+    int single_bp_only = 0;
+    int bp_has_nested = 0;
+    InventoryContainer* fast_bp = 0;
+    if (state->store && state->slots[3].container < INVENTORY_CONTAINER_COUNT) {
+        single_bp_only = 1;
         for (uint8_t slot = INVENTORY_FIRST_SLOT; slot <= INVENTORY_LAST_SLOT; ++slot) {
-            queue_item_container(state->store, &state->slots[slot], pending, &pending_count, visited);
+            if (slot != 3u && state->slots[slot].container < INVENTORY_CONTAINER_COUNT) {
+                single_bp_only = 0;
+                break;
+            }
         }
-        while (pending_count > 0 && item.subtype > 0) {
-            uint16_t container_id = pending[--pending_count];
-            InventoryContainer* container = container_mut(state, container_id);
-            if (!container || !container->used) continue;
-            for (uint8_t i = 0; i < container->size && item.subtype > 0; ++i) {
-                InventoryItem* child = &container->items[i];
+        if (single_bp_only) {
+            InventoryContainer* bp = container_mut(state, state->slots[3].container);
+            if (bp && bp->used && bp->item_type == state->slots[3].type) {
+                fast_bp = bp;
+            } else {
+                single_bp_only = 0;
+            }
+        }
+    }
+    if (inventory_item_is_stackable(&item) && item.subtype > 0) {
+        if (single_bp_only && fast_bp) {
+            for (uint8_t i = 0; i < fast_bp->size && item.subtype > 0; ++i) {
+                InventoryItem* child = &fast_bp->items[i];
                 if (child->type == item.type && child->subtype < 100) {
                     uint8_t space = (uint8_t)(100 - child->subtype);
                     uint8_t add = item.subtype < space ? item.subtype : space;
                     child->subtype = (uint8_t)(child->subtype + add);
                     item.subtype = (uint8_t)(item.subtype - add);
                 }
-                queue_item_container(state->store, child, pending, &pending_count, visited);
+                if (child->container < INVENTORY_CONTAINER_COUNT) {
+                    bp_has_nested = 1;
+                }
+            }
+            if (item.subtype == 0) {
+                return 1;
             }
         }
-        if (item.subtype == 0) {
-            return 1;
+        if (!single_bp_only || bp_has_nested) {
+            InventoryTraversal* traversal = &g_inventory_traversal;
+            traversal_reset(traversal);
+            for (uint8_t slot = INVENTORY_FIRST_SLOT; slot <= INVENTORY_LAST_SLOT; ++slot) {
+                queue_item_container(state->store, &state->slots[slot], traversal);
+            }
+            uint16_t container_id;
+            while (item.subtype > 0 &&
+                   (container_id = traversal_pop(traversal)) != INVENTORY_NO_CONTAINER) {
+                InventoryContainer* container = container_mut(state, container_id);
+                if (!container || !container->used) continue;
+                for (uint8_t i = 0; i < container->size && item.subtype > 0; ++i) {
+                    InventoryItem* child = &container->items[i];
+                    if (child->type == item.type && child->subtype < 100) {
+                        uint8_t space = (uint8_t)(100 - child->subtype);
+                        uint8_t add = item.subtype < space ? item.subtype : space;
+                        child->subtype = (uint8_t)(child->subtype + add);
+                        item.subtype = (uint8_t)(item.subtype - add);
+                    }
+                    queue_item_container(state->store, child, traversal);
+                }
+            }
+            if (item.subtype == 0) {
+                return 1;
+            }
         }
     }
 
@@ -2228,31 +3128,40 @@ int inventory_give_item(InventoryState* state, InventoryItem item)
     /* 2. Try to put into equipped backpack (slot 3) */
     if (state->slots[3].container < INVENTORY_CONTAINER_COUNT) {
         uint16_t bp_id = state->slots[3].container;
-        InventoryContainer* bp = container_mut(state, bp_id);
-        if (bp && bp->used && bp->size < INVENTORY_CONTAINER_MAX) {
-            insert_container_item(state, bp_id, 0, &item);
+        InventoryContainer* bp = fast_bp ? fast_bp : container_mut(state, bp_id);
+        if (bp && bp->used && insert_container_item(state, bp_id, 0, &item)) {
             return 1;
         }
     }
 
     /* 3. Try any other carried container */
-    uint16_t pending[INVENTORY_CONTAINER_COUNT];
-    uint8_t visited[INVENTORY_CONTAINER_COUNT];
-    uint16_t pending_count = 0;
-    memset(visited, 0, sizeof(visited));
-    for (uint8_t slot = INVENTORY_FIRST_SLOT; slot <= INVENTORY_LAST_SLOT; ++slot) {
-        queue_item_container(state->store, &state->slots[slot], pending, &pending_count, visited);
-    }
-    while (pending_count > 0) {
-        uint16_t container_id = pending[--pending_count];
-        InventoryContainer* container = container_mut(state, container_id);
-        if (!container || !container->used) continue;
-        if (container->size < INVENTORY_CONTAINER_MAX) {
-            insert_container_item(state, container_id, 0, &item);
-            return 1;
+    if (!single_bp_only || bp_has_nested || fast_bp) {
+        int need_full_walk = !single_bp_only || bp_has_nested;
+        if (!need_full_walk && fast_bp) {
+            for (uint8_t i = 0; i < fast_bp->size; ++i) {
+                if (fast_bp->items[i].container < INVENTORY_CONTAINER_COUNT) {
+                    need_full_walk = 1;
+                    break;
+                }
+            }
         }
-        for (uint8_t i = 0; i < container->size; ++i) {
-            queue_item_container(state->store, &container->items[i], pending, &pending_count, visited);
+        if (need_full_walk) {
+            InventoryTraversal* traversal = &g_inventory_traversal;
+            traversal_reset(traversal);
+            for (uint8_t slot = INVENTORY_FIRST_SLOT; slot <= INVENTORY_LAST_SLOT; ++slot) {
+                queue_item_container(state->store, &state->slots[slot], traversal);
+            }
+            uint16_t container_id;
+            while ((container_id = traversal_pop(traversal)) != INVENTORY_NO_CONTAINER) {
+                InventoryContainer* container = container_mut(state, container_id);
+                if (!container || !container->used) continue;
+                if (insert_container_item(state, container_id, 0, &item)) {
+                    return 1;
+                }
+                for (uint8_t i = 0; i < container->size; ++i) {
+                    queue_item_container(state->store, &container->items[i], traversal);
+                }
+            }
         }
     }
 
@@ -2326,4 +3235,3 @@ int inventory_delete_money(InventoryState* state, uint32_t amount)
     }
     return 0;
 }
-

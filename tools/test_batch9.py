@@ -2,6 +2,8 @@
 """
 TibiaESP Automated Test Suite - Batch 9 (32 Classic Tibia 7.70 Houses, Guilds, Active Rings, Fluids & Safe Trade Tests)
 Works against both PC server (127.0.0.1) and live ESP32-S3 (192.168.4.1).
+The legacy house cases require a desktop test server with
+TIBIAESP_TEST_HOUSES=1; the normal map has no synthetic temple houses.
 """
 import argparse
 import os

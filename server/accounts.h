@@ -7,10 +7,14 @@
 #include <stdint.h>
 
 #define DEFAULT_ACCOUNT_COUNT 4
+#if defined(ESP_PLATFORM) || defined(ARDUINO) || defined(ESP32)
 #define ACCOUNT_COUNT         64
+#else
+#define ACCOUNT_COUNT         1040
+#endif
 
 struct AccountRecord {
-    uint8_t player_index;
+    uint16_t player_index;
     uint32_t number;
     const char* character;
     uint32_t creature_id;
@@ -21,13 +25,15 @@ struct AccountRecord {
 };
 
 void accounts_init(const char* map_root);
+void accounts_wipe_to_defaults(void);
+void accounts_set_batch_mode(int batch);
 int  accounts_active_count(void);
 
 const AccountRecord* account_by_number(uint32_t number);
 int                  account_list_by_number(uint32_t number,
                                             const AccountRecord** out_records,
                                             int max_out);
-const AccountRecord* account_by_index(uint8_t index);
+const AccountRecord* account_by_index(uint16_t index);
 const AccountRecord* account_by_name(const char* character);
 const AccountRecord* account_authenticate(uint32_t number,
                                           const char* password);

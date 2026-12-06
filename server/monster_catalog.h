@@ -14,7 +14,13 @@
 #define MONSTER_CATALOG_MAX_LOOT      64
 #define MONSTER_CATALOG_NAME_CAPACITY 32
 #define MONSTER_CATALOG_ARTICLE_CAPACITY 4
+/* The ESP32 carries one island (Rookgaard has 434 homes); the PC build
+ * indexes the whole 7.7 monster.db (9615 homes). */
+#if defined(ESP_PLATFORM) || defined(ARDUINO) || defined(ESP32)
+#define MONSTER_HOME_CATALOG_MAX_HOMES 2048
+#else
 #define MONSTER_HOME_CATALOG_MAX_HOMES 10240
+#endif
 
 enum MonsterBloodType {
     MONSTER_BLOOD_NONE,
@@ -177,12 +183,49 @@ const MonsterDefinition* monster_catalog_find_race(uint16_t race_number);
 /* Index the original dat/monster.db and retain only the bounded Rookgaard
  * region.  Complete .mon definitions remain lazy and are loaded only when a
  * home first needs to materialize a creature. */
+extern const MonsterHomeDefinition* g_monster_homes_pub;
+extern unsigned g_monster_home_count_pub;
+
 int monster_home_catalog_init(const char* map_root);
-int monster_home_catalog_ready(void);
-unsigned monster_home_catalog_count(void);
-const MonsterHomeDefinition* monster_home_catalog_at(unsigned index);
+static inline int monster_home_catalog_ready(void)
+{
+    return g_monster_homes_pub != 0;
+}
+static inline unsigned monster_home_catalog_count(void)
+{
+    return g_monster_home_count_pub;
+}
+static inline const MonsterHomeDefinition* monster_home_catalog_at(unsigned index)
+{
+    return (g_monster_homes_pub && index < g_monster_home_count_pub)
+        ? &g_monster_homes_pub[index] : 0;
+}
 unsigned monster_home_catalog_z_range(uint8_t z, uint16_t min_x, uint16_t max_x,
                                       unsigned* out_end_index);
+int monster_home_catalog_chunk_index(const uint16_t** out_head,
+                                     const uint16_t** out_next);
+
+/* Pick a hunt from the loaded map's real natural spawn homes.  The callback
+ * must find an accessible arrival tile connected to the home; the picker
+ * rejects arrivals farther than eight tiles away and nearby stronger homes.
+ * Named conservative level tiers prefer the strongest available safe tier,
+ * then fall back to weaker monsters on smaller maps.  Unknown monsters and
+ * bosses are never selected.  The seed changes the order of candidates.
+ * No complete monster definitions are loaded by this operation. */
+struct MonsterHuntDestination {
+    uint16_t home_index;
+    uint16_t race_number;
+    uint16_t x;
+    uint16_t y;
+    uint8_t z;
+    uint16_t recommended_level;
+};
+
+typedef int (*MonsterHuntArrival)(const MonsterHomeDefinition* home,
+                                 void* context, uint16_t* x, uint16_t* y);
+int monster_home_catalog_find_hunt(uint16_t level, uint32_t seed,
+                                   MonsterHuntArrival arrival, void* context,
+                                   MonsterHuntDestination* destination);
 
 /* A canonical rat used only when the data directory is unavailable. */
 const MonsterDefinition* monster_catalog_fallback(void);

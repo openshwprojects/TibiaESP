@@ -16,10 +16,11 @@
 
 #if defined(ESP_PLATFORM) || defined(ARDUINO) || defined(ESP32)
 #define HTTP_SERVER_MAX_CLIENTS   2
+#define HTTP_SERVER_REQ_BUF_SIZE  1024
 #else
 #define HTTP_SERVER_MAX_CLIENTS   8
+#define HTTP_SERVER_REQ_BUF_SIZE  4096
 #endif
-#define HTTP_SERVER_REQ_BUF_SIZE  1024
 
 struct HttpClient {
     net_sock sock;

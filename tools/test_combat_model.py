@@ -102,7 +102,7 @@ int main(int argc, char** argv)
         10, 0, COMBAT_FIGHT_BALANCED,
         10, 0, rolls));
 
-    InventoryStore store;
+    static InventoryStore store;
     InventoryState inventory;
     inventory_store_init(&store);
     if (!inventory_state_init(&inventory, &store)) {
@@ -162,6 +162,31 @@ int main(int argc, char** argv)
     const uint32_t second_levels = combat_add_experience(&level, 200);
     std::cout << "xp_add=" << first_levels << ',' << second_levels << ','
               << level.level << ',' << level.experience << '\n';
+
+    const uint32_t capacity_levels[] = {0, 1, 7, 8, 9, 25, 100, 500};
+    for (uint8_t vocation = 1; vocation <= 8; ++vocation) {
+        std::cout << "capacity_voc_" << (unsigned)vocation << '=';
+        for (unsigned i = 0; i < sizeof(capacity_levels) / sizeof(capacity_levels[0]); ++i) {
+            if (i != 0) std::cout << ',';
+            /* Espgard's source human curve has no capacity growth. */
+            std::cout << combat_capacity_hundredths(capacity_levels[i], vocation, 400, 0);
+        }
+        std::cout << '\n';
+    }
+    std::cout << "capacity_source="
+              << combat_capacity_hundredths(0, 0, 400, 10) << ','
+              << combat_capacity_hundredths(8, 0, 400, 10) << ','
+              << combat_capacity_hundredths(500, 0, 400, 0) << ','
+              << combat_capacity_hundredths(25, 9, 123, 7) << ','
+              << combat_capacity_hundredths(25, 255, 123, 7) << ','
+              << combat_capacity_hundredths(25, 1, 123, 7) << '\n';
+    std::cout << "capacity_saturation="
+              << combat_capacity_hundredths(~(uint32_t)0, 1, 400, 10) << ','
+              << combat_capacity_hundredths(~(uint32_t)0, 3, 400, 10) << ','
+              << combat_capacity_hundredths(~(uint32_t)0, 0,
+                                             ~(uint32_t)0, ~(uint32_t)0) << ','
+              << combat_capacity_hundredths(1, 0, 42949672u, 10) << ','
+              << combat_capacity_hundredths(1, 0, 42949673u, 10) << '\n';
 
     std::cout << "skill_required="
               << combat_skill_required_tries(COMBAT_SKILL_FIST, 10) << ','
@@ -374,6 +399,25 @@ class CombatModelTests(unittest.TestCase):
         )
         self.assertEqual(self.values["skill_percent"], (50, 55))
         self.assertEqual(self.values["skill_add"], (2, 12, 62, 55))
+
+    def test_capacity_grows_by_vocation_and_level_on_all_maps(self):
+        for vocation in range(1, 9):
+            gain = (25, 20, 10, 10)[(vocation - 1) % 4]
+            expected = (40000, 40000, 46000, 47000) + tuple(
+                (470 + (level - 8) * gain) * 100
+                for level in (9, 25, 100, 500)
+            )
+            with self.subTest(vocation=vocation):
+                self.assertEqual(self.values[f"capacity_voc_{vocation}"], expected)
+
+    def test_capacity_preserves_source_curve_for_vocationless_characters(self):
+        self.assertEqual(self.values["capacity_source"],
+                         (40000, 47000, 40000, 29100, 29100, 89500))
+
+    def test_capacity_saturates_without_intermediate_overflow(self):
+        self.assertEqual(self.values["capacity_saturation"],
+                         (4294967295, 4294967295, 4294967295,
+                          4294967200, 4294967295))
 
     def test_death_loss_uses_floor_and_saturates_percent(self):
         self.assertEqual(

@@ -4,7 +4,7 @@
 Usage:
     test_login.py [host] [account] [password] [--otserv-key] [--version N]
 
-Defaults: host 192.168.0.213, account 1234, password 1234, CipSoft key,
+Defaults: host 127.0.0.1, account 1234, password 1234, CipSoft key,
 protocol version 772. Builds the exact packet a real client sends (RSA with
 the public key compiled into Tibia.exe), then decrypts the XTEA reply.
 """
@@ -73,7 +73,7 @@ def main(argv):
     if "--version" in argv:
         version = int(argv[argv.index("--version") + 1])
         args = [a for a in args if a != str(version)]
-    host = args[0] if len(args) > 0 else "192.168.0.213"
+    host = args[0] if len(args) > 0 else "127.0.0.1"
     account = int(args[1]) if len(args) > 1 else 1234
     password = args[2] if len(args) > 2 else "1234"
     modulus = N_OTSERV if "--otserv-key" in flags else N_CIPSOFT

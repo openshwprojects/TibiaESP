@@ -56,7 +56,7 @@ static int make_empty_bag(InventoryStore* store, InventoryItem* item)
 }
 
 static int dragon_contents_intact(const InventoryStore& store,
-                                  uint8_t root, uint8_t nested)
+                                  uint16_t root, uint16_t nested)
 {
     if (root >= INVENTORY_CONTAINER_COUNT ||
         nested >= INVENTORY_CONTAINER_COUNT ||
@@ -186,7 +186,7 @@ int main(int argc, char** argv)
     /* Rat: the first stage is a container, but its target is not.  The
      * original ProcessCronSystem empties/deletes all corpse contents here;
      * it does not spill the loot onto the surrounding tile. */
-    InventoryStore rat_store;
+    static InventoryStore rat_store;
     inventory_store_init(&rat_store);
     InventoryItem apple;
     InventoryItem nested_bag;
@@ -203,8 +203,8 @@ int main(int argc, char** argv)
     if (!inventory_make_container(&rat_store, 3994, rat_contents, 2, &rat)) {
         return 4;
     }
-    const uint8_t rat_root = rat.container;
-    const uint8_t rat_nested = nested_bag.container;
+    const uint16_t rat_root = rat.container;
+    const uint16_t rat_nested = nested_bag.container;
     const uint32_t rat_death_now = 100000u;
     inventory_start_decay(&rat, rat_death_now);
     const uint32_t rat_first_deadline = rat.expires_at_ms;
@@ -240,7 +240,7 @@ int main(int argc, char** argv)
 
     /* Dragon: every stage remains a capacity-15 container.  The root handle,
      * ordering, stack subtype, and nested handle must therefore survive. */
-    InventoryStore dragon_store;
+    static InventoryStore dragon_store;
     inventory_store_init(&dragon_store);
     InventoryItem dragon_gold;
     InventoryItem dragon_apple;
@@ -262,8 +262,8 @@ int main(int argc, char** argv)
                                   &dragon)) {
         return 6;
     }
-    const uint8_t dragon_root = dragon.container;
-    const uint8_t dragon_nested = dragon_bag.container;
+    const uint16_t dragon_root = dragon.container;
+    const uint16_t dragon_nested = dragon_bag.container;
     const uint32_t dragon_death_now = 200000u;
     inventory_start_decay(&dragon, dragon_death_now);
     const uint32_t dragon_first_deadline = dragon.expires_at_ms;
@@ -299,7 +299,7 @@ int main(int argc, char** argv)
 
     /* Giant spider: the second-stage corpse shrinks from capacity 10 to 6.
      * Preserve the prefix and recursively release every truncated tail item. */
-    InventoryStore spider_store;
+    static InventoryStore spider_store;
     inventory_store_init(&spider_store);
     InventoryItem spider_contents[10];
     for (uint8_t i = 0; i < 6; ++i) {
@@ -313,14 +313,14 @@ int main(int argc, char** argv)
         !make_item(3585, 1, &spider_contents[9])) {
         return 8;
     }
-    const uint8_t spider_tail_a = spider_contents[6].container;
-    const uint8_t spider_tail_b = spider_contents[7].container;
+    const uint16_t spider_tail_a = spider_contents[6].container;
+    const uint16_t spider_tail_b = spider_contents[7].container;
     InventoryItem spider;
     if (!inventory_make_container(&spider_store, 4038, spider_contents, 10,
                                   &spider)) {
         return 9;
     }
-    const uint8_t spider_root = spider.container;
+    const uint16_t spider_root = spider.container;
     inventory_start_decay(&spider, 300000u);
     const int spider_first = inventory_decay_item(
         &spider_store, &spider, spider.expires_at_ms);
@@ -344,7 +344,7 @@ int main(int argc, char** argv)
     /* A corpse can be carried inside another container.  Store traversal must
      * find it, keep the parent alive, compact it on final removal, and report
      * the earliest remaining absolute deadline. */
-    InventoryStore carried_store;
+    static InventoryStore carried_store;
     inventory_store_init(&carried_store);
     InventoryItem carried_gold;
     InventoryItem carried_rat;
@@ -354,7 +354,7 @@ int main(int argc, char** argv)
                                   &carried_rat)) {
         return 10;
     }
-    const uint8_t carried_rat_root = carried_rat.container;
+    const uint16_t carried_rat_root = carried_rat.container;
     const uint32_t carried_now = 400000u;
     inventory_start_decay(&carried_rat, carried_now);
     const uint32_t carried_first_deadline = carried_rat.expires_at_ms;
@@ -362,7 +362,7 @@ int main(int argc, char** argv)
                                   &carried_backpack)) {
         return 11;
     }
-    const uint8_t carried_parent = carried_backpack.container;
+    const uint16_t carried_parent = carried_backpack.container;
     const uint32_t carried_next_before =
         inventory_store_next_decay(&carried_store);
     const unsigned carried_first = inventory_decay_store(
@@ -422,7 +422,7 @@ int main(int argc, char** argv)
     inventory_release_item(&carried_store, &carried_backpack);
 
     /* Signed deadline comparison must remain correct across uint32 wrap. */
-    InventoryStore wrap_store;
+    static InventoryStore wrap_store;
     inventory_store_init(&wrap_store);
     InventoryItem wrapping;
     if (!make_item(3995, 0, &wrapping)) {
@@ -505,6 +505,7 @@ class CorpseDecayTests(unittest.TestCase):
 
             sources = (
                 SERVER_ROOT / "inventory.cpp",
+                SERVER_ROOT / "combat_model.cpp",
                 SERVER_ROOT / "world_map.cpp",
                 SERVER_ROOT / "netmsg.cpp",
                 SERVER_ROOT / "fluids.cpp",

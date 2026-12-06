@@ -28,6 +28,82 @@ static char g_passwords[ACCOUNT_COUNT][PASSWORD_RECORD_CAP];
 static uint8_t g_account_active[ACCOUNT_COUNT];
 static AccountRecord g_accounts[ACCOUNT_COUNT];
 static int g_defaults_ready = 0;
+static int g_batch_mode = 0;
+static int g_batch_dirty = 0;
+
+#if defined(ESP_PLATFORM) || defined(ARDUINO) || defined(ESP32)
+#define ACC_HASH_SIZE 128
+#else
+#define ACC_HASH_SIZE 2048
+#endif
+#define ACC_HASH_MASK (ACC_HASH_SIZE - 1)
+static int16_t g_acc_num_ht[ACC_HASH_SIZE];
+static int16_t g_acc_name_ht[ACC_HASH_SIZE];
+static int g_acc_free_hint = DEFAULT_ACCOUNT_COUNT;
+
+static inline uint32_t acc_num_hash(uint32_t number)
+{
+    uint32_t h = number * 2654435761u;
+    return (h ^ (h >> 16)) & (uint32_t)ACC_HASH_MASK;
+}
+
+static inline uint32_t acc_name_hash_ci(const char* name)
+{
+    uint32_t h = 2166136261u;
+    for (const unsigned char* p = (const unsigned char*)name; *p; ++p) {
+        unsigned char c = *p;
+        if (c >= 'A' && c <= 'Z') c = (unsigned char)(c - 'A' + 'a');
+        h = (h ^ c) * 16777619u;
+    }
+    return (h ^ (h >> 16)) & (uint32_t)ACC_HASH_MASK;
+}
+
+static void acc_hash_clear(void)
+{
+    memset(g_acc_num_ht, 0xFF, sizeof(g_acc_num_ht));
+    memset(g_acc_name_ht, 0xFF, sizeof(g_acc_name_ht));
+    g_acc_free_hint = DEFAULT_ACCOUNT_COUNT;
+}
+
+static void acc_hash_insert(int idx)
+{
+    if (idx < 0 || idx >= ACCOUNT_COUNT || !g_account_active[idx]) return;
+    uint32_t num = g_accounts[idx].number;
+    uint32_t slot = acc_num_hash(num);
+    for (int probe = 0; probe < ACC_HASH_SIZE; ++probe) {
+        int16_t cur = g_acc_num_ht[slot];
+        if (cur < 0) {
+            g_acc_num_ht[slot] = (int16_t)idx;
+            break;
+        }
+        if (g_accounts[cur].number == num) {
+            if (idx < (int)cur) {
+                g_acc_num_ht[slot] = (int16_t)idx;
+            }
+            break;
+        }
+        slot = (slot + 1u) & (uint32_t)ACC_HASH_MASK;
+    }
+
+    const char* cname = g_char_names[idx];
+    if (cname[0]) {
+        uint32_t nslot = acc_name_hash_ci(cname);
+        for (int probe = 0; probe < ACC_HASH_SIZE; ++probe) {
+            int16_t cur = g_acc_name_ht[nslot];
+            if (cur < 0) {
+                g_acc_name_ht[nslot] = (int16_t)idx;
+                break;
+            }
+            if (strcasecmp(g_char_names[cur], cname) == 0) {
+                if (idx < (int)cur) {
+                    g_acc_name_ht[nslot] = (int16_t)idx;
+                }
+                break;
+            }
+            nslot = (nslot + 1u) & (uint32_t)ACC_HASH_MASK;
+        }
+    }
+}
 
 static void ensure_defaults(void)
 {
@@ -38,6 +114,7 @@ static void ensure_defaults(void)
     memset(g_passwords, 0, sizeof(g_passwords));
     memset(g_account_active, 0, sizeof(g_account_active));
     memset(g_accounts, 0, sizeof(g_accounts));
+    acc_hash_clear();
 
     static const struct {
         uint32_t number;
@@ -55,7 +132,7 @@ static void ensure_defaults(void)
         snprintf(g_char_names[i], sizeof(g_char_names[i]), "%s", kDefaults[i].name);
         snprintf(g_passwords[i], sizeof(g_passwords[i]), "%s", kDefaults[i].pass);
         g_account_active[i] = 1;
-        g_accounts[i].player_index = (uint8_t)i;
+        g_accounts[i].player_index = (uint16_t)i;
         g_accounts[i].number = kDefaults[i].number;
         g_accounts[i].character = g_char_names[i];
         g_accounts[i].creature_id = 0x10000001u + (uint32_t)i;
@@ -63,6 +140,7 @@ static void ensure_defaults(void)
         g_accounts[i].look_body = kDefaults[i].body;
         g_accounts[i].look_legs = kDefaults[i].legs;
         g_accounts[i].look_feet = kDefaults[i].feet;
+        acc_hash_insert(i);
     }
     g_defaults_ready = 1;
 }
@@ -76,12 +154,13 @@ static uint32_t random_word(void)
     if (state == 0) {
         state = (uint32_t)time(0) ^ ((uint32_t)clock() << 16) ^
                 (uint32_t)(size_t)&state;
+        if (state == 0) state = 0x6D2B79F5u;
     }
     /* xorshift32, seeded from time, clock and the address space layout */
     state ^= state << 13;
     state ^= state >> 17;
     state ^= state << 5;
-    return state ^ (uint32_t)clock();
+    return state;
 #endif
 }
 
@@ -139,12 +218,19 @@ static void save_accounts_file(void)
     if (!g_accounts_path[0]) {
         return;
     }
+    if (g_batch_mode) {
+        g_batch_dirty = 1;
+        return;
+    }
+    g_batch_dirty = 0;
     char tmp_path[sizeof(g_accounts_path) + 8];
     snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", g_accounts_path);
     FILE* f = fopen(tmp_path, "wb");
     if (!f) {
         return;
     }
+    char io_buf[16384];
+    setvbuf(f, io_buf, _IOFBF, sizeof(io_buf));
     int ok = 1;
     for (int i = DEFAULT_ACCOUNT_COUNT; i < ACCOUNT_COUNT; ++i) {
         if (!g_account_active[i]) {
@@ -223,7 +309,7 @@ void accounts_init(const char* map_root)
             upgraded = 1;
         }
         g_account_active[idx] = 1;
-        g_accounts[idx].player_index = (uint8_t)idx;
+        g_accounts[idx].player_index = (uint16_t)idx;
         g_accounts[idx].number = acc_num;
         g_accounts[idx].character = g_char_names[idx];
         g_accounts[idx].creature_id = 0x10000001u + (uint32_t)idx;
@@ -231,9 +317,34 @@ void accounts_init(const char* map_root)
         g_accounts[idx].look_body = (uint8_t)(65 + (idx * 11) % 50);
         g_accounts[idx].look_legs = (uint8_t)(55 + (idx * 13) % 50);
         g_accounts[idx].look_feet = 76;
+        acc_hash_insert(idx);
     }
     fclose(f);
     if (upgraded) {
+        save_accounts_file();
+    }
+}
+
+void accounts_wipe_to_defaults(void)
+{
+    char saved_path[sizeof(g_accounts_path)];
+    memcpy(saved_path, g_accounts_path, sizeof(saved_path));
+    g_defaults_ready = 0;
+    g_batch_dirty = 0;
+    ensure_defaults();
+    memcpy(g_accounts_path, saved_path, sizeof(g_accounts_path));
+    if (g_accounts_path[0]) {
+        char tmp_path[sizeof(g_accounts_path) + 8];
+        snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", g_accounts_path);
+        remove(tmp_path);
+        remove(g_accounts_path);
+    }
+}
+
+void accounts_set_batch_mode(int batch)
+{
+    g_batch_mode = batch ? 1 : 0;
+    if (!g_batch_mode && g_batch_dirty) {
         save_accounts_file();
     }
 }
@@ -363,10 +474,16 @@ int accounts_active_count(void)
 const AccountRecord* account_by_number(uint32_t number)
 {
     ensure_defaults();
-    for (int i = 0; i < ACCOUNT_COUNT; ++i) {
-        if (g_account_active[i] && g_accounts[i].number == number) {
-            return &g_accounts[i];
+    uint32_t slot = acc_num_hash(number);
+    for (int probe = 0; probe < ACC_HASH_SIZE; ++probe) {
+        int16_t idx = g_acc_num_ht[slot];
+        if (idx < 0) {
+            return 0;
         }
+        if (g_account_active[idx] && g_accounts[idx].number == number) {
+            return &g_accounts[idx];
+        }
+        slot = (slot + 1u) & (uint32_t)ACC_HASH_MASK;
     }
     return 0;
 }
@@ -388,7 +505,7 @@ int account_list_by_number(uint32_t number,
     return count;
 }
 
-const AccountRecord* account_by_index(uint8_t index)
+const AccountRecord* account_by_index(uint16_t index)
 {
     ensure_defaults();
     if (index < ACCOUNT_COUNT && g_account_active[index]) {
@@ -403,10 +520,16 @@ const AccountRecord* account_by_name(const char* character)
     if (!character || !character[0]) {
         return 0;
     }
-    for (int i = 0; i < ACCOUNT_COUNT; ++i) {
-        if (g_account_active[i] && strcasecmp(g_accounts[i].character, character) == 0) {
-            return &g_accounts[i];
+    uint32_t slot = acc_name_hash_ci(character);
+    for (int probe = 0; probe < ACC_HASH_SIZE; ++probe) {
+        int16_t idx = g_acc_name_ht[slot];
+        if (idx < 0) {
+            return 0;
         }
+        if (g_account_active[idx] && strcasecmp(g_accounts[idx].character, character) == 0) {
+            return &g_accounts[idx];
+        }
+        slot = (slot + 1u) & (uint32_t)ACC_HASH_MASK;
     }
     return 0;
 }
@@ -418,10 +541,9 @@ const AccountRecord* account_authenticate(uint32_t number,
     if (!password) {
         return 0;
     }
-    for (int i = 0; i < ACCOUNT_COUNT; ++i) {
-        if (g_account_active[i] && g_accounts[i].number == number) {
-            return password_matches(g_passwords[i], password) ? &g_accounts[i] : 0;
-        }
+    const AccountRecord* rec = account_by_number(number);
+    if (rec && password_matches(g_passwords[rec->player_index], password)) {
+        return rec;
     }
     return 0;
 }
@@ -434,13 +556,10 @@ const AccountRecord* account_authenticate_character(uint32_t number,
     if (!password || !character || !character[0]) {
         return 0;
     }
-    for (int i = 0; i < ACCOUNT_COUNT; ++i) {
-        if (g_account_active[i] &&
-            g_accounts[i].number == number &&
-            strcasecmp(g_accounts[i].character, character) == 0 &&
-            password_matches(g_passwords[i], password)) {
-            return &g_accounts[i];
-        }
+    const AccountRecord* rec = account_by_name(character);
+    if (rec && rec->number == number &&
+        password_matches(g_passwords[rec->player_index], password)) {
+        return rec;
     }
     return 0;
 }
@@ -541,10 +660,21 @@ const AccountRecord* account_create(uint32_t number,
     }
 
     int free_idx = -1;
-    for (int i = DEFAULT_ACCOUNT_COUNT; i < ACCOUNT_COUNT; ++i) {
+    if (g_acc_free_hint < DEFAULT_ACCOUNT_COUNT) g_acc_free_hint = DEFAULT_ACCOUNT_COUNT;
+    for (int i = g_acc_free_hint; i < ACCOUNT_COUNT; ++i) {
         if (!g_account_active[i]) {
             free_idx = i;
+            g_acc_free_hint = i + 1;
             break;
+        }
+    }
+    if (free_idx < 0) {
+        for (int i = DEFAULT_ACCOUNT_COUNT; i < g_acc_free_hint && i < ACCOUNT_COUNT; ++i) {
+            if (!g_account_active[i]) {
+                free_idx = i;
+                g_acc_free_hint = i + 1;
+                break;
+            }
         }
     }
     if (free_idx < 0) {
@@ -555,7 +685,7 @@ const AccountRecord* account_create(uint32_t number,
     snprintf(g_char_names[free_idx], sizeof(g_char_names[free_idx]), "%s", clean_name);
     make_password_record(password, g_passwords[free_idx]);
     g_account_active[free_idx] = 1;
-    g_accounts[free_idx].player_index = (uint8_t)free_idx;
+    g_accounts[free_idx].player_index = (uint16_t)free_idx;
     g_accounts[free_idx].number = number;
     g_accounts[free_idx].character = g_char_names[free_idx];
     g_accounts[free_idx].creature_id = 0x10000001u + (uint32_t)free_idx;
@@ -563,6 +693,7 @@ const AccountRecord* account_create(uint32_t number,
     g_accounts[free_idx].look_body = (uint8_t)(65 + (free_idx * 11) % 50);
     g_accounts[free_idx].look_legs = (uint8_t)(55 + (free_idx * 13) % 50);
     g_accounts[free_idx].look_feet = 76;
+    acc_hash_insert(free_idx);
 
     save_accounts_file();
     return &g_accounts[free_idx];

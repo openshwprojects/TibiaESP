@@ -1,0 +1,13 @@
+# Layered after sdkconfig.arduino_prebuilt_s3_qio_opi (the configuration the
+# prebuilt Arduino libraries were built with) for env:esp32s3_idf. The only reason for this
+# ESP-IDF build is the socket limit: the prebuilt libraries have 16 lwIP
+# sockets, which caps the server at 12 players (3 listeners + 1 HTTP client).
+
+# Our partition table (3 MB app, 12.9 MB LittleFS).
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions_16MB.csv"
+
+# 40 sockets: 3 listeners, 2 HTTP clients, 4 pending logins, the rest for
+# players (MAX_GAME_SESSIONS follows CONFIG_LWIP_MAX_SOCKETS). Sockets take
+# the top of the 64-entry VFS table, which leaves 24 descriptors for files.
+CONFIG_LWIP_MAX_SOCKETS=40
+CONFIG_LWIP_MAX_ACTIVE_TCP=40

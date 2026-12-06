@@ -68,7 +68,10 @@ void houses_init(const char* data_dir);
 void houses_init_with_state(const char* data_dir, const char* state_dir);
 int  houses_save(void);
 int  houses_load(void);
+void houses_set_batch_mode(int batch);
+void houses_wipe_owners(void);
 int  houses_count(void);
+int  houses_owned_count(void);
 /* 1 when the static house table came from houses_idx.bin (ESP32 boot cache) */
 int  houses_loaded_from_cache(void);
 House* house_get_by_index(int index);

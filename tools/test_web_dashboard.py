@@ -145,8 +145,8 @@ def test_status_api(http_base):
     require(data.get("server") == "TibiaESP", f"Expected server=='TibiaESP', got {data.get('server')}")
     require(data.get("version") == "7.72", f"Expected version=='7.72', got {data.get('version')}")
     require(isinstance(data.get("uptime_seconds"), int), "uptime_seconds is not an integer")
-    require(data.get("max_players") in (8, 64), f"Expected max_players 8 (ESP32) or 64 (PC), got {data.get('max_players')}")
-    require(data.get("monsters_total") in (32, 240), f"Expected monsters_total 32 (ESP32) or 240 (PC), got {data.get('monsters_total')}")
+    require(data.get("max_players") in (8, 64, 192, 540, 1040), f"Expected max_players 8 (ESP32) or 64/192/540/1040 (PC), got {data.get('max_players')}")
+    require(data.get("monsters_total") in (32, 240, 480, 2048), f"Expected monsters_total 32 (ESP32) or 240/480/2048 (PC), got {data.get('monsters_total')}")
     require(data.get("houses_total", 0) >= 1, "houses_total should be >= 1")
     require(isinstance(data.get("players"), list), "players is not a list")
 
